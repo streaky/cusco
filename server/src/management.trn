@@ -150,7 +150,8 @@ class management-controller
                 return json-response; this.documents.schema
             if action == 'explorer'
                 return instance wire-response; 200, 'text/html; charset=utf-8', this.documents.explorer
-            admin = action == 'status' or action == 'pull' or action == 'copy' or action == 'remove'
+            analytics = action == 'cache-analytics' or action == 'gpu-memory'
+            admin = action == 'status' or analytics or action == 'pull' or action == 'copy' or action == 'remove'
             principal = this.policy.authorize; request, admin
             if action == 'version'
                 return management-encoded; (wire-object; (list; 'version'), (list; (make-document-string; (this.backend.version;)))).value
@@ -169,6 +170,15 @@ class management-controller
                 return management-encoded; (wire-object; (list; 'object', 'data'), (list; (make-document-string; 'list'), (wire-array; models).value)).value
             if action == 'status'
                 return management-encoded; (management-status-document; this.backend)
+            if analytics
+                document document-value
+                if action == 'gpu-memory'
+                    document = management-gpu-memory-document; this.backend
+                else
+                    document = management-cache-analytics-document; this.backend
+                response = management-encoded; document
+                response.headers.set; 'cache-control', (list; 'no-store')
+                return response
             if action == 'ps'
                 return management-encoded; (this.resident-models;)
             if action == 'contexts'
@@ -304,6 +314,8 @@ function mount-management application throws throwable; app application, backend
         app = register-management; move app, controller, 'GET', '/openapi/ui', 'explorer'
     app = register-management; move app, controller, 'GET', '/openai/v1/models', 'models'
     app = register-management; move app, controller, 'GET', '/cusco/v1/capabilities', 'capabilities'
+    app = register-management; move app, controller, 'GET', '/cusco/v1/analytics/cache', 'cache-analytics'
+    app = register-management; move app, controller, 'GET', '/cusco/v1/analytics/gpu-memory', 'gpu-memory'
     app = register-management; move app, controller, 'GET', '/cusco/v1/api/version', 'version'
     app = register-management; move app, controller, 'GET', '/cusco/v1/api/tags', 'tags'
     app = register-management; move app, controller, 'GET', '/cusco/v1/api/ps', 'ps'

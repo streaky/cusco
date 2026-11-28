@@ -104,6 +104,8 @@ pub struct Capacity {
 pub struct Metrics {
     pub device_total: usize,
     pub device_active: usize,
+    /// Device representations guarded by any active binding, reservation, or transfer.
+    pub device_protected: usize,
     pub device_growth_reserved: usize,
     pub device_transition_reserved: usize,
     pub device_detached_transfer_reserved: usize,
@@ -900,7 +902,7 @@ impl PhysicalManager {
     }
 
     fn ensure_device_capacity(&mut self, additional_guarded: usize) -> Result<(), Error> {
-        let protected = self.protected_device_bytes();
+        let active = self.active_device_bytes();
         let reservations: usize = self
             .growth
             .values()
@@ -912,7 +914,7 @@ impl PhysicalManager {
                 .map(|transition| transition.reserved_bytes)
                 .sum::<usize>()
             + self.detached_transfer_reserved_bytes();
-        let required = protected
+        let required = active
             .checked_add(reservations)
             .and_then(|value| value.checked_add(additional_guarded))
             .ok_or(Error::DeviceCapacity)?;
@@ -956,7 +958,7 @@ impl PhysicalManager {
             .sum()
     }
 
-    fn protected_device_bytes(&self) -> usize {
+    fn active_device_bytes(&self) -> usize {
         self.representations
             .values()
             .filter(|representation| representation.device && representation.references.active != 0)
@@ -981,7 +983,20 @@ impl PhysicalManager {
     }
 
     fn refresh_capacity_metrics(&mut self) {
-        self.metrics.device_active = self.protected_device_bytes();
+        let (mut active, mut protected, mut warm) = (0, 0, 0);
+        for representation in self.representations.values().filter(|rep| rep.device) {
+            if representation.references.active != 0 {
+                active += representation.bytes;
+            }
+            if representation.references.protected() {
+                protected += representation.bytes;
+            } else {
+                warm += representation.bytes;
+            }
+        }
+        self.metrics.device_active = active;
+        self.metrics.device_protected = protected;
+        self.metrics.device_warm = warm;
         self.metrics.device_growth_reserved = self
             .growth
             .values()
@@ -993,14 +1008,6 @@ impl PhysicalManager {
             .map(|transition| transition.reserved_bytes)
             .sum();
         self.metrics.device_detached_transfer_reserved = self.detached_transfer_reserved_bytes();
-        self.metrics.device_warm = self
-            .representations
-            .values()
-            .filter(|representation| {
-                representation.device && !representation.references.protected()
-            })
-            .map(|representation| representation.bytes)
-            .sum();
         self.metrics.host_used = self.host_used();
     }
 }
@@ -1039,6 +1046,37 @@ mod tests {
                 .unwrap()
         })
         .collect()
+    }
+
+    #[test]
+    fn shared_device_representation_stays_protected_until_the_last_binding_is_released() {
+        let mut manager = PhysicalManager::new(Capacity {
+            device_bytes: 20,
+            host_bytes: 0,
+        });
+        let mapping = mapping(1);
+        let representations = register_composite(&mut manager, mapping, Tier::Device, 2);
+        assert_eq!(manager.metrics().device_warm, 6);
+        for id in [context(1), context(2)] {
+            let (transition, _, _) = manager
+                .prepare_transition(id, 1, mapping, 32, all(), &representations, false)
+                .unwrap();
+            assert_eq!(manager.metrics().device_protected, 6);
+            assert_eq!(manager.metrics().device_warm, 0);
+            manager.commit_transition(transition, 1).unwrap();
+        }
+        let rep = representations[0];
+        assert_eq!(manager.representation(rep).unwrap().references.active, 2);
+        assert_eq!(manager.metrics().device_protected, 6);
+        manager.release_binding(context(1)).unwrap();
+        assert_eq!(manager.metrics().device_protected, 6);
+        assert_eq!(manager.metrics().device_warm, 0);
+        assert_eq!(manager.evict(rep, Tier::Device), Err(Error::Protected));
+        manager.release_binding(context(2)).unwrap();
+        assert_eq!(manager.metrics().device_protected, 0);
+        assert_eq!(manager.metrics().device_warm, 6);
+        manager.evict(rep, Tier::Device).unwrap();
+        assert_eq!(manager.metrics().device_warm, 4);
     }
 
     #[test]
@@ -1165,9 +1203,11 @@ mod tests {
         let (transition, _, transfers) = manager
             .prepare_transition(context(2), 1, mapping(2), 32, all(), &next, false)
             .unwrap();
+        assert_eq!(manager.metrics().device_transition_reserved, 3);
 
         manager.abort_transition(transition).unwrap();
 
+        assert_eq!(manager.metrics().device_transition_reserved, 0);
         assert_eq!(manager.metrics().device_detached_transfer_reserved, 3);
         assert_eq!(manager.reserve_growth(15), Err(Error::DeviceCapacity));
         for transfer in transfers {

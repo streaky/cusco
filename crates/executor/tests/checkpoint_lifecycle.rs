@@ -1,4 +1,6 @@
-use cusco_executor::{Error, Executor, MappingState, logits_identical};
+use cusco_executor::{
+    ContextSlots, Error, Executor, MappingState, accelerator_memory, logits_identical,
+};
 
 #[test]
 #[ignore = "requires the pinned external Gemma GGUF"]
@@ -6,6 +8,20 @@ fn displaced_host_round_trip_is_exact_and_transactional() {
     let model = std::env::var("CUSCO_TEST_MODEL")
         .expect("CUSCO_TEST_MODEL must name the pinned Gemma GGUF");
     let mut executor = Executor::open(&model, 4096, 99).unwrap();
+    let devices = accelerator_memory();
+    let allocations = executor.accelerator_allocations().unwrap();
+    if devices.is_empty() {
+        assert!(allocations.is_empty());
+    } else {
+        assert!(allocations.iter().any(|a| a.weights_bytes > 0));
+        assert!(allocations.iter().any(|a| a.context_bytes > 0));
+        assert!(allocations.iter().any(|a| a.compute_bytes > 0));
+        assert!(
+            allocations
+                .iter()
+                .all(|a| devices.iter().any(|d| d.device_id == a.device_id))
+        );
+    }
     let replacement = executor.tokenize("unrelated displacement").unwrap();
     let mut contexts = Vec::new();
     for index in 0..4 {
@@ -75,6 +91,9 @@ fn mapped_fork_chain_can_use_the_full_configured_context() {
     let model = std::env::var("CUSCO_TEST_MODEL")
         .expect("CUSCO_TEST_MODEL must name the pinned Gemma GGUF");
     let mut executor = Executor::open(&model, 4096, 99).unwrap();
+    let empty = executor.context_slots().unwrap();
+    assert_eq!(empty.used, 0);
+    assert!(empty.total >= 4096);
     let tokens = executor
         .tokenize(&"mapped context capacity ".repeat(256))
         .unwrap();
@@ -82,11 +101,17 @@ fn mapped_fork_chain_can_use_the_full_configured_context() {
 
     let mut source = executor.active_representation().unwrap();
     let mut retained = Vec::new();
+    let mut used = 0;
     for chunk in tokens[..512].chunks(32) {
         let prepared = executor.prepare_mapping_fork(&source).unwrap();
         let successor = executor.commit_mapping(prepared).unwrap();
+        // A fork holds a serialized copy, not another active sequence.
+        let expected = Some(ContextSlots { used, ..empty });
+        assert_eq!(executor.context_slots(), expected);
         executor.activate_mapping(&successor).unwrap();
+        assert_eq!(executor.context_slots(), expected);
         executor.decode(chunk).unwrap();
+        used += chunk.len() as u32;
         retained.push(source);
         source = successor;
     }
@@ -99,4 +124,12 @@ fn mapped_fork_chain_can_use_the_full_configured_context() {
         512
     );
     assert_eq!(retained.len(), 16);
+    assert_eq!(
+        executor.context_slots(),
+        Some(ContextSlots { used: 512, ..empty })
+    );
+    executor.activate_mapping(&retained[0]).unwrap();
+    drop(source);
+    drop(retained);
+    assert_eq!(executor.context_slots(), Some(empty));
 }

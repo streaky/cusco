@@ -16,6 +16,11 @@ class site uses api
         engine.assign; 'title', (text-value; 'Cusco')
         return engine.fetch; 'home.html'
 
+    @[endpoint; method = 'GET|HEAD', path = '/admin', content-type = 'text/html']
+    async function admin string throws throwable;
+        engine = make-template-engine;
+        return engine.fetch; 'admin.html'
+
     @[endpoint; method = 'GET|HEAD', path = '/health', content-type = 'text/plain']
     async function health string;
         return "ready\n"

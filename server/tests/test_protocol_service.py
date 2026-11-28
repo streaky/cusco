@@ -482,6 +482,30 @@ class ProtocolServiceTests(unittest.TestCase):
         self.assertEqual(outcomes["active-deadline"][0], 408)
 
 
+    def test_cache_analytics_tracks_completed_generations_behind_management_auth(self):
+        self.start()
+        route = "/cusco/v1/analytics/cache"
+        self.assertEqual(self.request("GET", route, authenticated=False)[0], 401)
+        gpu = "/cusco/v1/analytics/gpu-memory"
+        self.assertEqual(self.request("GET", gpu, authenticated=False)[0], 401)
+        gpu_status, headers, snapshot = self.json_request("GET", gpu)
+        self.assertEqual(gpu_status, 200)
+        self.assertEqual(headers.get("cache-control"), "no-store")
+        self.assertIsInstance(snapshot["devices"], list)
+        # The fixture does not own a physical manager; unknown is not zero.
+        self.assertIsNone(snapshot["residency"])
+        self.assertEqual(snapshot["residency_unavailable_reason"], "unsupported")
+        self.assertEqual(self.json_request("GET", route)[2]["models"], [])
+        self.openai().completions.create(model="m", prompt="alpha beta", max_tokens=1)
+        status, headers, analytics = self.json_request("GET", route)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("cache-control"), "no-store")
+        row, = analytics["models"]
+        self.assertEqual(row["model"], "m")
+        self.assertEqual(row["requests"], 1)
+        self.assertGreater(row["input_tokens"], 0)
+        self.assertEqual(row["input_tokens"], row["cached_tokens"] + row["uncached_tokens"])
+
     def test_auth_error_mapping_headers_and_management_routes(self):
         self.start()
         unauth_status, _, unauth_body = self.request(

@@ -27,6 +27,7 @@ The repository currently contains:
 - `executor`: upstream and patch metadata;
 - `tools`: fetch, verification, integration-report, and coverage helpers.
 - `server`: Terrane service startup, authentication, protocol controllers, streaming, diagnostics, and compiled web/OpenAPI templates.
+- `/admin` is the read-only GPU memory and cache dashboard. Its public HTML contains no operator data; its analytics requests use the same authorization as management status. Keep per-device allocation measurements distinct from configured budgets and keep cache metrics free of inference content.
 
 The server dynamically admits and reuses multiple model epochs within configured device, host, and storage budgets. Each resident model currently owns one native execution slot. The scheduler interleaves request-owned prefill and decode quanta with per-principal/class fairness within that slot, while distinct resident models can execute independently. Suspended sessions retain their model reference but release slot occupancy between native quanta; cancellation, deadline, and shutdown callbacks remain registered through each native ownership fence. HTTP transport diagnostics default off and support privacy-safe and fully unredacted levels through configuration; full mode exposes headers, query values, credentials, and body content. Compatibility is intentionally bounded: embeddings await executor support, images are admitted and retained but the current executor does not yet project them, and broader architecture coverage remains prospective.
 
@@ -39,7 +40,7 @@ The server dynamically admits and reuses multiple model epochs within configured
 - Local builds must support CUDA architectures `sm_61` and `sm_70`. Use `CUSCO_CUDA_ARCHITECTURES="61;70"` for normal local builds.
 - Reserve the broad, full CUDA architecture build for production releases. Do not spend local development time compiling every supported CUDA target unless release validation specifically requires it.
 - `llama.cpp-version.txt` is the sole source of truth for the llama.cpp version. It contains a release tag only. Build and fetch tooling must read it; never duplicate the tag or record the corresponding commit hash.
-- Keep llama.cpp changes behind the versioned C ABI in `native/include/cusco_executor.h` (currently ABI version 17). Rust should not depend directly on unstable llama.cpp internals.
+- Keep llama.cpp changes behind the versioned C ABI in `native/include/cusco_executor.h`. Rust should not depend directly on unstable llama.cpp internals.
 - Model files and generated proof results are local artifacts and must not be committed.
 - Files matched by `.gitignore` are intentionally local artifacts. Never force-add, stage, or commit them; if an ignored artifact contains durable project guidance, move that guidance into an appropriate tracked document instead.
 - `config.example.yaml` is the exhaustive, documented operator template; keep it synchronized with the schema and deployment defaults. Production reads `<data directory>/config.yaml` as `/data/config.yaml`. Relative storage paths resolve beside the selected config. Verification services and harnesses use the tracked `config/test.yaml`; keep test limits out of the operator example.

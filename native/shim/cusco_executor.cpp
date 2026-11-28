@@ -1,5 +1,8 @@
 #include "cusco_executor.h"
 #include "llama.h"
+// Upstream staging API: recheck llama_get_memory_breakdown and
+// llama_memory_breakdown_data when updating the pinned llama.cpp revision.
+#include "llama-ext.h"
 #include "ggml-backend.h"
 #include <algorithm>
 #include <atomic>
@@ -13,14 +16,24 @@
 #include <unordered_set>
 #include <vector>
 
+static bool is_gpu(ggml_backend_dev_t device) {
+    if (!device) {
+        return false;
+    }
+    const auto type = ggml_backend_dev_type(device);
+    return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+}
+
+static const char * stable_device_id(const ggml_backend_dev_props & props) {
+    return props.device_id && *props.device_id ? props.device_id : props.name;
+}
+
 static uint64_t free_accelerator_bytes() {
     uint64_t available = 0;
     const size_t count = ggml_backend_dev_count();
     for (size_t index = 0; index < count; ++index) {
         ggml_backend_dev_t device = ggml_backend_dev_get(index);
-        const auto type = ggml_backend_dev_type(device);
-        if (type != GGML_BACKEND_DEVICE_TYPE_GPU
-            && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        if (!is_gpu(device)) {
             continue;
         }
         size_t free = 0;
@@ -128,6 +141,82 @@ void cusco_executor_set_debug_logging(int32_t enabled) {
 uint64_t cusco_executor_free_accelerator_bytes(void) {
     llama_backend_init();
     return free_accelerator_bytes();
+}
+
+void cusco_executor_visit_accelerator_memory(
+    cusco_accelerator_memory_visitor visit, void * data) {
+    if (!visit) {
+        return;
+    }
+    llama_backend_init();
+    const size_t count = ggml_backend_dev_count();
+    for (size_t index = 0; index < count; ++index) {
+        const auto device = ggml_backend_dev_get(index);
+        if (!is_gpu(device)) {
+            continue;
+        }
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(device, &props);
+        const char * name = props.description && *props.description ? props.description : props.name;
+        visit(data, stable_device_id(props), name, props.memory_total, props.memory_free);
+    }
+}
+
+cusco_status cusco_executor_visit_accelerator_allocations(
+    const cusco_executor * executor, cusco_accelerator_allocation_visitor visit, void * data) try {
+    if (!executor || !visit) {
+        return CUSCO_INVALID;
+    }
+    if (is_mock(executor)) {
+        return CUSCO_OK;
+    }
+
+    std::unordered_map<ggml_backend_dev_t, llama_memory_breakdown_data> allocations;
+    for (const auto & [buft, bytes] : llama_get_memory_breakdown(executor->ctx)) {
+        if (bytes.total() == 0 || ggml_backend_buft_is_host(buft)) {
+            continue;
+        }
+        const auto device = ggml_backend_buft_get_device(buft);
+        if (!is_gpu(device)) {
+            continue;
+        }
+        auto & allocation = allocations[device];
+        allocation.model += bytes.model;
+        allocation.context += bytes.context;
+        allocation.compute += bytes.compute;
+    }
+    for (const auto & [device, bytes] : allocations) {
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(device, &props);
+        visit(data, stable_device_id(props), bytes.model, bytes.context, bytes.compute);
+    }
+    return CUSCO_OK;
+} catch (const std::bad_alloc &) {
+    return CUSCO_NOMEM;
+} catch (...) {
+    return CUSCO_BACKEND;
+}
+
+uint32_t cusco_executor_context_slots(
+    const cusco_executor * executor, uint32_t * used, uint32_t * total) {
+    if (!executor || !executor->ctx || !used || !total) {
+        return 0;
+    }
+    const auto memory = llama_get_memory(executor->ctx);
+    const uint32_t capacity = llama_n_ctx_seq(executor->ctx);
+    if (!memory || capacity == 0) {
+        return 0;
+    }
+    // The shim maps only the active representation onto native sequence zero.
+    // Use native metadata rather than saved mapping positions: an interrupted
+    // decode can leave partial progress in the backend.
+    const llama_pos last = llama_memory_seq_pos_max(memory, 0);
+    if (last < -1 || (last >= 0 && static_cast<uint32_t>(last) >= capacity)) {
+        return 0;
+    }
+    *used = last < 0 ? 0 : static_cast<uint32_t>(last) + 1;
+    *total = capacity;
+    return 1;
 }
 
 cusco_status cusco_executor_open(

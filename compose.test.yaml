@@ -96,6 +96,7 @@ services:
       - --model
       - hf://unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-Q3_K_M.gguf
     environment:
+      CUSCO_MODEL_CACHE: "/data/models"
       CUSCO_REQUESTED_HOST_GPU: "${CUSCO_GPU_DEVICE_ID:-1}"
       CUSCO_RESULT_DIR: "/results"
       LD_LIBRARY_PATH: "/opt/llama-build/bin"
