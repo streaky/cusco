@@ -212,7 +212,8 @@ def api_smoke_gate(semantic_workload):
             "CUSCO_SMOKE_TOKEN": "smoke-report-token",
             "CUSCO_SEMANTIC_WORKLOAD": semantic_workload,
         }
-        return run_gate(
+        script = digest(ROOT / "tools/smoke-report.py")
+        row = run_gate(
             "api-smoke",
             ["python3", "tools/smoke-report.py"],
             "real-model API, streaming, continuation, compaction, and semantic fidelity",
@@ -220,6 +221,7 @@ def api_smoke_gate(semantic_workload):
             workload=semantic_workload,
             env=smoke_env,
         )
+        return row | {"script": script}
     finally:
         server.terminate()
         try:

@@ -1027,6 +1027,7 @@ def run():
     stream_cases = [
         (
             "chat_sse_reconstruction",
+            "/openai/v1/chat/completions",
             stream_chat_completion,
             {
                 "model": MODEL,
@@ -1045,6 +1046,7 @@ def run():
         ),
         (
             "chat_structured_output_sse",
+            "/openai/v1/chat/completions",
             stream_chat_completion,
             {
                 "model": MODEL,
@@ -1072,6 +1074,7 @@ def run():
         ),
         (
             "responses_sse_reconstruction",
+            "/openai/v1/responses",
             stream_response,
             {
                 "model": MODEL,
@@ -1087,6 +1090,7 @@ def run():
         ),
         (
             "responses_structured_output_sse",
+            "/openai/v1/responses",
             stream_response,
             {
                 "model": MODEL,
@@ -1107,7 +1111,7 @@ def run():
             responses_structured_stream,
         ),
     ]
-    for name, request_stream, payload, terminal_check in stream_cases:
+    for name, path, request_stream, payload, terminal_check in stream_cases:
         started = time.perf_counter_ns()
         status = 0
         events = []
