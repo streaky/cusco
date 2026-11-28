@@ -1,5 +1,7 @@
 #include "cusco_executor.h"
 #include "llama.h"
+// Upstream staging API: recheck llama_get_memory_breakdown and
+// llama_memory_breakdown_data when updating the pinned llama.cpp revision.
 #include "llama-ext.h"
 #include "ggml-backend.h"
 #include <algorithm>

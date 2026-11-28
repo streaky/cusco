@@ -488,15 +488,18 @@ class ProtocolServiceTests(unittest.TestCase):
         self.assertEqual(self.request("GET", route, authenticated=False)[0], 401)
         gpu = "/cusco/v1/analytics/gpu-memory"
         self.assertEqual(self.request("GET", gpu, authenticated=False)[0], 401)
-        gpu_status, _, snapshot = self.json_request("GET", gpu)
+        gpu_status, headers, snapshot = self.json_request("GET", gpu)
         self.assertEqual(gpu_status, 200)
+        self.assertEqual(headers.get("cache-control"), "no-store")
         self.assertIsInstance(snapshot["devices"], list)
         # The fixture does not own a physical manager; unknown is not zero.
         self.assertIsNone(snapshot["residency"])
+        self.assertEqual(snapshot["residency_unavailable_reason"], "unsupported")
         self.assertEqual(self.json_request("GET", route)[2]["models"], [])
         self.openai().completions.create(model="m", prompt="alpha beta", max_tokens=1)
-        status, _, analytics = self.json_request("GET", route)
+        status, headers, analytics = self.json_request("GET", route)
         self.assertEqual(status, 200)
+        self.assertEqual(headers.get("cache-control"), "no-store")
         row, = analytics["models"]
         self.assertEqual(row["model"], "m")
         self.assertEqual(row["requests"], 1)

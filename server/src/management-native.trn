@@ -128,7 +128,8 @@ function management-revoke-document document-value throws throwable; backend ref
         DocumentResult::terrane_construct(raw.failed, raw.message.clone(), raw.path.clone(), raw.expected.clone(), raw)
     return require-domain-document; result
 
-# GPU device and executor measurements are encoded directly from native records.
+# The projected GPU memory record lacks source document-encodable; use the
+# normal document encoder here once projection supplies that contract.
 function management-gpu-memory-document document-value throws throwable; backend ref native-management
     result document-result = rust
         let raw = terrane_document_support::serialize_document(&backend.gpu_memory());

@@ -3,6 +3,7 @@ use crate::native::{DomainFailure, DomainOutcome};
 use crate::{
     AdmissionMetrics, CompactionDeclaration, CompactionStrategyCatalog, ContextId, ContextRecord,
     CreateCompactionDeclaration, DeviceResidency, Error, ModelRecord, Server, ServerConfig,
+    TelemetryUnavailable,
 };
 use serde::Serialize;
 use std::sync::Arc;
@@ -34,6 +35,8 @@ pub struct StatusRecord {
 pub struct GpuMemory {
     devices: Vec<GpuDeviceMemory>,
     residency: Option<DeviceResidency>,
+    allocation_unavailable_reason: Option<TelemetryUnavailable>,
+    residency_unavailable_reason: Option<TelemetryUnavailable>,
 }
 
 #[derive(Serialize)]
@@ -50,8 +53,8 @@ struct GpuDeviceMemory {
 impl GpuMemory {
     fn from_samples(
         devices: Vec<cusco_executor::AcceleratorMemory>,
-        allocations: Option<&[cusco_executor::AcceleratorAllocation]>,
-        residency: Option<DeviceResidency>,
+        allocations: Result<&[cusco_executor::AcceleratorAllocation], TelemetryUnavailable>,
+        residency: Result<DeviceResidency, TelemetryUnavailable>,
     ) -> Self {
         let devices = devices
             .into_iter()
@@ -60,7 +63,7 @@ impl GpuMemory {
                 // free and total can also refer to different memory pools.
                 let memory_available =
                     device.total_bytes != 0 && device.free_bytes <= device.total_bytes;
-                let breakdown = allocations.map(|allocations| {
+                let breakdown = allocations.ok().map(|allocations| {
                     allocations
                         .iter()
                         .filter(|allocation| allocation.device_id == device.device_id)
@@ -86,7 +89,12 @@ impl GpuMemory {
                 }
             })
             .collect();
-        Self { devices, residency }
+        Self {
+            devices,
+            residency: residency.ok(),
+            allocation_unavailable_reason: allocations.err(),
+            residency_unavailable_reason: residency.err(),
+        }
     }
 }
 
@@ -176,12 +184,16 @@ impl Management {
     pub fn gpu_memory(&self) -> GpuMemory {
         let devices = cusco_executor::accelerator_memory();
         let allocations = if devices.is_empty() {
-            None
+            Ok(Vec::new())
         } else {
             self.server.engine.accelerator_allocations()
         };
         let residency = self.server.engine.device_residency();
-        GpuMemory::from_samples(devices, allocations.as_deref(), residency)
+        GpuMemory::from_samples(
+            devices,
+            allocations.as_deref().map_err(|reason| *reason),
+            residency,
+        )
     }
     pub fn strategies(&self) -> CompactionStrategyCatalog {
         crate::strategy_catalog()
@@ -376,8 +388,11 @@ mod tests {
             allocation("0", 20, 10, 4),
             allocation("0", 15, 12, 3),
         ];
-        let memory =
-            GpuMemory::from_samples(vec![device("0"), device("1")], Some(&allocations), None);
+        let memory = GpuMemory::from_samples(
+            vec![device("0"), device("1")],
+            Ok(&allocations),
+            Err(TelemetryUnavailable::Unsupported),
+        );
         assert_eq!(
             serde_json::to_value(memory).unwrap(),
             serde_json::json!({"devices": [
@@ -385,18 +400,20 @@ mod tests {
                  "model_bytes": 35, "context_bytes": 22, "compute_bytes": 7},
                 {"device": "1", "name": "GPU 1", "total_bytes": 1000, "free_bytes": 800,
                  "model_bytes": 30, "context_bytes": 20, "compute_bytes": 5}
-            ], "residency": null})
+            ], "residency": null, "allocation_unavailable_reason": null,
+                "residency_unavailable_reason": "unsupported"})
         );
     }
 
     #[test]
     fn gpu_memory_distinguishes_unavailable_from_zero_allocations_and_no_devices() {
-        let unknown = GpuMemory::from_samples(vec![device("0")], None, None);
-        let known = GpuMemory::from_samples(
+        let unknown = GpuMemory::from_samples(
             vec![device("0")],
-            Some(&[]),
-            Some(DeviceResidency::default()),
+            Err(TelemetryUnavailable::Unsupported),
+            Err(TelemetryUnavailable::Busy),
         );
+        let known =
+            GpuMemory::from_samples(vec![device("0")], Ok(&[]), Ok(DeviceResidency::default()));
         let unknown = serde_json::to_value(unknown).unwrap();
         let known = serde_json::to_value(known).unwrap();
         for field in ["model_bytes", "context_bytes", "compute_bytes"] {
@@ -405,6 +422,10 @@ mod tests {
         }
         assert_eq!(unknown["devices"][0]["free_bytes"], 800);
         assert!(unknown["residency"].is_null());
+        assert_eq!(unknown["allocation_unavailable_reason"], "unsupported");
+        assert_eq!(unknown["residency_unavailable_reason"], "busy");
+        assert!(known["allocation_unavailable_reason"].is_null());
+        assert!(known["residency_unavailable_reason"].is_null());
         assert_eq!(
             known["residency"],
             serde_json::json!({
@@ -413,9 +434,25 @@ mod tests {
             })
         );
         assert_eq!(
-            serde_json::to_value(GpuMemory::from_samples(vec![], None, None)).unwrap(),
-            serde_json::json!({"devices": [], "residency": null})
+            serde_json::to_value(GpuMemory::from_samples(
+                vec![],
+                Ok(&[]),
+                Err(TelemetryUnavailable::Unsupported),
+            ))
+            .unwrap(),
+            serde_json::json!({"devices": [], "residency": null,
+                "allocation_unavailable_reason": null,
+                "residency_unavailable_reason": "unsupported"})
         );
+        let busy_allocations = GpuMemory::from_samples(
+            vec![device("0")],
+            Err(TelemetryUnavailable::Busy),
+            Ok(DeviceResidency::default()),
+        );
+        let busy_allocations = serde_json::to_value(busy_allocations).unwrap();
+        assert_eq!(busy_allocations["allocation_unavailable_reason"], "busy");
+        assert!(busy_allocations["devices"][0]["model_bytes"].is_null());
+        assert!(busy_allocations["residency"].is_object());
     }
 
     #[test]
@@ -428,8 +465,8 @@ mod tests {
         let allocations = [allocation("failed", 20, 10, 4)];
         let memory = GpuMemory::from_samples(
             vec![failed, inconsistent],
-            Some(&allocations),
-            Some(DeviceResidency {
+            Ok(&allocations),
+            Ok(DeviceResidency {
                 protected_bytes: 512,
                 context_slots: Some(crate::ContextSlotOccupancy { used: 0, total: 64 }),
                 ..DeviceResidency::default()

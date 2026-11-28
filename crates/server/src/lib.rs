@@ -672,17 +672,26 @@ pub trait InferenceEngine: Send + Sync {
         None
     }
 
-    /// Returns actual accelerator allocations, or `None` when a complete sample
-    /// is unavailable. Implementations must not wait for an inference quantum.
-    fn accelerator_allocations(&self) -> Option<Vec<cusco_executor::AcceleratorAllocation>> {
-        None
+    /// Samples actual accelerator allocations without waiting for an inference quantum.
+    fn accelerator_allocations(
+        &self,
+    ) -> Result<Vec<cusco_executor::AcceleratorAllocation>, TelemetryUnavailable> {
+        Err(TelemetryUnavailable::Unsupported)
     }
 
-    /// Returns aggregate physical-manager accounting, or `None` if unavailable.
-    /// Implementations must not wait for an inference quantum.
-    fn device_residency(&self) -> Option<DeviceResidency> {
-        None
+    /// Samples physical-manager accounting without waiting for an inference quantum.
+    fn device_residency(&self) -> Result<DeviceResidency, TelemetryUnavailable> {
+        Err(TelemetryUnavailable::Unsupported)
     }
+}
+
+/// Why an operator telemetry sample could not be collected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryUnavailable {
+    Busy,
+    Unsupported,
+    Unavailable,
 }
 
 #[derive(Default)]

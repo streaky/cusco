@@ -1,6 +1,7 @@
 use crate::{
     ContextSlotOccupancy, DeviceResidency, EngineOutput, EngineRequest, Error, ExecutionSession,
     InferenceEngine, PrefillMetrics, QuantumKind, QuantumObservation, SessionStep,
+    TelemetryUnavailable,
 };
 use cusco_context_store::{
     AdapterEpoch, ComponentMask, ContextStore, EvaluatedPrefixId, LogicalContextId, ModelEpoch,
@@ -311,7 +312,6 @@ struct MappedSession {
     context_capacity: usize,
     state: Arc<Mutex<MappedState>>,
     request: EngineRequest,
-    prompt_started: Instant,
     stage: MappedStage,
     tokens: Vec<i32>,
     logical_context: Option<LogicalContextId>,
@@ -340,13 +340,15 @@ enum MappedStage {
 impl MappedSession {
     fn prepare(&mut self) -> Result<SessionStep, Error> {
         self.request.control.check()?;
-        let tokenization_started = Instant::now();
+        // Measure work inside each prompt quantum, not time queued for the executor.
         let mut state = self.state.lock();
+        let started = Instant::now();
         state.executor.reset_cancellation();
         let cancellation = state.executor.cancellation_handle();
         let _abort = self.request.control.register_abort(Arc::new(move || {
             cancellation.cancel();
         }));
+        let tokenization_started = Instant::now();
         let prompt = state
             .executor
             .tokenize(&self.request.prompt)
@@ -401,6 +403,7 @@ impl MappedSession {
         self.prefill.total_tokens = self.tokens.len();
         self.prefill.cached_tokens = self.cached;
         self.prefill.uncached_tokens = self.evaluated_tokens;
+        self.prefill.total_ns = elapsed_ns(started);
         self.stage = MappedStage::Prefill;
         Ok(SessionStep::Progress(QuantumObservation {
             kind: QuantumKind::Preparation,
@@ -419,6 +422,7 @@ impl MappedSession {
                     "an exact cached prefix cannot supply uncached logits".into(),
                 ));
             }
+            // Sampler construction belongs to generation, not prompt processing.
             let mut state = self.state.lock();
             self.sampler = Some(
                 state
@@ -433,8 +437,8 @@ impl MappedSession {
             )));
         }
 
-        let started = Instant::now();
         let mut state = self.state.lock();
+        let started = Instant::now();
         self.request.control.check()?;
         state.executor.reset_cancellation();
         let cancellation = state.executor.cancellation_handle();
@@ -481,10 +485,9 @@ impl MappedSession {
                 self.parent = Some(published);
             }
         }
-        self.prefill.uncached_prefill_ns = self
-            .prefill
-            .uncached_prefill_ns
-            .saturating_add(elapsed_ns(started));
+        let elapsed = elapsed_ns(started);
+        self.prefill.uncached_prefill_ns = self.prefill.uncached_prefill_ns.saturating_add(elapsed);
+        self.prefill.total_ns = self.prefill.total_ns.saturating_add(elapsed);
         Ok(SessionStep::Progress(QuantumObservation {
             kind: QuantumKind::Prefill,
             charged_tokens: charged.max(1),
@@ -628,7 +631,6 @@ impl MappedSession {
         self.prefill.transfer_bytes = physical_metrics.transfer_bytes;
         self.prefill.device_bytes = physical_metrics.device_total;
         self.prefill.host_bytes = physical_metrics.host_used;
-        self.prefill.total_ns = elapsed_ns(self.prompt_started);
         let output = EngineOutput {
             successor_tokens: self.tokens.clone(),
             input_tokens: self.input_tokens,
@@ -677,8 +679,8 @@ impl Drop for MappedSession {
     }
 }
 
-impl InferenceEngine for MappedEngine {
-    fn start_session(&self, request: EngineRequest) -> Result<Box<dyn ExecutionSession>, Error> {
+impl MappedEngine {
+    fn start_mapped_session(&self, request: EngineRequest) -> Result<MappedSession, Error> {
         request.control.check()?;
         if request.prefill_chunk_tokens == 0 {
             return Err(Error::State("prefill chunk size must be nonzero".into()));
@@ -689,12 +691,11 @@ impl InferenceEngine for MappedEngine {
             ));
         }
         let profile = self.profile;
-        Ok(Box::new(MappedSession {
+        Ok(MappedSession {
             profile,
             context_capacity: self.context_capacity,
             state: self.state.clone(),
             request,
-            prompt_started: Instant::now(),
             stage: MappedStage::Preparation,
             tokens: Vec::new(),
             logical_context: None,
@@ -709,25 +710,34 @@ impl InferenceEngine for MappedEngine {
             generated: 0,
             prefill: PrefillMetrics::default(),
             finished: None,
-        }))
+        })
+    }
+}
+
+impl InferenceEngine for MappedEngine {
+    fn start_session(&self, request: EngineRequest) -> Result<Box<dyn ExecutionSession>, Error> {
+        Ok(Box::new(self.start_mapped_session(request)?))
     }
 
     fn demote_inactive(&self) -> Result<usize, Error> {
         self.spill_inactive_mappings()
     }
 
-    fn accelerator_allocations(&self) -> Option<Vec<cusco_executor::AcceleratorAllocation>> {
+    fn accelerator_allocations(
+        &self,
+    ) -> Result<Vec<cusco_executor::AcceleratorAllocation>, TelemetryUnavailable> {
         self.state
-            .try_lock()?
+            .try_lock()
+            .ok_or(TelemetryUnavailable::Busy)?
             .executor
             .accelerator_allocations()
-            .ok()
+            .map_err(|_| TelemetryUnavailable::Unavailable)
     }
 
-    fn device_residency(&self) -> Option<DeviceResidency> {
-        let state = self.state.try_lock()?;
+    fn device_residency(&self) -> Result<DeviceResidency, TelemetryUnavailable> {
+        let state = self.state.try_lock().ok_or(TelemetryUnavailable::Busy)?;
         let metrics = state.physical.metrics();
-        Some(DeviceResidency {
+        Ok(DeviceResidency {
             protected_bytes: metrics.device_protected as u64,
             warm_bytes: metrics.device_warm as u64,
             growth_reserved_bytes: metrics.device_growth_reserved as u64,
@@ -1074,6 +1084,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mock_mapped_telemetry_maps_all_manager_bytes_without_native_slots() {
+        let engine = MappedEngine::open("mock://deterministic", 128, 0, 100, 100).unwrap();
+        let mut state = engine.state.lock();
+        let physical = &mut state.physical;
+        let mut prepare = |id, bytes, tier| {
+            let mapping = EvaluatedPrefixId([id; 32]);
+            let representation = physical
+                .register(mapping, Component::GlobalKv, 32, bytes, tier, 10)
+                .unwrap();
+            physical
+                .prepare_transition(
+                    LogicalContextId(u64::from(id)),
+                    1,
+                    mapping,
+                    32,
+                    ComponentMask::GLOBAL_KV,
+                    &[representation],
+                    false,
+                )
+                .unwrap()
+                .0
+        };
+        let bound = prepare(1, 2, Tier::Device);
+        let _pending = prepare(2, 3, Tier::Host);
+        let detached = prepare(3, 5, Tier::Host);
+        physical.commit_transition(bound, 1).unwrap();
+        physical.abort_transition(detached).unwrap();
+        physical
+            .register(
+                EvaluatedPrefixId([4; 32]),
+                Component::GlobalKv,
+                32,
+                7,
+                Tier::Device,
+                10,
+            )
+            .unwrap();
+        physical.reserve_growth(11).unwrap();
+
+        assert_eq!(
+            engine.accelerator_allocations(),
+            Err(TelemetryUnavailable::Busy)
+        );
+        assert_eq!(engine.device_residency(), Err(TelemetryUnavailable::Busy));
+        drop(state);
+
+        assert!(engine.accelerator_allocations().unwrap().is_empty());
+        assert_eq!(
+            engine.device_residency(),
+            Ok(DeviceResidency {
+                protected_bytes: 2,
+                warm_bytes: 7,
+                growth_reserved_bytes: 11,
+                transition_reserved_bytes: 3,
+                detached_reserved_bytes: 5,
+                context_slots: None,
+            }),
+        );
+    }
+
     fn test_request(
         model: &ModelRecord,
         prompt: impl Into<String>,
@@ -1224,6 +1295,42 @@ mod tests {
                 reused.cached_tokens
             );
         }
+    }
+
+    #[test]
+    fn prefill_time_accumulates_only_prompt_work_before_generation() {
+        let engine = MappedEngine::open("mock://deterministic", 4096, 0, 1 << 30, 1 << 30).unwrap();
+        let mut session = engine
+            .start_mapped_session(test_request(&model(), "e".repeat(40), 3, &[]))
+            .unwrap();
+        assert!(matches!(session.step().unwrap(), SessionStep::Progress(_)));
+        let preparation = session.prefill.total_ns;
+        assert!(preparation > 0);
+        assert_eq!(session.prefill.uncached_prefill_ns, 0);
+
+        // Drive distinct prompt quanta to exercise accumulation across scheduler turns.
+        for _ in 0..2 {
+            assert!(matches!(session.step().unwrap(), SessionStep::Progress(_)));
+            assert_eq!(
+                session.prefill.total_ns,
+                preparation.saturating_add(session.prefill.uncached_prefill_ns)
+            );
+        }
+        assert_eq!(session.evaluated, 40);
+        assert!(session.prefill.uncached_prefill_ns > 0);
+        let prefill = session.prefill.total_ns;
+        assert!(matches!(session.step().unwrap(), SessionStep::Progress(_)));
+        assert_eq!(session.stage, MappedStage::Decode);
+        assert_eq!(session.prefill.total_ns, prefill);
+
+        for _ in 0..3 {
+            assert!(matches!(session.step().unwrap(), SessionStep::Token { .. }));
+            assert_eq!(session.prefill.total_ns, prefill);
+        }
+        let SessionStep::Finished(output) = session.step().unwrap() else {
+            panic!("expected publication after three decode steps");
+        };
+        assert_eq!(output.prefill.total_ns, prefill);
     }
 
     #[test]

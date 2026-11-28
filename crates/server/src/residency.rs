@@ -1,6 +1,6 @@
 use crate::{
     EngineRequest, Error, ExecutionSession, InferenceEngine, MappedEngine, ModelCatalog,
-    ModelRecord, SessionStep,
+    ModelRecord, SessionStep, TelemetryUnavailable,
     catalog::{
         MEASURED_EXECUTION_PROFILE_SCHEMA_MAJOR, MeasuredExecutionProfile, MeasurementSource,
     },
@@ -208,6 +208,13 @@ impl ResidentEngine {
             loader,
             catalog: Mutex::new(None),
         })
+    }
+
+    fn telemetry_entries(&self) -> Result<Vec<Arc<ResidentModel>>, TelemetryUnavailable> {
+        let state = self.state.try_lock().ok_or(TelemetryUnavailable::Busy)?;
+        // Include draining models and contexts marked demoted for budgeting.
+        // Keep these entries alive without holding the lock during sampling.
+        Ok(state.entries.values().cloned().collect())
     }
 
     pub fn attach_catalog(&self, catalog: ModelCatalog) {
@@ -834,24 +841,23 @@ impl InferenceEngine for ResidentEngine {
         }))
     }
 
-    fn accelerator_allocations(&self) -> Option<Vec<cusco_executor::AcceleratorAllocation>> {
-        let state = self.state.try_lock()?;
+    fn accelerator_allocations(
+        &self,
+    ) -> Result<Vec<cusco_executor::AcceleratorAllocation>, TelemetryUnavailable> {
         let mut allocations = Vec::new();
-        // Include draining models and contexts marked demoted for budgeting:
-        // the backend, not the residency policy, knows what is still allocated.
-        for entry in state.entries.values() {
+        for entry in self.telemetry_entries()? {
             allocations.extend(entry.engine.accelerator_allocations()?);
         }
-        Some(allocations)
+        Ok(allocations)
     }
 
-    fn device_residency(&self) -> Option<DeviceResidency> {
-        let state = self.state.try_lock()?;
+    fn device_residency(&self) -> Result<DeviceResidency, TelemetryUnavailable> {
+        let entries = self.telemetry_entries()?;
         let mut aggregate = DeviceResidency {
-            context_slots: (!state.entries.is_empty()).then_some(ContextSlotOccupancy::default()),
+            context_slots: (!entries.is_empty()).then_some(ContextSlotOccupancy::default()),
             ..DeviceResidency::default()
         };
-        for entry in state.entries.values() {
+        for entry in entries {
             let sample = entry.engine.device_residency()?;
             aggregate.protected_bytes = aggregate
                 .protected_bytes
@@ -876,7 +882,7 @@ impl InferenceEngine for ResidentEngine {
                         total: sum.total.saturating_add(slots.total),
                     });
         }
-        Some(aggregate)
+        Ok(aggregate)
     }
 
     fn start_session(&self, request: EngineRequest) -> Result<Box<dyn ExecutionSession>, Error> {
@@ -1069,7 +1075,10 @@ mod tests {
         );
         assert!(engine.accelerator_allocations().unwrap().is_empty());
         let guard = engine.state.lock();
-        assert!(engine.accelerator_allocations().is_none());
+        assert_eq!(
+            engine.accelerator_allocations(),
+            Err(TelemetryUnavailable::Busy)
+        );
         drop(guard);
         assert!(engine.accelerator_allocations().unwrap().is_empty());
     }
@@ -1080,11 +1089,146 @@ mod tests {
             config(1_000),
             Arc::new(FreeMemoryLoader { free_bytes: 800 }),
         );
-        assert_eq!(engine.device_residency(), Some(DeviceResidency::default()));
+        assert_eq!(engine.device_residency(), Ok(DeviceResidency::default()));
         let guard = engine.state.lock();
-        assert_eq!(engine.device_residency(), None);
+        assert_eq!(engine.device_residency(), Err(TelemetryUnavailable::Busy));
         drop(guard);
-        assert_eq!(engine.device_residency(), Some(DeviceResidency::default()));
+        assert_eq!(engine.device_residency(), Ok(DeviceResidency::default()));
+    }
+
+    struct TelemetryFixture {
+        bytes: u64,
+        occupancy: AtomicBool,
+        busy: Mutex<()>,
+    }
+
+    impl InferenceEngine for TelemetryFixture {
+        fn start_session(
+            &self,
+            request: EngineRequest,
+        ) -> Result<Box<dyn ExecutionSession>, Error> {
+            DeterministicEngine.start_session(request)
+        }
+
+        fn accelerator_allocations(
+            &self,
+        ) -> Result<Vec<cusco_executor::AcceleratorAllocation>, TelemetryUnavailable> {
+            let _guard = self.busy.try_lock().ok_or(TelemetryUnavailable::Busy)?;
+            Ok(vec![cusco_executor::AcceleratorAllocation {
+                device_id: "same-gpu".into(),
+                weights_bytes: self.bytes,
+                context_bytes: self.bytes * 2,
+                compute_bytes: self.bytes * 3,
+            }])
+        }
+
+        fn device_residency(&self) -> Result<DeviceResidency, TelemetryUnavailable> {
+            let _guard = self.busy.try_lock().ok_or(TelemetryUnavailable::Busy)?;
+            Ok(DeviceResidency {
+                protected_bytes: self.bytes,
+                warm_bytes: self.bytes * 2,
+                growth_reserved_bytes: self.bytes * 3,
+                transition_reserved_bytes: self.bytes * 4,
+                detached_reserved_bytes: self.bytes * 5,
+                context_slots: self.occupancy.load(Ordering::Acquire).then_some(
+                    ContextSlotOccupancy {
+                        used: self.bytes,
+                        total: self.bytes * 10,
+                    },
+                ),
+            })
+        }
+    }
+
+    struct TelemetryLoader([Arc<TelemetryFixture>; 2]);
+
+    impl ModelLoader for TelemetryLoader {
+        fn load(
+            &self,
+            model: &ModelRecord,
+            _config: ResidencyConfig,
+        ) -> Result<(Arc<dyn InferenceEngine>, OperatingPoint), Error> {
+            let engine = if model.id == "first" {
+                &self.0[0]
+            } else {
+                &self.0[1]
+            };
+            Ok((engine.clone(), point(model.size_bytes)))
+        }
+    }
+
+    #[test]
+    fn telemetry_includes_draining_entries_and_requires_complete_samples() {
+        let fixtures = [2, 5].map(|bytes| {
+            Arc::new(TelemetryFixture {
+                bytes,
+                occupancy: AtomicBool::new(true),
+                busy: Mutex::new(()),
+            })
+        });
+        let engine =
+            ResidentEngine::with_loader(config(1_000), Arc::new(TelemetryLoader(fixtures.clone())));
+        let first = model("first", "one", 1, 10);
+        let second = model("second", "two", 1, 10);
+        engine.prepare_model(&first).unwrap();
+        let draining = engine
+            .start_session(test_request(
+                &second,
+                "prompt",
+                1,
+                Arc::new(RequestControl::new()),
+            ))
+            .unwrap();
+        engine.retire_model(&second.id, second.epoch);
+        assert!(
+            engine
+                .status()
+                .iter()
+                .any(|entry| entry.id == second.id && entry.retiring)
+        );
+
+        let mut allocations = engine.accelerator_allocations().unwrap();
+        allocations.sort_unstable_by_key(|sample| sample.weights_bytes);
+        assert_eq!(
+            allocations
+                .iter()
+                .map(|sample| (
+                    sample.device_id.as_str(),
+                    sample.weights_bytes,
+                    sample.context_bytes,
+                    sample.compute_bytes,
+                ))
+                .collect::<Vec<_>>(),
+            [("same-gpu", 2, 4, 6), ("same-gpu", 5, 10, 15)],
+        );
+        let summed = DeviceResidency {
+            protected_bytes: 7,
+            warm_bytes: 14,
+            growth_reserved_bytes: 21,
+            transition_reserved_bytes: 28,
+            detached_reserved_bytes: 35,
+            context_slots: Some(ContextSlotOccupancy { used: 7, total: 70 }),
+        };
+        assert_eq!(engine.device_residency(), Ok(summed));
+        fixtures[1].occupancy.store(false, Ordering::Release);
+        assert_eq!(
+            engine.device_residency(),
+            Ok(DeviceResidency {
+                context_slots: None,
+                ..summed
+            }),
+        );
+
+        let busy = fixtures[1].busy.lock();
+        assert_eq!(
+            engine.accelerator_allocations(),
+            Err(TelemetryUnavailable::Busy)
+        );
+        assert_eq!(engine.device_residency(), Err(TelemetryUnavailable::Busy));
+        drop(busy);
+        drop(draining);
+        assert_eq!(engine.accelerator_allocations().unwrap().len(), 1);
+        assert_eq!(engine.device_residency().unwrap().protected_bytes, 2);
     }
 
     #[test]

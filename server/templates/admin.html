@@ -171,7 +171,13 @@
         return metrics;
       }
 
-      function deviceCard(device) {
+      function unavailableCopy(label, reason) {
+        if (reason === 'busy') return `${label} temporarily unavailable while the server is busy. Try Refresh.`;
+        if (reason === 'unsupported') return `${label} is not supported by this engine.`;
+        return `${label} is unavailable.`;
+      }
+
+      function deviceCard(device, allocationReason) {
         const card = document.createElement('article');
         const title = document.createElement('h3');
         title.textContent = `${device.name} (${device.device})`;
@@ -190,12 +196,13 @@
           : null;
         const hasBreakdown = hasUsage && tracked !== null && tracked <= used;
         const summary = document.createElement('p');
-        summary.textContent = hasUsage
-          ? `${formatBytes(used)} used of ${formatBytes(total)} total.` +
-            (hasBreakdown ? '' : tracked === null
-              ? ' Allocation breakdown unavailable.'
-              : ' Reported allocations exceed device-wide usage; breakdown not shown.')
-          : 'Device-wide usage is unavailable.';
+        const usage = hasUsage ? `${formatBytes(used)} used of ${formatBytes(total)} total.` : 'Device-wide usage is unavailable.';
+        const breakdown = tracked === null
+          ? unavailableCopy('Allocation breakdown', allocationReason)
+          : hasUsage && !hasBreakdown
+            ? 'Reported allocations exceed device-wide usage; breakdown not shown.'
+            : '';
+        summary.textContent = breakdown ? `${usage} ${breakdown}` : usage;
         card.append(title, summary);
         const freeEntry = ['Free', hasUsage ? free : null, hasUsage ? 'gpu-free' : null];
         if (hasUsage) {
@@ -224,9 +231,11 @@
         return card;
       }
 
-      function renderResidency(residency) {
+      function renderResidency(residency, reason) {
         const available = residency != null;
-        byId('residency-unavailable').hidden = available;
+        const unavailable = byId('residency-unavailable');
+        unavailable.hidden = available;
+        if (!available) unavailable.textContent = unavailableCopy('Cache residency data', reason);
         byId('residency-details').hidden = !available;
         if (available) {
           byId('residency-metrics').replaceChildren(memoryMetrics([
@@ -333,9 +342,11 @@
         const headers = { Accept: 'application/json' };
         if (token) headers.Authorization = `Bearer ${token}`;
         const unauthorized = await Promise.all([
-          loadSection('/cusco/v1/analytics/gpu-memory', gpuStatus, 'GPU memory', headers, ({ devices, residency }) => {
-            gpuResults.replaceChildren(...devices.map(deviceCard));
-            renderResidency(residency);
+          loadSection('/cusco/v1/analytics/gpu-memory', gpuStatus, 'GPU memory', headers, ({
+            devices, residency, allocation_unavailable_reason, residency_unavailable_reason,
+          }) => {
+            gpuResults.replaceChildren(...devices.map(device => deviceCard(device, allocation_unavailable_reason)));
+            renderResidency(residency, residency_unavailable_reason);
             return devices.length ? 'GPU memory loaded.' : 'No GPU memory data is available. The daemon may be running without GPU devices.';
           }),
           loadSection('/cusco/v1/analytics/cache', cacheStatus, 'cache analytics', headers, ({ models }) => {

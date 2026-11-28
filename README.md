@@ -75,10 +75,21 @@ Context occupancy shows the active mappings' logical token positions against
 their context capacity. It is not a count of physical KV cells or a per-GPU
 byte measurement. A saved branch is not a second live context buffer.
 
+The daemon does not wait for busy model or residency locks to gather these
+samples. If either complete sample is temporarily unavailable, the dashboard
+prompts you to refresh. The GPU memory API keeps unavailable measurements
+`null` and reports `allocation_unavailable_reason` and
+`residency_unavailable_reason` separately: `busy` for lock contention,
+`unsupported` for an engine without the measurement, `unavailable` if the
+sample could not be obtained for another reason (for example, a native
+query failed), and `null` on success. No GPU devices is a valid empty result.
+Device-wide usage remains independent of these samples.
+
 Cache counters cover completed generations since this daemon started, grouped by model and
 revision. **Token reuse** is total cached input tokens divided by total input
-tokens, not the percentage of requests that hit the cache. Average prefill
-time measures observed work, not a prediction of time or money saved.
+tokens, not the percentage of requests that hit the cache. Per-response
+`usage.prefill.total_ns` measures prompt preparation and prefill work. Neither
+decode nor waits between scheduler quanta count toward the dashboard average.
 
 `GET /cusco/v1/analytics/gpu-memory` and `GET /cusco/v1/analytics/cache`
 expose the same data. The cache counters reset on restart and contain no

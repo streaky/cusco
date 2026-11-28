@@ -902,7 +902,7 @@ impl PhysicalManager {
     }
 
     fn ensure_device_capacity(&mut self, additional_guarded: usize) -> Result<(), Error> {
-        let protected = self.protected_device_bytes();
+        let active = self.active_device_bytes();
         let reservations: usize = self
             .growth
             .values()
@@ -914,7 +914,7 @@ impl PhysicalManager {
                 .map(|transition| transition.reserved_bytes)
                 .sum::<usize>()
             + self.detached_transfer_reserved_bytes();
-        let required = protected
+        let required = active
             .checked_add(reservations)
             .and_then(|value| value.checked_add(additional_guarded))
             .ok_or(Error::DeviceCapacity)?;
@@ -958,7 +958,7 @@ impl PhysicalManager {
             .sum()
     }
 
-    fn protected_device_bytes(&self) -> usize {
+    fn active_device_bytes(&self) -> usize {
         self.representations
             .values()
             .filter(|representation| representation.device && representation.references.active != 0)
