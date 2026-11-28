@@ -687,6 +687,13 @@ impl InferenceEngine for WorkloadScheduler {
         self.inner.device_residency()
     }
 
+    fn gpu_placement(
+        &self,
+        device: &cusco_executor::AcceleratorMemory,
+    ) -> crate::management::GpuPlacement {
+        self.inner.gpu_placement(device)
+    }
+
     fn residency_status(&self) -> Option<Value> {
         let mut status = self.inner.residency_status().unwrap_or_else(|| json!({}));
         if let Some(object) = status.as_object_mut() {

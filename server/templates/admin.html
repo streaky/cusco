@@ -177,6 +177,46 @@
         return `${label} is unavailable.`;
       }
 
+      function appendPlacement(card, placement) {
+        const heading = document.createElement('h4');
+        heading.textContent = 'GPU placement';
+        card.append(heading);
+        if (placement?.status !== 'effective') {
+          const summary = document.createElement('p');
+          summary.textContent = placement?.status === 'backend_automatic'
+            ? 'Backend automatic (no GPU placement policy configured).'
+            : 'GPU placement policy is unavailable.';
+          card.append(summary);
+          return;
+        }
+        const policy = placement.policy;
+        const { allow, deny } = policy.models;
+        const allowed = allow.length === 0 ? 'Any model'
+          : allow.some(clause => clause.length === 0) ? 'No models'
+          : allow.map(clause => `(${clause.join(' or ')})`).join(' and ');
+        const bytes = Number(policy.device_capacity.split(' ')[0]);
+        const metrics = document.createElement('dl');
+        for (const [label, text] of [
+          ['Device', policy.enabled ? 'Enabled' : 'Disabled by placement policy'],
+          ['Matched groups', policy.matched_groups.join(', ') || 'None (base execution policy)'],
+          ['Context tokens', count.format(policy.context_tokens)],
+          ['Publication interval (tokens)', count.format(policy.publication_interval_tokens)],
+          ['GPU layers', count.format(policy.gpu_layers)],
+          ['Device capacity', formatBytes(bytes)],
+          ['Model allow rules', allowed],
+          ['Model deny rules', deny.join(', ') || 'None'],
+        ]) {
+          const metric = document.createElement('div');
+          const term = document.createElement('dt');
+          term.textContent = label;
+          const value = document.createElement('dd');
+          value.textContent = text;
+          metric.append(term, value);
+          metrics.append(metric);
+        }
+        card.append(metrics);
+      }
+
       function deviceCard(device, allocationReason) {
         const card = document.createElement('article');
         const title = document.createElement('h3');
@@ -228,6 +268,7 @@
           heading.textContent = 'Reported allocations';
           card.append(heading, memoryMetrics(allocations.map(([label, bytes]) => [label, bytes])));
         }
+        appendPlacement(card, device.placement);
         return card;
       }
 

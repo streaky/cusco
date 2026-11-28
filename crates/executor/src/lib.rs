@@ -13,6 +13,8 @@ pub const ABI_VERSION: &str = sys::ABI_VERSION;
 pub enum Error {
     #[error("invalid path")]
     InvalidPath,
+    #[error("invalid GPU device ID")]
+    InvalidDeviceId,
     #[error("operation cancelled")]
     Cancelled,
     #[error("incompatible checkpoint")]
@@ -302,8 +304,29 @@ impl Default for SamplingConfig {
 
 impl Executor {
     pub fn open(path: &str, n_ctx: u32, gpu_layers: i32) -> Result<Self, Error> {
+        Self::open_with_device(path, n_ctx, gpu_layers, None)
+    }
+
+    /// Opens with GPU backends restricted to the given inventory ID.
+    /// At zero GPU layers the ID is validated but execution is CPU-only.
+    pub fn open_on_device(
+        path: &str,
+        n_ctx: u32,
+        gpu_layers: i32,
+        device_id: &str,
+    ) -> Result<Self, Error> {
+        let device_id = CString::new(device_id).map_err(|_| Error::InvalidDeviceId)?;
+        Self::open_with_device(path, n_ctx, gpu_layers, Some(&device_id))
+    }
+
+    fn open_with_device(
+        path: &str,
+        n_ctx: u32,
+        gpu_layers: i32,
+        device_id: Option<&CStr>,
+    ) -> Result<Self, Error> {
         let path = CString::new(path).map_err(|_| Error::InvalidPath)?;
-        let raw = ffi::open(&path, n_ctx, gpu_layers)?;
+        let raw = ffi::open(&path, n_ctx, gpu_layers, device_id)?;
         Ok(Self {
             raw,
             lifetime: Arc::new(ExecutorLifetime { raw }),
@@ -597,10 +620,23 @@ mod ffi {
         path: &CStr,
         n_ctx: u32,
         gpu_layers: i32,
+        device_id: Option<&CStr>,
     ) -> Result<NonNull<sys::CuscoExecutor>, Error> {
         let mut raw = std::ptr::null_mut();
-        // SAFETY: path is NUL-terminated and out points to writable storage.
-        status(unsafe { sys::cusco_executor_open(path.as_ptr(), n_ctx, gpu_layers, &mut raw) })?;
+        // SAFETY: the path and optional device ID are NUL-terminated and out
+        // points to writable storage. Native code does not retain the strings.
+        status(unsafe {
+            match device_id {
+                Some(id) => sys::cusco_executor_open_on_device(
+                    path.as_ptr(),
+                    n_ctx,
+                    gpu_layers,
+                    id.as_ptr(),
+                    &mut raw,
+                ),
+                None => sys::cusco_executor_open(path.as_ptr(), n_ctx, gpu_layers, &mut raw),
+            }
+        })?;
         NonNull::new(raw).ok_or(Error::Backend(3))
     }
 
@@ -1030,6 +1066,22 @@ mod tests {
             assert!(ids.insert(&device.device_id));
             assert!(!device.name.is_empty());
         }
+    }
+
+    #[test]
+    fn explicit_gpu_selection_never_falls_back_to_default_or_mock() {
+        assert!(matches!(
+            Executor::open_on_device("irrelevant.gguf", 32, 1, ""),
+            Err(Error::Backend(sys::INVALID))
+        ));
+        assert!(matches!(
+            Executor::open_on_device("mock://deterministic", 32, 0, "any-device"),
+            Err(Error::Backend(sys::INVALID))
+        ));
+        assert!(matches!(
+            Executor::open_on_device("irrelevant.gguf", 32, 1, "invalid\0id"),
+            Err(Error::InvalidDeviceId)
+        ));
     }
 
     #[test]

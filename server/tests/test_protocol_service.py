@@ -492,6 +492,8 @@ class ProtocolServiceTests(unittest.TestCase):
         self.assertEqual(gpu_status, 200)
         self.assertEqual(headers.get("cache-control"), "no-store")
         self.assertIsInstance(snapshot["devices"], list)
+        for device in snapshot["devices"]:
+            self.assertEqual(device["placement"], {"status": "unavailable"})
         # The fixture does not own a physical manager; unknown is not zero.
         self.assertIsNone(snapshot["residency"])
         self.assertEqual(snapshot["residency_unavailable_reason"], "unsupported")

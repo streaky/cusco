@@ -31,6 +31,15 @@ pub struct StatusRecord {
     pub residency: Option<serde_json::Value>,
 }
 
+/// The engine's placement decision for a physical accelerator.
+#[derive(Serialize)]
+#[serde(tag = "status", content = "policy", rename_all = "snake_case")]
+pub enum GpuPlacement {
+    Unavailable,
+    BackendAutomatic,
+    Effective(crate::ResolvedGpuPolicy),
+}
+
 #[derive(Serialize)]
 pub struct GpuMemory {
     devices: Vec<GpuDeviceMemory>,
@@ -43,6 +52,7 @@ pub struct GpuMemory {
 struct GpuDeviceMemory {
     device: String,
     name: String,
+    placement: GpuPlacement,
     total_bytes: Option<u64>,
     free_bytes: Option<u64>,
     model_bytes: Option<u64>,
@@ -55,6 +65,7 @@ impl GpuMemory {
         devices: Vec<cusco_executor::AcceleratorMemory>,
         allocations: Result<&[cusco_executor::AcceleratorAllocation], TelemetryUnavailable>,
         residency: Result<DeviceResidency, TelemetryUnavailable>,
+        placement: impl Fn(&cusco_executor::AcceleratorMemory) -> GpuPlacement,
     ) -> Self {
         let devices = devices
             .into_iter()
@@ -79,6 +90,7 @@ impl GpuMemory {
                         )
                 });
                 GpuDeviceMemory {
+                    placement: placement(&device),
                     device: device.device_id,
                     name: device.name,
                     total_bytes: memory_available.then_some(device.total_bytes),
@@ -193,6 +205,7 @@ impl Management {
             devices,
             allocations.as_deref().map_err(|reason| *reason),
             residency,
+            |device| self.server.engine.gpu_placement(device),
         )
     }
     pub fn strategies(&self) -> CompactionStrategyCatalog {
@@ -392,16 +405,74 @@ mod tests {
             vec![device("0"), device("1")],
             Ok(&allocations),
             Err(TelemetryUnavailable::Unsupported),
+            |device| match device.device_id.as_str() {
+                "0" => GpuPlacement::BackendAutomatic,
+                _ => GpuPlacement::Unavailable,
+            },
         );
         assert_eq!(
             serde_json::to_value(memory).unwrap(),
             serde_json::json!({"devices": [
                 {"device": "0", "name": "GPU 0", "total_bytes": 1000, "free_bytes": 800,
+                 "placement": {"status": "backend_automatic"},
                  "model_bytes": 35, "context_bytes": 22, "compute_bytes": 7},
                 {"device": "1", "name": "GPU 1", "total_bytes": 1000, "free_bytes": 800,
+                 "placement": {"status": "unavailable"},
                  "model_bytes": 30, "context_bytes": 20, "compute_bytes": 5}
             ], "residency": null, "allocation_unavailable_reason": null,
                 "residency_unavailable_reason": "unsupported"})
+        );
+    }
+
+    #[test]
+    fn gpu_memory_reports_effective_policy_for_disabled_devices() {
+        let config: crate::DaemonConfig = serde_yaml::from_str(
+            "version: 1
+paths: {database: db, models: models, spill: spill, user_models: local, user_config: user.yaml}
+execution:
+  device_capacity: 8 GiB
+  host_capacity: 8 GiB
+  storage_capacity: 8 GiB
+  context_reserve: 1 MiB
+  gpu_layers: 42
+gpu_groups:
+  parked: {match: {pci_id: '0000:02:00.0'}}
+gpu_overrides:
+  - group: parked
+    enabled: false
+    device_capacity: 2 GiB
+    models: {allow: [model-a], deny: [model-b]}
+    execution: {context_tokens: 1024, publication_interval_tokens: 16}
+",
+        )
+        .unwrap();
+        let id = "stable-backend-id";
+        let pci_id = "0000:02:00.0";
+        let memory = GpuMemory::from_samples(
+            vec![device(id)],
+            Ok(&[]),
+            Err(TelemetryUnavailable::Unsupported),
+            |device| {
+                assert_eq!(device.device_id, id);
+                GpuPlacement::Effective(config.resolve_gpu_policy(&device.name, Some(pci_id)))
+            },
+        );
+        let memory = serde_json::to_value(memory).unwrap();
+        assert_eq!(memory["devices"][0]["device"], id);
+        assert_eq!(
+            memory["devices"][0]["placement"],
+            serde_json::json!({
+                "status": "effective",
+                "policy": {
+                    "matched_groups": ["parked"],
+                    "enabled": false,
+                    "context_tokens": 1024,
+                    "publication_interval_tokens": 16,
+                    "gpu_layers": 42,
+                    "device_capacity": "2147483648 B",
+                    "models": {"allow": [["model-a"]], "deny": ["model-b"]}
+                }
+            })
         );
     }
 
@@ -411,9 +482,14 @@ mod tests {
             vec![device("0")],
             Err(TelemetryUnavailable::Unsupported),
             Err(TelemetryUnavailable::Busy),
+            |_| GpuPlacement::Unavailable,
         );
-        let known =
-            GpuMemory::from_samples(vec![device("0")], Ok(&[]), Ok(DeviceResidency::default()));
+        let known = GpuMemory::from_samples(
+            vec![device("0")],
+            Ok(&[]),
+            Ok(DeviceResidency::default()),
+            |_| GpuPlacement::Unavailable,
+        );
         let unknown = serde_json::to_value(unknown).unwrap();
         let known = serde_json::to_value(known).unwrap();
         for field in ["model_bytes", "context_bytes", "compute_bytes"] {
@@ -438,6 +514,7 @@ mod tests {
                 vec![],
                 Ok(&[]),
                 Err(TelemetryUnavailable::Unsupported),
+                |_| GpuPlacement::Unavailable,
             ))
             .unwrap(),
             serde_json::json!({"devices": [], "residency": null,
@@ -448,6 +525,7 @@ mod tests {
             vec![device("0")],
             Err(TelemetryUnavailable::Busy),
             Ok(DeviceResidency::default()),
+            |_| GpuPlacement::Unavailable,
         );
         let busy_allocations = serde_json::to_value(busy_allocations).unwrap();
         assert_eq!(busy_allocations["allocation_unavailable_reason"], "busy");
@@ -471,6 +549,7 @@ mod tests {
                 context_slots: Some(crate::ContextSlotOccupancy { used: 0, total: 64 }),
                 ..DeviceResidency::default()
             }),
+            |_| GpuPlacement::Unavailable,
         );
         let memory = serde_json::to_value(memory).unwrap();
         assert_eq!(memory["residency"]["protected_bytes"], 512);

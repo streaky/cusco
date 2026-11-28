@@ -57,7 +57,7 @@ impl Daemon {
         }
         cusco_executor::set_debug_logging(config.native_debug);
         let catalog = ModelCatalog::open(&config.paths.database)?;
-        let engine = ResidentEngine::open_with_spill(
+        let engine = ResidentEngine::open_with_gpu_policy(
             ResidencyConfig {
                 device_bytes: config.execution.device_capacity.0,
                 host_bytes: config.execution.host_capacity.0,
@@ -69,6 +69,7 @@ impl Daemon {
                 require_competent: config.execution.require_competent,
             },
             &config.paths.spill,
+            config.has_gpu_policy().then(|| config.clone()),
         )
         .map_err(|error| DaemonError::Startup(error.to_string()))?;
         engine.attach_catalog(catalog.clone());

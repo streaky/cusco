@@ -62,6 +62,36 @@ fn displaced_host_round_trip_is_exact_and_transactional() {
 }
 
 #[test]
+#[ignore = "requires an external GGUF and a GPU"]
+fn explicit_device_restricts_weights_context_and_compute() {
+    let model = std::env::var("CUSCO_TEST_MODEL").expect("CUSCO_TEST_MODEL must name a GGUF");
+    let devices = accelerator_memory();
+    // Exercise a nonfirst device when one is present.
+    let id = &devices
+        .last()
+        .expect("at least one GPU is required")
+        .device_id;
+    let mut executor = Executor::open_on_device(&model, 128, 1, id).unwrap();
+    let tokens = executor.tokenize("selected device").unwrap();
+    executor.decode(&tokens).unwrap();
+    let allocations = executor.accelerator_allocations().unwrap();
+    let [allocation] = allocations.as_slice() else {
+        panic!("expected one GPU allocation entry, got {allocations:?}");
+    };
+    assert_eq!(&allocation.device_id, id);
+    assert!(allocation.weights_bytes > 0);
+    assert!(allocation.context_bytes > 0);
+    assert!(allocation.compute_bytes > 0);
+    assert!(executor.operating_point().device_bytes > 0);
+    drop(executor);
+
+    let mut cpu = Executor::open_on_device(&model, 128, 0, id).unwrap();
+    cpu.decode(&tokens).unwrap();
+    assert!(cpu.accelerator_allocations().unwrap().is_empty());
+    assert_eq!(cpu.operating_point().device_bytes, 0);
+}
+
+#[test]
 #[ignore = "requires the pinned external Gemma GGUF"]
 fn mapping_import_rejects_corruption_without_changing_active_state() {
     let model = std::env::var("CUSCO_TEST_MODEL")

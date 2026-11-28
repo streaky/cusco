@@ -1,6 +1,8 @@
+use crate::gpu_policy::{GpuGroup, GpuOverride};
 use crate::{HttpDebugLevel, SchedulerPolicyConfig, ServerConfig};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -92,6 +94,10 @@ pub struct DaemonConfig {
     pub openapi: OpenApiConfig,
     pub paths: DataPaths,
     pub execution: ExecutionConfig,
+    #[serde(default, deserialize_with = "crate::gpu_policy::deserialize_groups")]
+    pub gpu_groups: BTreeMap<String, GpuGroup>,
+    #[serde(default)]
+    pub gpu_overrides: Vec<GpuOverride>,
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
@@ -320,6 +326,7 @@ impl DaemonConfig {
                 "context_tokens and publication_interval_tokens must be nonzero".into(),
             ));
         }
+        self.validate_gpu_policy()?;
         if self.vision.max_images == 0
             || self.vision.max_encoded_bytes == 0
             || self.vision.max_decoded_bytes == 0
@@ -427,6 +434,8 @@ mod tests {
                 gpu_layers: 0,
                 require_competent: false,
             },
+            gpu_groups: BTreeMap::new(),
+            gpu_overrides: Vec::new(),
             server: ServerConfig::default(),
             scheduler: SchedulerPolicyConfig::default(),
             vision: VisionConfig::default(),

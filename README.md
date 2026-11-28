@@ -95,6 +95,29 @@ decode nor waits between scheduler quanta count toward the dashboard average.
 expose the same data. The cache counters reset on restart and contain no
 prompts, completions, or user identities.
 
+### Place models on selected GPUs
+
+By default llama.cpp chooses the devices. To make Cusco select one GPU per
+resident model, define `gpu_groups` and `gpu_overrides` in `config.yaml`.
+The [operator example](config.example.yaml) shows a family selected by GPU
+name and an individual card selected by PCI bus ID. A group applies the
+same rules to each matching card; it does not pool VRAM or share a cache.
+Only devices visible to the daemon can match. Production Compose exposes
+one GPU by default; to use several, list their host IDs under the service's
+GPU reservation (`deploy.resources.reservations.devices[].device_ids`).
+
+Start with the `execution` defaults. Matching overrides apply in file order
+for GPU layers, context size, checkpoint interval, and per-card budget.
+The daemon-wide capacity still bounds placement across cards. Disabling a
+card is final, and a model must satisfy every matching allow list and none
+of the deny lists. These checks use the catalog model identity, not the
+alias a client types. A disabled card remains visible on `/admin` so you
+can distinguish policy from a missing device.
+When several cards qualify, Cusco prefers the one that can offload the most
+layers, breaking ties by stable device ID. A resident model keeps its card
+for reuse. If none qualifies, the operation fails instead of loading on a
+disabled card or silently falling back to the CPU.
+
 ## What makes it Cusco?
 
 **A context is not a GPU allocation.** Cusco records token branches and maps evaluated prefixes to executor checkpoints. A branch can reuse a matching prefix rather than evaluate those tokens again. A checkpoint captures the state the loaded executor actually needs, including sliding-window or recurrent state where applicable. This is distinct from *compaction*, which deliberately rewrites retained context and can change the answer.

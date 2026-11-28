@@ -95,6 +95,38 @@ execution:
   # supported CPU-only and hybrid CPU/GPU execution; capacity limits still apply.
   require_competent: false
 
+# Optional per-GPU placement. Leave both sections empty for the backend's
+# normal device selection. Selectors use inventory fields shown on /admin;
+# a group names matching cards, not a pool of memory.
+# When a policy is present, even unmatched cards use single-device placement
+# with the base settings. To reserve one, disable it explicitly. If both name
+# and PCI ID are specified, both must match. GPU names and canonical model IDs
+# are case-sensitive; `*` matches any sequence, including `/`. Use the PCI ID
+# from the dashboard for a particular slot, not a CUDA ordinal.
+# Within one allow list any pattern suffices; across rules every allow list
+# must match. An omitted allow list adds no restriction; an empty one denies
+# all models. A deny match or enabled: false cannot be reversed by later rules.
+gpu_groups: {}
+gpu_overrides: []
+# Example (replace the two empty sections above):
+# gpu_groups:
+#   teslas:
+#     match: { name: "Tesla PG500-*" }
+#   reserved:
+#     match: { pci_id: "0000:2d:00.0" }
+# gpu_overrides:
+#   - group: teslas
+#     models:
+#       allow: ["hf://unsloth/*"]
+#       deny: ["hf://unsloth/*-F16.gguf"]
+#     device_capacity: 12 GiB
+#     execution:
+#       gpu_layers: 99
+#       context_tokens: 8192
+#       publication_interval_tokens: 16
+#   - group: reserved
+#     enabled: false
+
 server:
   # Maximum requests admitted to active execution across the daemon.
   active_requests: 16
