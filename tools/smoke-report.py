@@ -106,6 +106,21 @@ def chat_structured_stream(events):
     )
 
 
+def response_terminal(events, status):
+    terminal = events[-1] if events else {}
+    response = terminal.get("response") or {}
+    assert terminal.get("type") == f"response.{status}", f"unexpected terminal event: {terminal.get('type')}"
+    assert response.get("status") == status, f"unexpected terminal status: {response.get('status')}"
+    usage = response.get("usage") or {}
+    assert usage.get("input_tokens", 0) > 0 and usage.get("output_tokens", 0) > 0, f"missing terminal usage: {usage}"
+    return response
+
+
+def budget_limited_response_stream(events):
+    response = response_terminal(events, "incomplete")
+    return (response.get("incomplete_details") or {}).get("reason") == "max_output_tokens"
+
+
 def responses_structured_stream(events):
     text = "".join(
         event.get("delta", "")
@@ -113,7 +128,8 @@ def responses_structured_stream(events):
         if event.get("type") == "response.output_text.delta"
     )
     structured_value(text)
-    return any(event.get("type") == "response.completed" for event in events)
+    response_terminal(events, "completed")
+    return True
 
 
 def sdk_body(response):
@@ -193,7 +209,7 @@ def create_response(payload):
 def response_lifecycle():
     started = time.perf_counter_ns()
     created_id = None
-    deleted = False
+    continued_id = None
     try:
         created = OPENAI.responses.create(
             model=MODEL,
@@ -223,13 +239,24 @@ def response_lifecycle():
             store=True,
             extra_body={"seed": 10},
         )
+        continued_id = continued.id
         assert continued.previous_response_id == created_id, "continuation lost previous_response_id"
         assert continued.output_text, "continued response has no SDK output_text"
 
-        OPENAI.responses.delete(created_id)
-        deleted = True
         try:
-            OPENAI.responses.retrieve(created_id)
+            OPENAI.responses.delete(created_id)
+        except APIStatusError as exc:
+            assert exc.status_code == 409 and exc.code == "lineage_conflict", f"unexpected parent deletion error: {exc}"
+        else:
+            raise AssertionError("deleted a response with a stored successor")
+
+        OPENAI.responses.delete(continued_id)
+        continued_id = None
+        OPENAI.responses.delete(created_id)
+        deleted_id = created_id
+        created_id = None
+        try:
+            OPENAI.responses.retrieve(deleted_id)
         except APIStatusError as exc:
             assert exc.status_code == 404, f"deleted response returned {exc.status_code}"
         else:
@@ -237,7 +264,7 @@ def response_lifecycle():
 
         elapsed = (time.perf_counter_ns() - started) / 1_000_000
         return 200, "application/json", {
-            "id": created_id,
+            "id": deleted_id,
             "continued_id": continued.id,
             "output_text": created.output_text,
             "continued_output_text": continued.output_text,
@@ -247,9 +274,11 @@ def response_lifecycle():
         elapsed = (time.perf_counter_ns() - started) / 1_000_000
         return 0, "application/json", {"error": str(exc)}, elapsed
     finally:
-        if created_id is not None and not deleted:
+        for response_id in (continued_id, created_id):
+            if response_id is None:
+                continue
             try:
-                OPENAI.responses.delete(created_id)
+                OPENAI.responses.delete(response_id)
             except APIStatusError:
                 pass
 
@@ -1046,17 +1075,15 @@ def run():
             stream_response,
             {
                 "model": MODEL,
-                "input": "Reply with exactly: stream-ok",
-                "max_output_tokens": 4,
+                # No one-token output can satisfy the required JSON object.
+                "input": "Return the requested JSON object.",
+                "text": {"format": {"type": "json_schema", "name": "smoke_result", "strict": True, "schema": STRUCTURED_SCHEMA}},
+                "max_output_tokens": 1,
                 "temperature": 0,
                 "seed": 10,
                 "stream": True,
             },
-            lambda events: any(
-                event.get("type") == "response.completed"
-                and isinstance(event.get("response", {}).get("usage"), dict)
-                for event in events
-            ),
+            budget_limited_response_stream,
         ),
         (
             "responses_structured_output_sse",
@@ -1083,6 +1110,8 @@ def run():
     for name, request_stream, payload, terminal_check in stream_cases:
         started = time.perf_counter_ns()
         status = 0
+        events = []
+        ids = None
         try:
             status, content_type, events, elapsed_ms = stream_call(
                 lambda: request_stream(payload)
@@ -1094,9 +1123,7 @@ def run():
             passed, error = True, None
             stats["passed"] += 1
         except (AssertionError, ValueError, urllib.error.URLError) as exc:
-            events = []
             elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000
-            ids = None
             passed, error = False, str(exc)
             stats["failed"] += 1
         stats["requests"] += 1
@@ -1106,7 +1133,7 @@ def run():
                 "name": name,
                 "method": "POST",
                 "path": path,
-                "status": status if "status" in locals() else 0,
+                "status": status,
                 "latency_ms": round(elapsed_ms, 3),
                 "passed": passed,
                 "error": error,
