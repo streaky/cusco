@@ -1334,6 +1334,105 @@ mod tests {
     }
 
     #[test]
+    fn publication_failure_keeps_the_prior_mapping_reusable() {
+        let engine = MappedEngine::open("mock://deterministic", 4096, 0, 1 << 30, 1 << 30).unwrap();
+        let control =
+            MappedEngine::open("mock://deterministic", 4096, 0, 1 << 30, 1 << 30).unwrap();
+        let model = model();
+        let prompt = "a".repeat(2 * DEFAULT_PUBLICATION_INTERVAL_TOKENS);
+        let baseline = control
+            .generate_collected(test_request(&model, &prompt, 2, &[]))
+            .unwrap();
+        let mut session = engine
+            .start_mapped_session(test_request(&model, &prompt, 2, &[]))
+            .unwrap();
+        assert!(matches!(session.step().unwrap(), SessionStep::Progress(_)));
+        assert!(matches!(session.step().unwrap(), SessionStep::Progress(_)));
+        assert_eq!(session.evaluated, DEFAULT_PUBLICATION_INTERVAL_TOKENS);
+        let context = session.logical_context.unwrap();
+        let prior = session.parent.unwrap();
+
+        let (binding, table, identity, revision, host_used, blocker, pending) = {
+            let mut state = engine.state.lock();
+            let identity = state.resident[&prior].native.as_ref().unwrap().identity();
+            let revision = state.logical.context(context).unwrap().revision;
+            let physical = &mut state.physical;
+            let binding = physical.active_binding(EXECUTION_SLOT);
+            assert_eq!(binding.unwrap().1, prior);
+            let table = physical.device_block_table(EXECUTION_SLOT).unwrap().id;
+            let capacity = physical.metrics();
+
+            // Pin an already-device-resident block with a pending transition.
+            // The publication precheck sees room, but promotion cannot evict it.
+            let blocker_mapping = EvaluatedPrefixId([0xff; 32]);
+            let blocker = physical
+                .register(
+                    blocker_mapping,
+                    Component::GlobalKv,
+                    1,
+                    capacity.device_total - capacity.device_active,
+                    Tier::Device,
+                    0,
+                )
+                .unwrap();
+            let (pending, _, _) = physical
+                .prepare_transition(
+                    LogicalContextId(0),
+                    1,
+                    blocker_mapping,
+                    1,
+                    ComponentMask::GLOBAL_KV,
+                    &[blocker],
+                    false,
+                )
+                .unwrap();
+            (
+                binding,
+                table,
+                identity,
+                revision,
+                capacity.host_used,
+                blocker,
+                pending,
+            )
+        };
+
+        assert!(matches!(
+            session.step(),
+            Err(Error::State(message))
+                if message == cusco_physical_manager::Error::DeviceCapacity.to_string()
+        ));
+        assert_eq!(session.evaluated, prompt.len());
+        assert_eq!(session.parent, Some(prior));
+        {
+            let mut state = engine.state.lock();
+            // Check before dropping the failed session: Drop also reactivates the prior mapping.
+            assert_eq!(state.executor.mapping_metrics().active_identity, identity);
+            assert_eq!(state.logical.context(context).unwrap().revision, revision);
+            assert_eq!(state.physical.active_binding(EXECUTION_SLOT), binding);
+            assert_eq!(
+                state
+                    .physical
+                    .device_block_table(EXECUTION_SLOT)
+                    .unwrap()
+                    .id,
+                table
+            );
+            assert_eq!(state.physical.metrics().host_used, host_used);
+            state.physical.abort_transition(pending).unwrap();
+            state.physical.release_logical_reference(blocker).unwrap();
+        }
+        drop(session);
+
+        let retried = engine
+            .generate_collected(test_request(&model, &prompt, 2, &[]))
+            .unwrap();
+        assert_eq!(retried.cached_tokens, DEFAULT_PUBLICATION_INTERVAL_TOKENS);
+        assert_eq!(retried.pieces, baseline.pieces);
+        assert_eq!(retried.successor_tokens, baseline.successor_tokens);
+    }
+
+    #[test]
     fn dropping_unpublished_session_reactivates_root_mapping() {
         let engine = MappedEngine::open("mock://deterministic", 4096, 0, 1 << 30, 1 << 30).unwrap();
         let root_identity = engine.state.lock().root.identity();
