@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>GPU memory and cache · Cusco</title>
+  <style>
+    :root { color-scheme: light dark; --reused: #167d73; --new: #9a5b23; }
+    body { margin: 0; font: 1rem/1.5 system-ui, sans-serif; }
+    main { max-width: 76rem; margin: 3rem auto; padding: 0 1.5rem; }
+    @media (max-width: 36rem) { main { margin: 1.5rem auto; padding: 0 1rem; } }
+    a { color: inherit; text-underline-offset: .2em; }
+    header { margin: 2rem 0 1.5rem; }
+    h1 { margin: 0; font-size: clamp(2rem, 6vw, 3.5rem); line-height: 1.1; letter-spacing: -.04em; }
+    header p { max-width: 62ch; }
+    button, input { font: inherit; padding: .45rem .7rem; }
+    label { display: block; margin-bottom: .3rem; font-weight: 600; }
+    section { margin-top: 2rem; }
+    article + article { margin-top: 1.5rem; }
+    article h3 { overflow-wrap: anywhere; }
+    [role="status"] { min-height: 1.5em; }
+    dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: .75rem; }
+    dl div { padding: .8rem 1rem; border: 1px solid GrayText; border-radius: .6rem; }
+    dt { font-size: .875rem; }
+    dd { margin: .25rem 0 0; font-size: 1.5rem; font-weight: 650; overflow-wrap: anywhere; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    th, td { padding: .75rem; border-bottom: 1px solid GrayText; text-align: right; }
+    th:first-child { text-align: left; }
+    tbody th { min-width: 12rem; overflow-wrap: anywhere; }
+    small { display: block; font-weight: normal; }
+    .bar { display: flex; min-width: 7rem; height: .85rem; overflow: hidden; border-radius: .3rem; outline: 1px solid GrayText; }
+    .reused { background: var(--reused); }
+    .new { background: var(--new); }
+    .key { display: inline-block; width: .85em; height: .85em; margin-right: .25rem; border-radius: .15rem; }
+    .allocation-bar { min-width: 0; height: 1.25rem; }
+    .allocation-bar > span { flex: none; }
+    .gpu-model { background: #3974bf; }
+    .gpu-context { background: #167d73; }
+    .gpu-compute { background: #a7621c; }
+    .gpu-unattributed { background: #78599d; }
+    .gpu-free { background: #9ca8b3; }
+    .gpu-used { background: #53667c; }
+    .allocation-key dt { display: flex; align-items: baseline; gap: .25rem; }
+    .allocation-key .key { flex: none; }
+    .occupancy { display: block; width: 100%; max-width: 24rem; height: 1.25rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <a href="/">← Cusco home</a>
+    <header>
+      <h1>Cusco dashboard</h1>
+      <p>Device memory and generation cache analytics for this daemon.</p>
+    </header>
+    <button id="refresh" type="button" disabled>Refresh</button>
+    <p id="auth-status" role="status" hidden></p>
+    <noscript>The dashboard requires JavaScript.</noscript>
+    <form id="authorization" autocomplete="off" hidden>
+      <label for="bearer">Bearer token</label>
+      <input id="bearer" type="password" autocomplete="off" aria-describedby="credential-note" required>
+      <button type="submit">Load analytics</button>
+      <p id="credential-note">The token is kept only in this page’s memory and sent in the Authorization header.</p>
+    </form>
+    <section aria-labelledby="gpu-title">
+      <h2 id="gpu-title">GPU memory</h2>
+      <p>Each bar spans the device’s total memory. Estimated unattributed usage is device-wide usage minus Cusco’s reported allocations and may include other processes and driver overhead.</p>
+      <p id="gpu-status" role="status">Loading GPU memory…</p>
+      <div id="gpu-results"></div>
+    </section>
+    <section id="residency" aria-labelledby="residency-title" hidden>
+      <h2 id="residency-title">Cache residency</h2>
+      <p id="residency-unavailable">Cache residency data is unavailable.</p>
+      <div id="residency-details" hidden>
+        <p>Aggregate accounting by Cusco’s cache manager, not a device memory measurement. Protected state can’t be evicted right now; warm state can. Reservations commit headroom for growth, transitions, or transfers still finishing after a transition was aborted.</p>
+        <div id="residency-metrics"></div>
+        <h3>Context occupancy</h3>
+        <p>Logical positions in active native sequences, not physical KV slots or per-GPU memory. Serialized cache state is not counted.</p>
+        <div id="context-occupancy"></div>
+      </div>
+    </section>
+    <section aria-labelledby="cache-title">
+      <h2 id="cache-title">Cache analytics</h2>
+      <p>Actual prefill for generations that completed successfully since this daemon started. In-progress and failed generations are not counted. Totals reset on restart.</p>
+      <p id="cache-status" role="status">Loading cache analytics…</p>
+      <div id="results" hidden>
+        <h3>Totals</h3>
+        <dl>
+          <div><dt>Completed generations</dt><dd id="requests"></dd></div>
+          <div><dt>Input tokens</dt><dd id="input"></dd></div>
+          <div><dt>Reused tokens</dt><dd id="reused"></dd></div>
+          <div><dt>New tokens</dt><dd id="new"></dd></div>
+          <div><dt>Token reuse</dt><dd id="reuse-rate"></dd></div>
+          <div><dt>Total prefill</dt><dd id="prefill"></dd></div>
+        </dl>
+        <p>Token reuse is all reused tokens divided by all input tokens.</p>
+        <h3 id="models-title">By model</h3>
+        <p><span class="key reused" aria-hidden="true"></span>Reused (left) · <span class="key new" aria-hidden="true"></span>New (right). Average prefill is measured total prefill time divided by completed generations.</p>
+        <div class="table-wrap" role="region" aria-labelledby="models-title" tabindex="0">
+          <table aria-labelledby="models-title">
+            <thead><tr>
+              <th scope="col">Model and revision</th>
+              <th scope="col">Generations</th>
+              <th scope="col">Input</th>
+              <th scope="col">Reused</th>
+              <th scope="col">New</th>
+              <th scope="col">Token reuse</th>
+              <th scope="col">Avg. prefill</th>
+            </tr></thead>
+            <tbody id="model-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+  <script>
+    (() => {
+      const byId = (id) => document.getElementById(id);
+      const authStatus = byId('auth-status');
+      const gpuStatus = byId('gpu-status');
+      const cacheStatus = byId('cache-status');
+      const gpuResults = byId('gpu-results');
+      const refresh = byId('refresh');
+      const form = byId('authorization');
+      const bearer = byId('bearer');
+      const results = byId('results');
+      const rows = byId('model-rows');
+      const count = new Intl.NumberFormat();
+      const percent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 });
+      const time = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 4 });
+      let token = '';
+      let loading = false;
+
+      function duration(ns) {
+        if (ns >= 1e9) return `${time.format(ns / 1e9)} s`;
+        if (ns >= 1e6) return `${time.format(ns / 1e6)} ms`;
+        if (ns >= 1e3) return `${time.format(ns / 1e3)} µs`;
+        return `${time.format(ns)} ns`;
+      }
+
+      function validCount(value) {
+        return Number.isInteger(value) && value >= 0;
+      }
+
+      function formatBytes(bytes) {
+        const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+        const unit = bytes ? Math.min(units.length - 1, Math.floor(Math.log2(bytes) / 10)) : 0;
+        return `${time.format(bytes / 1024 ** unit)} ${units[unit]}`;
+      }
+
+      function memoryMetrics(entries) {
+        const metrics = document.createElement('dl');
+        metrics.className = 'allocation-key';
+        for (const [label, bytes, kind] of entries) {
+          const metric = document.createElement('div');
+          const term = document.createElement('dt');
+          if (kind) {
+            const swatch = document.createElement('span');
+            swatch.className = `key ${kind}`;
+            swatch.setAttribute('aria-hidden', 'true');
+            term.append(swatch);
+          }
+          term.append(label);
+          const value = document.createElement('dd');
+          value.textContent = validCount(bytes) ? formatBytes(bytes) : 'Unavailable';
+          if (validCount(bytes)) value.title = `${count.format(bytes)} bytes`;
+          metric.append(term, value);
+          metrics.append(metric);
+        }
+        return metrics;
+      }
+
+      function deviceCard(device) {
+        const card = document.createElement('article');
+        const title = document.createElement('h3');
+        title.textContent = `${device.name} (${device.device})`;
+        const total = device.total_bytes;
+        const free = device.free_bytes;
+        const hasTotal = validCount(total) && total > 0;
+        const hasUsage = hasTotal && validCount(free) && free <= total;
+        const used = hasUsage ? total - free : null;
+        const allocations = [
+          ['Model', device.model_bytes, 'gpu-model'],
+          ['Context', device.context_bytes, 'gpu-context'],
+          ['Compute', device.compute_bytes, 'gpu-compute'],
+        ];
+        const tracked = allocations.every(([, bytes]) => validCount(bytes))
+          ? allocations.reduce((sum, [, bytes]) => sum + bytes, 0)
+          : null;
+        const hasBreakdown = hasUsage && tracked !== null && tracked <= used;
+        const summary = document.createElement('p');
+        summary.textContent = hasUsage
+          ? `${formatBytes(used)} used of ${formatBytes(total)} total.` +
+            (hasBreakdown ? '' : tracked === null
+              ? ' Allocation breakdown unavailable.'
+              : ' Reported allocations exceed device-wide usage; breakdown not shown.')
+          : 'Device-wide usage is unavailable.';
+        card.append(title, summary);
+        const freeEntry = ['Free', hasUsage ? free : null, hasUsage ? 'gpu-free' : null];
+        if (hasUsage) {
+          const entries = hasBreakdown
+            ? [...allocations, ['Estimated unattributed', used - tracked, 'gpu-unattributed'], freeEntry]
+            : [['Used (device-wide)', used, 'gpu-used'], freeEntry];
+          const bar = document.createElement('div');
+          bar.className = 'bar allocation-bar';
+          bar.setAttribute('aria-hidden', 'true');
+          for (const [, bytes, kind] of entries) {
+            if (bytes === 0) continue;
+            const segment = document.createElement('span');
+            segment.className = kind;
+            segment.style.width = `${100 * bytes / total}%`;
+            bar.append(segment);
+          }
+          card.append(bar, memoryMetrics(entries));
+        } else {
+          card.append(memoryMetrics([['Total', hasTotal ? total : null], freeEntry]));
+        }
+        if (!hasBreakdown) {
+          const heading = document.createElement('h4');
+          heading.textContent = 'Reported allocations';
+          card.append(heading, memoryMetrics(allocations.map(([label, bytes]) => [label, bytes])));
+        }
+        return card;
+      }
+
+      function renderResidency(residency) {
+        const available = residency != null;
+        byId('residency-unavailable').hidden = available;
+        byId('residency-details').hidden = !available;
+        if (available) {
+          byId('residency-metrics').replaceChildren(memoryMetrics([
+            ['Protected', residency.protected_bytes],
+            ['Warm', residency.warm_bytes],
+            ['Growth reserved', residency.growth_reserved_bytes],
+            ['Transition reserved', residency.transition_reserved_bytes],
+            ['Detached reserved', residency.detached_reserved_bytes],
+          ]));
+          const slots = residency.context_slots;
+          const occupancy = byId('context-occupancy');
+          if (!slots || !validCount(slots.used) || !validCount(slots.total) || slots.used > slots.total) {
+            occupancy.textContent = 'Logical context occupancy is unavailable.';
+          } else {
+            occupancy.textContent = `${count.format(slots.used)} of ${count.format(slots.total)} logical context positions used.`;
+            if (slots.total > 0) {
+              const meter = document.createElement('meter');
+              meter.className = 'occupancy';
+              meter.setAttribute('aria-hidden', 'true');
+              meter.max = slots.total;
+              meter.value = slots.used;
+              occupancy.append(meter);
+            }
+          }
+        }
+        byId('residency').hidden = false;
+      }
+
+      function modelRow(model) {
+        const row = document.createElement('tr');
+        const name = document.createElement('th');
+        name.scope = 'row';
+        name.textContent = model.model;
+        const revision = document.createElement('small');
+        revision.textContent = model.model_revision;
+        name.append(revision);
+        row.append(name);
+        for (const key of ['requests', 'input_tokens', 'cached_tokens', 'uncached_tokens']) {
+          row.insertCell().textContent = count.format(model[key]);
+        }
+        const reuse = row.insertCell();
+        reuse.textContent = '—';
+        if (model.input_tokens > 0) {
+          reuse.textContent = percent.format(model.cached_tokens / model.input_tokens);
+          const bar = document.createElement('div');
+          bar.className = 'bar';
+          bar.setAttribute('aria-hidden', 'true');
+          for (const [kind, tokens] of [['reused', model.cached_tokens], ['new', model.uncached_tokens]]) {
+            const segment = document.createElement('span');
+            segment.className = kind;
+            segment.style.width = `${100 * tokens / model.input_tokens}%`;
+            bar.append(segment);
+          }
+          reuse.append(bar);
+        }
+        row.insertCell().textContent = model.requests > 0 ? duration(model.prefill_ns / model.requests) : '—';
+        return row;
+      }
+
+      function render(models) {
+        const totals = { requests: 0, input_tokens: 0, cached_tokens: 0, uncached_tokens: 0, prefill_ns: 0 };
+        const modelRows = document.createDocumentFragment();
+        for (const model of models) {
+          for (const key of Object.keys(totals)) totals[key] += model[key];
+          modelRows.append(modelRow(model));
+        }
+        rows.replaceChildren(modelRows);
+        byId('requests').textContent = count.format(totals.requests);
+        byId('input').textContent = count.format(totals.input_tokens);
+        byId('reused').textContent = count.format(totals.cached_tokens);
+        byId('new').textContent = count.format(totals.uncached_tokens);
+        byId('reuse-rate').textContent = totals.input_tokens > 0 ? percent.format(totals.cached_tokens / totals.input_tokens) : '—';
+        byId('prefill').textContent = duration(totals.prefill_ns);
+        results.hidden = models.length === 0;
+      }
+
+      async function loadSection(path, status, label, headers, show) {
+        status.textContent = `Loading ${label}…`;
+        try {
+          const response = await fetch(path, {
+            headers, cache: 'no-store', credentials: 'omit', redirect: 'error',
+          });
+          if (response.status === 401) {
+            status.textContent = `Authorization required for ${label}.`;
+            return true;
+          }
+          if (!response.ok) throw new Error('Analytics request failed');
+          status.textContent = show(await response.json());
+        } catch {
+          status.textContent = `Could not load ${label}. Use Refresh to try again.`;
+        }
+        return false;
+      }
+
+      async function load() {
+        if (loading) return;
+        loading = true;
+        refresh.disabled = true;
+        form.hidden = true;
+        authStatus.hidden = true;
+        results.hidden = true;
+        gpuResults.replaceChildren();
+        byId('residency').hidden = true;
+        const headers = { Accept: 'application/json' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const unauthorized = await Promise.all([
+          loadSection('/cusco/v1/analytics/gpu-memory', gpuStatus, 'GPU memory', headers, ({ devices, residency }) => {
+            gpuResults.replaceChildren(...devices.map(deviceCard));
+            renderResidency(residency);
+            return devices.length ? 'GPU memory loaded.' : 'No GPU memory data is available. The daemon may be running without GPU devices.';
+          }),
+          loadSection('/cusco/v1/analytics/cache', cacheStatus, 'cache analytics', headers, ({ models }) => {
+            render(models);
+            return models.length ? 'Cache analytics loaded.' : 'No generations have completed successfully since the daemon started.';
+          }),
+        ]);
+        if (unauthorized.some(Boolean)) {
+          authStatus.textContent = token ? 'The bearer token was not accepted.' : 'A bearer token is required.';
+          token = '';
+          authStatus.hidden = false;
+          form.hidden = false;
+          bearer.focus();
+        }
+        loading = false;
+        refresh.disabled = false;
+      }
+
+      form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        token = bearer.value.trim();
+        bearer.value = '';
+        load();
+      });
+      refresh.addEventListener('click', load);
+      load();
+    })();
+  </script>
+</body>
+</html>

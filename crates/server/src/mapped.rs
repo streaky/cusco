@@ -1,6 +1,6 @@
 use crate::{
-    EngineOutput, EngineRequest, Error, ExecutionSession, InferenceEngine, PrefillMetrics,
-    QuantumKind, QuantumObservation, SessionStep,
+    ContextSlotOccupancy, DeviceResidency, EngineOutput, EngineRequest, Error, ExecutionSession,
+    InferenceEngine, PrefillMetrics, QuantumKind, QuantumObservation, SessionStep,
 };
 use cusco_context_store::{
     AdapterEpoch, ComponentMask, ContextStore, EvaluatedPrefixId, LogicalContextId, ModelEpoch,
@@ -714,6 +714,33 @@ impl InferenceEngine for MappedEngine {
 
     fn demote_inactive(&self) -> Result<usize, Error> {
         self.spill_inactive_mappings()
+    }
+
+    fn accelerator_allocations(&self) -> Option<Vec<cusco_executor::AcceleratorAllocation>> {
+        self.state
+            .try_lock()?
+            .executor
+            .accelerator_allocations()
+            .ok()
+    }
+
+    fn device_residency(&self) -> Option<DeviceResidency> {
+        let state = self.state.try_lock()?;
+        let metrics = state.physical.metrics();
+        Some(DeviceResidency {
+            protected_bytes: metrics.device_protected as u64,
+            warm_bytes: metrics.device_warm as u64,
+            growth_reserved_bytes: metrics.device_growth_reserved as u64,
+            transition_reserved_bytes: metrics.device_transition_reserved as u64,
+            detached_reserved_bytes: metrics.device_detached_transfer_reserved as u64,
+            context_slots: state
+                .executor
+                .context_slots()
+                .map(|slots| ContextSlotOccupancy {
+                    used: u64::from(slots.used),
+                    total: u64::from(slots.total),
+                }),
+        })
     }
 }
 

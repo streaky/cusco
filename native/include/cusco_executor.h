@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define CUSCO_EXECUTOR_ABI_VERSION 17u
+#define CUSCO_EXECUTOR_ABI_VERSION 18u
 
 typedef struct cusco_executor cusco_executor;
 typedef struct cusco_representation cusco_representation;
@@ -75,6 +75,29 @@ cusco_capabilities cusco_executor_capabilities(const cusco_executor *);
 cusco_operating_point cusco_executor_operating_point(const cusco_executor *);
 /* Reports currently free memory across visible accelerator devices. */
 uint64_t cusco_executor_free_accelerator_bytes(void);
+/* Device IDs use the backend's stable identifier (e.g. PCI bus ID), with the
+ * backend device name as fallback. Counters are reported as-is: zero total can
+ * indicate an unavailable reading, and iGPUs can report shared system memory.
+ * Visitors run synchronously; strings are borrowed for the call only. */
+typedef void (*cusco_accelerator_memory_visitor)(
+    void *, const char * device_id, const char * name, uint64_t total_bytes, uint64_t free_bytes);
+void cusco_executor_visit_accelerator_memory(cusco_accelerator_memory_visitor, void *);
+
+/* Visits the executor's currently allocated non-host buffers, grouped by GPU.
+ * The caller must exclusively own the executor for this query. */
+typedef void (*cusco_accelerator_allocation_visitor)(
+    void *, const char * device_id, uint64_t weights_bytes, uint64_t context_bytes,
+    uint64_t compute_bytes);
+cusco_status cusco_executor_visit_accelerator_allocations(
+    const cusco_executor *, cusco_accelerator_allocation_visitor, void *);
+
+/* Returns 1 on a valid sample and 0 if unavailable. The caller must
+ * exclusively own the executor. Used is the active native sequence's
+ * maximum logical position plus one (zero if empty); total is its logical
+ * context capacity. Neither value counts physical KV cells or host blobs. */
+uint32_t cusco_executor_context_slots(
+    const cusco_executor *, uint32_t * used, uint32_t * total);
+
 /* Controls process-wide llama.cpp/GGML debug-level output. Informational,
  * warning, and error messages remain enabled. Call before executor use. */
 void cusco_executor_set_debug_logging(int32_t enabled);

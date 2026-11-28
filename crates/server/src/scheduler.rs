@@ -1,6 +1,7 @@
 use crate::{
-    EngineOutput, EngineRequest, Error, ExecutionSession, InferenceEngine, PrioritySource,
-    QuantumKind, QuantumObservation, SchedulerPolicyConfig, SchedulingClass, SessionStep,
+    DeviceResidency, EngineOutput, EngineRequest, Error, ExecutionSession, InferenceEngine,
+    PrioritySource, QuantumKind, QuantumObservation, SchedulerPolicyConfig, SchedulingClass,
+    SessionStep,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -674,6 +675,14 @@ impl InferenceEngine for WorkloadScheduler {
 
     fn demote_inactive(&self) -> Result<usize, Error> {
         self.inner.demote_inactive()
+    }
+
+    fn accelerator_allocations(&self) -> Option<Vec<cusco_executor::AcceleratorAllocation>> {
+        self.inner.accelerator_allocations()
+    }
+
+    fn device_residency(&self) -> Option<DeviceResidency> {
+        self.inner.device_residency()
     }
 
     fn residency_status(&self) -> Option<Value> {

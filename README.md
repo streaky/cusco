@@ -57,6 +57,33 @@ jq -n --arg m "$model" --arg id "$id" \
   '{model:$m, previous_response_id:$id, input:"What are its rings made of?"}' | respond
 ```
 
+### Inspect GPU memory and cache reuse
+
+Open `/admin` on the running service (by default `http://127.0.0.1:11443/admin`).
+If prompted, enter the same bearer token used for the control plane. GPU
+memory is a current snapshot for each device, not the configured budget.
+Each horizontal bar spans one GPU's total memory: model weights, context
+buffers, compute buffers, other used memory, and free memory. When the
+breakdown is unavailable, the chart shows only device-wide used and free.
+
+**Cache residency** is separate. It shows how much represented state Cusco
+must protect and how much warm state it can evict, plus capacity reserved
+for growth and transfers across resident models. These are manager-accounted
+bytes, not extra VRAM to add to a GPU's bar. Eviction can make space inside a
+context buffer without returning that buffer to the driver.
+Context occupancy shows the active mappings' logical token positions against
+their context capacity. It is not a count of physical KV cells or a per-GPU
+byte measurement. A saved branch is not a second live context buffer.
+
+Cache counters cover completed generations since this daemon started, grouped by model and
+revision. **Token reuse** is total cached input tokens divided by total input
+tokens, not the percentage of requests that hit the cache. Average prefill
+time measures observed work, not a prediction of time or money saved.
+
+`GET /cusco/v1/analytics/gpu-memory` and `GET /cusco/v1/analytics/cache`
+expose the same data. The cache counters reset on restart and contain no
+prompts, completions, or user identities.
+
 ## What makes it Cusco?
 
 **A context is not a GPU allocation.** Cusco records token branches and maps evaluated prefixes to executor checkpoints. A branch can reuse a matching prefix rather than evaluate those tokens again. A checkpoint captures the state the loaded executor actually needs, including sliding-window or recurrent state where applicable. This is distinct from *compaction*, which deliberately rewrites retained context and can change the answer.

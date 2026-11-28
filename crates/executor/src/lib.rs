@@ -1,6 +1,10 @@
 use cusco_executor_sys as sys;
 use serde::Serialize;
-use std::{ffi::CString, ptr::NonNull, sync::Arc};
+use std::{
+    ffi::{CStr, CString, c_char, c_void},
+    ptr::NonNull,
+    sync::Arc,
+};
 use thiserror::Error;
 
 pub const ABI_VERSION: &str = sys::ABI_VERSION;
@@ -32,10 +36,70 @@ pub fn free_accelerator_bytes() -> u64 {
     // SAFETY: this process-wide query has no pointer arguments or ownership.
     unsafe { sys::cusco_executor_free_accelerator_bytes() }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceleratorMemory {
+    pub device_id: String,
+    pub name: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceleratorAllocation {
+    pub device_id: String,
+    pub weights_bytes: u64,
+    pub context_bytes: u64,
+    pub compute_bytes: u64,
+}
+
+/// Live memory counters for each GPU exposed by the backend; empty on CPU-only hosts.
+/// The device ID identifies the same backend device in executor allocation samples.
+/// These are raw backend counters; a zero total can indicate unavailable telemetry.
+pub fn accelerator_memory() -> Vec<AcceleratorMemory> {
+    unsafe extern "C" fn collect(
+        data: *mut c_void,
+        device_id: *const c_char,
+        name: *const c_char,
+        total_bytes: u64,
+        free_bytes: u64,
+    ) {
+        // SAFETY: the synchronous native visitor receives our exclusive vector
+        // pointer and supplies NUL-terminated strings valid for this call.
+        unsafe {
+            (*data.cast::<Vec<AcceleratorMemory>>()).push(AcceleratorMemory {
+                device_id: CStr::from_ptr(device_id).to_string_lossy().into_owned(),
+                name: CStr::from_ptr(name).to_string_lossy().into_owned(),
+                total_bytes,
+                free_bytes,
+            });
+        }
+    }
+
+    let mut devices = Vec::new();
+    // SAFETY: the visitor is synchronous and does not retain the vector pointer.
+    unsafe {
+        sys::cusco_executor_visit_accelerator_memory(
+            collect,
+            std::ptr::from_mut(&mut devices).cast(),
+        );
+    }
+    devices
+}
+
 pub fn set_debug_logging(enabled: bool) {
     // SAFETY: this process-wide setting has no pointer or ownership arguments
     // and is configured before executor activity begins.
     unsafe { sys::cusco_executor_set_debug_logging(i32::from(enabled)) }
+}
+
+/// Logical positions of the active native sequence, not physical KV cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextSlots {
+    /// Highest live position plus one, or zero when the sequence is empty.
+    pub used: u32,
+    /// The backend's effective logical per-sequence capacity, including padding.
+    pub total: u32,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -244,6 +308,53 @@ impl Executor {
             raw,
             lifetime: Arc::new(ExecutorLifetime { raw }),
         })
+    }
+
+    /// Samples this executor's non-host model, context, and compute allocations by GPU.
+    pub fn accelerator_allocations(&mut self) -> Result<Vec<AcceleratorAllocation>, Error> {
+        unsafe extern "C" fn collect(
+            data: *mut c_void,
+            device_id: *const c_char,
+            weights_bytes: u64,
+            context_bytes: u64,
+            compute_bytes: u64,
+        ) {
+            // SAFETY: the synchronous visitor receives our exclusive vector pointer
+            // and a NUL-terminated device identifier valid for this call.
+            unsafe {
+                (*data.cast::<Vec<AcceleratorAllocation>>()).push(AcceleratorAllocation {
+                    device_id: CStr::from_ptr(device_id).to_string_lossy().into_owned(),
+                    weights_bytes,
+                    context_bytes,
+                    compute_bytes,
+                });
+            }
+        }
+
+        let mut devices = Vec::new();
+        // SAFETY: this executor is exclusively borrowed, and the synchronous
+        // native visitor does not retain the vector pointer.
+        status(unsafe {
+            sys::cusco_executor_visit_accelerator_allocations(
+                self.raw.as_ptr(),
+                collect,
+                std::ptr::from_mut(&mut devices).cast(),
+            )
+        })?;
+        devices.sort_unstable_by(|a: &AcceleratorAllocation, b| a.device_id.cmp(&b.device_id));
+        Ok(devices)
+    }
+
+    /// Samples the active native sequence without inspecting serialized mappings.
+    /// Returns `None` when the backend cannot provide a valid logical sample.
+    pub fn context_slots(&self) -> Option<ContextSlots> {
+        let mut slots = ContextSlots { used: 0, total: 0 };
+        // SAFETY: the executor is live and not shared across threads; native
+        // code only reads it and writes to the two disjoint output fields.
+        let available = unsafe {
+            sys::cusco_executor_context_slots(self.raw.as_ptr(), &mut slots.used, &mut slots.total)
+        };
+        (available != 0).then_some(slots)
     }
 
     pub fn capabilities(&self) -> Capabilities {
@@ -908,6 +1019,28 @@ mod tests {
         assert_eq!(status(5), Err(Error::Incompatible));
         assert_eq!(status(6), Err(Error::RollbackFailed));
         assert_eq!(status(3), Err(Error::Backend(3)));
+    }
+
+    #[test]
+    fn accelerator_memory_reports_distinct_backend_devices() {
+        let devices = accelerator_memory();
+        let mut ids = std::collections::HashSet::new();
+        for device in &devices {
+            assert!(!device.device_id.is_empty());
+            assert!(ids.insert(&device.device_id));
+            assert!(!device.name.is_empty());
+        }
+    }
+
+    #[test]
+    fn mock_executor_has_no_native_memory_telemetry_even_after_decode() {
+        let mut executor = Executor::open("mock://deterministic", 32, 0).unwrap();
+        assert_eq!(executor.capabilities().abi_version.to_string(), ABI_VERSION);
+        assert!(executor.accelerator_allocations().unwrap().is_empty());
+        assert_eq!(executor.context_slots(), None);
+        executor.decode(&[42]).unwrap();
+        assert!(executor.accelerator_allocations().unwrap().is_empty());
+        assert_eq!(executor.context_slots(), None);
     }
 
     #[test]

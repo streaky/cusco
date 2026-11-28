@@ -64,6 +64,24 @@ pub struct ResidencyMetrics {
     pub sessions: usize,
 }
 
+/// Manager-accounted device residency and reservations, not backend allocations.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct DeviceResidency {
+    pub protected_bytes: u64,
+    pub warm_bytes: u64,
+    pub growth_reserved_bytes: u64,
+    pub transition_reserved_bytes: u64,
+    pub detached_reserved_bytes: u64,
+    pub context_slots: Option<ContextSlotOccupancy>,
+}
+
+/// Logical context position extent and capacity, not physical KV cell usage.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ContextSlotOccupancy {
+    pub used: u64,
+    pub total: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ResidentModelStatus {
     pub id: String,
@@ -816,6 +834,51 @@ impl InferenceEngine for ResidentEngine {
         }))
     }
 
+    fn accelerator_allocations(&self) -> Option<Vec<cusco_executor::AcceleratorAllocation>> {
+        let state = self.state.try_lock()?;
+        let mut allocations = Vec::new();
+        // Include draining models and contexts marked demoted for budgeting:
+        // the backend, not the residency policy, knows what is still allocated.
+        for entry in state.entries.values() {
+            allocations.extend(entry.engine.accelerator_allocations()?);
+        }
+        Some(allocations)
+    }
+
+    fn device_residency(&self) -> Option<DeviceResidency> {
+        let state = self.state.try_lock()?;
+        let mut aggregate = DeviceResidency {
+            context_slots: (!state.entries.is_empty()).then_some(ContextSlotOccupancy::default()),
+            ..DeviceResidency::default()
+        };
+        for entry in state.entries.values() {
+            let sample = entry.engine.device_residency()?;
+            aggregate.protected_bytes = aggregate
+                .protected_bytes
+                .saturating_add(sample.protected_bytes);
+            aggregate.warm_bytes = aggregate.warm_bytes.saturating_add(sample.warm_bytes);
+            aggregate.growth_reserved_bytes = aggregate
+                .growth_reserved_bytes
+                .saturating_add(sample.growth_reserved_bytes);
+            aggregate.transition_reserved_bytes = aggregate
+                .transition_reserved_bytes
+                .saturating_add(sample.transition_reserved_bytes);
+            aggregate.detached_reserved_bytes = aggregate
+                .detached_reserved_bytes
+                .saturating_add(sample.detached_reserved_bytes);
+            // A missing executor sample makes occupancy unavailable, not zero.
+            aggregate.context_slots =
+                aggregate
+                    .context_slots
+                    .zip(sample.context_slots)
+                    .map(|(sum, slots)| ContextSlotOccupancy {
+                        used: sum.used.saturating_add(slots.used),
+                        total: sum.total.saturating_add(slots.total),
+                    });
+        }
+        Some(aggregate)
+    }
+
     fn start_session(&self, request: EngineRequest) -> Result<Box<dyn ExecutionSession>, Error> {
         let entry = loop {
             let entry = self.load(&request.model, Some(&request.control))?;
@@ -997,6 +1060,33 @@ mod tests {
             require_competent: true,
         }
     }
+
+    #[test]
+    fn accelerator_allocations_distinguish_empty_residency_from_contention() {
+        let engine = ResidentEngine::with_loader(
+            config(1_000),
+            Arc::new(FreeMemoryLoader { free_bytes: 800 }),
+        );
+        assert!(engine.accelerator_allocations().unwrap().is_empty());
+        let guard = engine.state.lock();
+        assert!(engine.accelerator_allocations().is_none());
+        drop(guard);
+        assert!(engine.accelerator_allocations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn device_residency_distinguishes_empty_residency_from_contention() {
+        let engine = ResidentEngine::with_loader(
+            config(1_000),
+            Arc::new(FreeMemoryLoader { free_bytes: 800 }),
+        );
+        assert_eq!(engine.device_residency(), Some(DeviceResidency::default()));
+        let guard = engine.state.lock();
+        assert_eq!(engine.device_residency(), None);
+        drop(guard);
+        assert_eq!(engine.device_residency(), Some(DeviceResidency::default()));
+    }
+
     #[test]
     fn estimate_caps_gpu_layers_to_current_free_accelerator_memory() {
         const GIB: u64 = 1024 * 1024 * 1024;

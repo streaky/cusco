@@ -5,7 +5,7 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -61,7 +61,10 @@ pub use hosted_tools::{
     WebSearchRequest, WebSearchResult,
 };
 pub use mapped::{MappedEngine, MappedMetrics};
-pub use residency::{ResidencyConfig, ResidencyMetrics, ResidentEngine, ResidentModelStatus};
+pub use residency::{
+    ContextSlotOccupancy, DeviceResidency, ResidencyConfig, ResidencyMetrics, ResidentEngine,
+    ResidentModelStatus,
+};
 pub use scheduler::{SchedulerMetrics, SchedulerStatus, WorkloadScheduler};
 pub use vision::{AdmittedImage, ImageAdmission, VisionError};
 
@@ -668,6 +671,18 @@ pub trait InferenceEngine: Send + Sync {
     fn residency_status(&self) -> Option<Value> {
         None
     }
+
+    /// Returns actual accelerator allocations, or `None` when a complete sample
+    /// is unavailable. Implementations must not wait for an inference quantum.
+    fn accelerator_allocations(&self) -> Option<Vec<cusco_executor::AcceleratorAllocation>> {
+        None
+    }
+
+    /// Returns aggregate physical-manager accounting, or `None` if unavailable.
+    /// Implementations must not wait for an inference quantum.
+    fn device_residency(&self) -> Option<DeviceResidency> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -782,8 +797,36 @@ struct QueueEntry {
     bytes: usize,
     ready: tokio::sync::oneshot::Sender<()>,
 }
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct CacheTotals {
+    requests: u64,
+    input_tokens: u64,
+    cached_tokens: u64,
+    uncached_tokens: u64,
+    prefill_ns: u64,
+}
+
+impl CacheTotals {
+    fn record(&mut self, prefill: PrefillMetrics) {
+        self.requests = self.requests.saturating_add(1);
+        self.input_tokens = self
+            .input_tokens
+            .saturating_add(prefill.total_tokens as u64);
+        self.cached_tokens = self
+            .cached_tokens
+            .saturating_add(prefill.cached_tokens as u64);
+        self.uncached_tokens = self
+            .uncached_tokens
+            .saturating_add(prefill.uncached_tokens as u64);
+        self.prefill_ns = self.prefill_ns.saturating_add(prefill.total_ns);
+    }
+}
+
 struct Inner {
     durable: RuntimeState,
+    // One row per canonical model and revision observed since startup.
+    cache_totals: BTreeMap<String, BTreeMap<String, CacheTotals>>,
     controls: HashMap<String, Arc<RequestControl>>,
     pending_cancelled: HashSet<String>,
     active: usize,
@@ -924,6 +967,7 @@ impl Server {
                 durable: RuntimeState {
                     contexts: HashMap::new(),
                 },
+                cache_totals: BTreeMap::new(),
                 controls: HashMap::new(),
                 pending_cancelled: HashSet::new(),
                 active: 0,
@@ -1732,6 +1776,20 @@ impl Server {
             );
             successor_id
         };
+        let totals = &mut guard.cache_totals;
+        if let Some(row) = totals
+            .get_mut(&model.id)
+            .and_then(|revisions| revisions.get_mut(&model.revision))
+        {
+            row.record(prefill);
+        } else {
+            totals
+                .entry(model.id.clone())
+                .or_default()
+                .entry(model.revision.clone())
+                .or_default()
+                .record(prefill);
+        }
         drop(guard);
         let usage = Usage {
             input_tokens,
@@ -2521,6 +2579,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_analytics_accumulate_by_canonical_model_and_revision() {
+        struct AnalyticsEngine;
+
+        impl InferenceEngine for AnalyticsEngine {
+            fn start_session(
+                &self,
+                request: EngineRequest,
+            ) -> Result<Box<dyn ExecutionSession>, Error> {
+                DeterministicEngine.start_session(request)
+            }
+
+            fn generate(
+                &self,
+                request: EngineRequest,
+                sink: &mut TokenSink<'_>,
+            ) -> Result<EngineOutput, Error> {
+                let mut output = DeterministicEngine.generate(request, sink)?;
+                output.prefill = PrefillMetrics {
+                    total_tokens: 7,
+                    cached_tokens: 5,
+                    uncached_tokens: 2,
+                    total_ns: 23,
+                    uncached_prefill_ns: 11,
+                    ..PrefillMetrics::default()
+                };
+                Ok(output)
+            }
+        }
+
+        let (server, dir) = setup_engine(Arc::new(AnalyticsEngine));
+        let management = management::Management::new(&server);
+        let analytics = || serde_json::to_value(management.cache_analytics()).unwrap();
+        assert_eq!(analytics(), json!({"models": []}));
+        let req = InferRequest {
+            model: "latest".into(),
+            prompt: "private prompt".into(),
+            max_tokens: 1,
+            compaction: None,
+            context_id: None,
+            deadline_ms: None,
+            stop: vec![],
+            raw_continuation: false,
+            sampling: SamplingConfig::default(),
+            grammar: None,
+            scheduling: SchedulingMetadata::default(),
+        };
+        server.infer("first", req.clone()).unwrap();
+
+        let mut canonical_request = req.clone();
+        canonical_request.model = "m".into();
+        let admission = server
+            .try_admit("streamed", Arc::new(RequestControl::new()))
+            .unwrap();
+        let (_, mut events, worker) = server
+            .infer_stream_reserved_with_compaction(
+                "streamed".into(),
+                canonical_request,
+                admission,
+                None,
+            )
+            .await
+            .unwrap();
+        while events.recv().await.is_some() {}
+        worker.await.unwrap().unwrap();
+
+        let mut model = server.model("m").unwrap();
+        model.revision = "r2".into();
+        server.register_model(model).unwrap();
+        server.infer("new-revision", req).unwrap();
+        assert_eq!(
+            analytics(),
+            json!({"models": [
+                {"model": "m", "model_revision": "r1", "requests": 2, "input_tokens": 14,
+                    "cached_tokens": 10, "uncached_tokens": 4, "prefill_ns": 46},
+                {"model": "m", "model_revision": "r2", "requests": 1, "input_tokens": 7,
+                    "cached_tokens": 5, "uncached_tokens": 2, "prefill_ns": 23}
+            ]})
+        );
+        drop(management);
+        drop(server);
+        let restarted =
+            Server::open(dir.join("state.json"), Arc::new(DeterministicEngine)).unwrap();
+        assert_eq!(
+            serde_json::to_value(management::Management::new(&restarted).cache_analytics())
+                .unwrap(),
+            json!({"models": []})
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn mid_generation_cancellation_and_deadline_do_not_publish_contexts() {
         let started = Arc::new(tokio::sync::Notify::new());
         let (server, dir) = setup_engine(Arc::new(SlowEngine {
@@ -2571,6 +2720,10 @@ mod tests {
             Err(Error::Deadline)
         ));
         assert!(server.contexts().is_empty());
+        assert_eq!(
+            serde_json::to_value(management::Management::new(&server).cache_analytics()).unwrap(),
+            json!({"models": []})
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,4 +1,4 @@
-use std::ffi::{c_char, c_int, c_uint, c_ulonglong};
+use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void};
 
 pub const ABI_VERSION: &str = env!("CUSCO_EXECUTOR_ABI_VERSION");
 
@@ -81,6 +81,11 @@ pub const INCOMPATIBLE: i32 = 5;
 pub const ROLLBACK_FAILED: i32 = 6;
 pub const BUFFER_TOO_SMALL: i32 = 7;
 
+pub type AcceleratorMemoryVisitor =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u64, u64);
+pub type AcceleratorAllocationVisitor =
+    unsafe extern "C" fn(*mut c_void, *const c_char, u64, u64, u64);
+
 unsafe extern "C" {
     pub fn cusco_executor_open(
         path: *const c_char,
@@ -92,6 +97,20 @@ unsafe extern "C" {
     pub fn cusco_executor_capabilities(executor: *const CuscoExecutor) -> Capabilities;
     pub fn cusco_executor_operating_point(executor: *const CuscoExecutor) -> OperatingPoint;
     pub fn cusco_executor_free_accelerator_bytes() -> u64;
+    pub fn cusco_executor_visit_accelerator_memory(
+        visit: AcceleratorMemoryVisitor,
+        data: *mut c_void,
+    );
+    pub fn cusco_executor_visit_accelerator_allocations(
+        executor: *const CuscoExecutor,
+        visit: AcceleratorAllocationVisitor,
+        data: *mut c_void,
+    ) -> c_int;
+    pub fn cusco_executor_context_slots(
+        executor: *const CuscoExecutor,
+        used: *mut u32,
+        total: *mut u32,
+    ) -> u32;
     pub fn cusco_executor_set_debug_logging(enabled: c_int);
     pub fn cusco_executor_model_architecture(
         executor: *const CuscoExecutor,

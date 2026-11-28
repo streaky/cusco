@@ -30,6 +30,13 @@ function management-models-document document-value throws throwable; backend ref
         DocumentResult::terrane_construct(raw.failed, raw.message.clone(), raw.path.clone(), raw.expected.clone(), raw)
     return require-domain-document; result
 
+# The projected analytics record lacks source document-encodable.
+function management-cache-analytics-document document-value throws throwable; backend ref native-management
+    result document-result = rust
+        let raw = terrane_document_support::serialize_document(&backend.cache_analytics());
+        DocumentResult::terrane_construct(raw.failed, raw.message.clone(), raw.path.clone(), raw.expected.clone(), raw)
+    return require-domain-document; result
+
 # The projected context list cannot use the bounded source document encoder.
 function management-contexts-document document-value throws throwable; backend ref native-management
     result document-result = rust
@@ -121,3 +128,9 @@ function management-revoke-document document-value throws throwable; backend ref
         DocumentResult::terrane_construct(raw.failed, raw.message.clone(), raw.path.clone(), raw.expected.clone(), raw)
     return require-domain-document; result
 
+# GPU device and executor measurements are encoded directly from native records.
+function management-gpu-memory-document document-value throws throwable; backend ref native-management
+    result document-result = rust
+        let raw = terrane_document_support::serialize_document(&backend.gpu_memory());
+        DocumentResult::terrane_construct(raw.failed, raw.message.clone(), raw.path.clone(), raw.expected.clone(), raw)
+    return require-domain-document; result
