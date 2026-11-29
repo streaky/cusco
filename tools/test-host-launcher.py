@@ -4,6 +4,7 @@ import errno
 import os
 from pathlib import Path
 import pty
+import shutil
 import select
 import signal
 import sqlite3
@@ -102,6 +103,113 @@ signal.pause()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b'--build-only takes no other arguments', result.stderr)
         self.assertEqual(result.stdout, b'')
+
+
+class HostLauncherPinTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='cusco-pin-')
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.pin = self.root / 'llama.cpp-version.txt'
+        self.env = dict(os.environ, CUSCO_GGML_CUDA='OFF', TERRANE_SCCACHE='0',
+                        GIT_ALLOW_PROTOCOL='file', GIT_CONFIG_NOSYSTEM='1',
+                        GIT_CONFIG_GLOBAL=os.devnull)
+        terrane = shutil.which('terrane')
+        self.assertIsNotNone(terrane, 'the host launcher tests require terrane on PATH')
+        self.env['TEST_REAL_TERRANE'] = str(Path(terrane).resolve())
+
+        # Run the real launcher, Git and CMake. Only the separate Terrane service
+        # build is replaced so no toolchain install, fetch or daemon is needed.
+        tools = self.root / 'bin'
+        tools.mkdir()
+        wrapper = tools / 'terrane'
+        wrapper.write_text('''#!/bin/sh
+case "$*" in
+    'toolchain install'|'fetch server') exit 0 ;;
+    'build --release server') printf '%s\\n' "$PWD/bin/terrane" ;;
+    *) exec "$TEST_REAL_TERRANE" "$@" ;;
+esac
+''')
+        wrapper.chmod(0o755)
+        self.env['PATH'] = str(tools) + os.pathsep + self.env['PATH']
+
+        upstream = self.root / 'upstream'
+        upstream.mkdir()
+        self.git(upstream, 'init', '-q')
+        (upstream / '.gitignore').write_text('ignored.tmp\n')
+        (upstream / 'CMakeLists.txt').write_text('''cmake_minimum_required(VERSION 3.16)
+project(pin_fixture NONE)
+configure_file(pin.txt bin/pin.txt COPYONLY)
+add_custom_target(llama)
+''')
+        sources = self.root / 'target' / 'llama-src'
+        sources.mkdir(parents=True)
+        for tag in ('pin-a', 'pin-b'):
+            (upstream / 'pin.txt').write_text(tag + '\n')
+            self.git(upstream, 'add', '.')
+            self.git(upstream, '-c', 'user.name=Cusco', '-c', 'user.email=test@example.invalid',
+                     'commit', '-qm', tag)
+            self.git(upstream, 'tag', tag)
+            self.git(self.root, 'clone', '-q', '--branch', tag, str(upstream), str(sources / tag))
+
+        native = self.root / 'native'
+        native.mkdir()
+        (native / 'CMakeLists.txt').write_text('''cmake_minimum_required(VERSION 3.16)
+project(shim_fixture NONE)
+configure_file("${LLAMA_BUILD_DIR}/bin/pin.txt" libcusco_executor.a COPYONLY)
+add_custom_target(cusco_executor)
+''')
+
+    def git(self, cwd, *args):
+        subprocess.run(['git', *args], cwd=cwd, env=self.env, check=True, timeout=10)
+
+    def build(self):
+        return subprocess.run([ROOT / 'run-host.trn', '--build-only'], cwd=self.root,
+                              env=self.env, capture_output=True, text=True, timeout=180)
+
+    def test_pin_switch_keeps_incremental_cmake_trees_separate(self):
+        builds = []
+        # Both invocations use one host workspace with the first CMake cache
+        # still present when the second checkout is selected.
+        for tag in ('pin-a', 'pin-b'):
+            self.pin.write_text(tag + '\n')
+            result = self.build()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = dict(line.split('=', 1) for line in result.stdout.splitlines())
+            libraries = Path(report['CUSCO_LLAMA_LIB_DIR'])
+            archive = Path(report['CUSCO_NATIVE_LIB_DIR']) / 'libcusco_executor.a'
+            self.assertEqual((libraries / 'pin.txt').read_text(), tag + '\n')
+            self.assertEqual(archive.read_text(), tag + '\n')
+            self.assertTrue((libraries.parent / 'CMakeCache.txt').is_file())
+            builds.append((libraries, archive))
+
+        first, second = builds
+        self.assertNotEqual(first[0], second[0])
+        self.assertNotEqual(first[1], second[1])
+        self.assertEqual((first[0] / 'pin.txt').read_text(), 'pin-a\n')
+        self.assertEqual(first[1].read_text(), 'pin-a\n')
+
+    def test_dirty_pinned_checkout_is_rejected_before_configuration(self):
+        tag = 'pin-a'
+        self.pin.write_text(tag + '\n')
+        source = self.root / 'target' / 'llama-src' / tag
+        for name, original in (('pin.txt', tag + '\n'), ('untracked.tmp', None),
+                               ('ignored.tmp', None)):
+            with self.subTest(path=name):
+                dirty = source / name
+                dirty.write_text('dirty\n')
+                try:
+                    result = self.build()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, '')
+                    self.assertIn(f'llama.cpp checkout is not clean: {source}', result.stderr)
+                    self.assertIn(name, result.stderr)
+                    self.assertFalse((self.root / 'target' / 'host-OFF').exists())
+                finally:
+                    if original is None:
+                        dirty.unlink()
+                    else:
+                        dirty.write_text(original)
 
 
 if __name__ == '__main__':
