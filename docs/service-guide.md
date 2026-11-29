@@ -360,6 +360,12 @@ Ctrl+C, TERM, and terminal hangup request a graceful stop. The launcher waits
 for the service to finish; its stdout and stderr are relayed to the terminal.
 The daemon is noninteractive and receives EOF on stdin.
 
+Cusco sets `SO_REUSEADDR` before binding. After the old daemon exits, a new
+one can listen on the same address while closed HTTP connections are still
+in `TIME_WAIT`; it cannot take over a live listener. On Linux the first
+restart from a version that did not set this option can still need to wait
+for those older sockets to expire.
+
 For a model-free hybrid boundary check against the built executable:
 
 ```sh

@@ -2,7 +2,7 @@ namespace cusco/service
 
 from /core/collections import list
 from /core/errors import throwable
-from /core/networking import listen-tcp
+from /core/networking import listen-tcp, tcp-listener-options
 from /core/process import arguments, cli-schema, parse-command-line
 from /deps/cusco-server import Daemon as native-daemon, DaemonConfig, HttpDebugLevel, SocketAddr as native-socket-addr
 from /deps/client-ip import IpAddr as native-ip-addr
@@ -73,7 +73,9 @@ async function main throws throwable;
         observer = active-diagnostics.callback;
         diagnostics = active-diagnostics
         app = app.observe-transport; observer, 65536, mode == 'full'
-    listener = await listen-tcp; address
+    options = instance tcp-listener-options;
+    options.reuse-address = true
+    listener = await listen-tcp; address, options
     shutdown = async function none;
         await backend.shutdown;
         return none
