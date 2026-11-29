@@ -272,7 +272,7 @@
         return card;
       }
 
-      function renderResidency(residency, reason) {
+      function renderResidency(residency, reason, slotsReason) {
         const available = residency != null;
         const unavailable = byId('residency-unavailable');
         unavailable.hidden = available;
@@ -290,7 +290,7 @@
           const slots = residency.context_slots;
           const occupancy = byId('context-occupancy');
           if (!slots || !validCount(slots.used) || !validCount(slots.total) || slots.used > slots.total) {
-            occupancy.textContent = 'Logical context occupancy is unavailable.';
+            occupancy.textContent = unavailableCopy('Logical context occupancy', slotsReason);
           } else {
             occupancy.textContent = `${count.format(slots.used)} of ${count.format(slots.total)} logical context positions used.`;
             if (slots.total > 0) {
@@ -385,10 +385,10 @@
         if (token) headers.Authorization = `Bearer ${token}`;
         const unauthorized = await Promise.all([
           loadSection('/cusco/v1/analytics/gpu-memory', gpuStatus, 'GPU memory', headers, ({
-            devices, residency, allocation_unavailable_reason, residency_unavailable_reason,
+            devices, residency, allocation_unavailable_reason, residency_unavailable_reason, context_slots_unavailable_reason,
           }) => {
             gpuResults.replaceChildren(...devices.map(device => deviceCard(device, allocation_unavailable_reason)));
-            renderResidency(residency, residency_unavailable_reason);
+            renderResidency(residency, residency_unavailable_reason, context_slots_unavailable_reason);
             return devices.length ? 'GPU memory loaded.' : 'No GPU memory data is available. The daemon may be running without GPU devices.';
           }),
           loadSection('/cusco/v1/analytics/cache', cacheStatus, 'cache analytics', headers, ({ models }) => {

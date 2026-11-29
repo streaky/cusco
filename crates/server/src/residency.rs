@@ -71,6 +71,8 @@ pub struct ResidencyMetrics {
 }
 
 /// Manager-accounted device residency and reservations, not backend allocations.
+///
+/// Daemon totals follow the lifetime of the underlying cache, not the model inventory.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct DeviceResidency {
     pub active_bytes: u64,
@@ -83,6 +85,9 @@ pub struct DeviceResidency {
 }
 
 /// Daemon-wide sum of the live physical managers' last published snapshots.
+/// A manager contributes from its first publication through its final drop:
+/// this includes loads before admission and caches still held after entry removal.
+/// Allocation and slot telemetry instead samples the current resident entries.
 #[derive(Default)]
 pub(crate) struct CacheResidency(Mutex<[u128; 6]>);
 
@@ -361,16 +366,28 @@ impl ResidentEngine {
     ) -> Result<Arc<Self>, Error> {
         let spill_dir = spill_dir.as_ref().to_owned();
         fs::create_dir_all(&spill_dir).map_err(super::state_err)?;
+        Self::new(config, policy, |cache_residency| {
+            Arc::new(NativeLoader {
+                spill_dir,
+                cache_residency,
+            })
+        })
+    }
+
+    fn new(
+        config: ResidencyConfig,
+        policy: Option<GpuPolicy>,
+        make_loader: impl FnOnce(Arc<CacheResidency>) -> Arc<dyn ModelLoader>,
+    ) -> Result<Arc<Self>, Error> {
+        let config = config.validate()?;
         let cache_residency = Arc::new(CacheResidency::default());
+        let loader = make_loader(Arc::clone(&cache_residency));
         Ok(Arc::new(Self {
-            config: config.validate()?,
+            config,
             policy,
             state: Arc::new(Mutex::new(ResidencyState::default())),
             load_finished: Condvar::new(),
-            loader: Arc::new(NativeLoader {
-                spill_dir,
-                cache_residency: Arc::clone(&cache_residency),
-            }),
+            loader,
             cache_residency,
             catalog: Mutex::new(None),
         }))
@@ -378,15 +395,7 @@ impl ResidentEngine {
 
     #[cfg(test)]
     fn with_loader(config: ResidencyConfig, loader: Arc<dyn ModelLoader>) -> Arc<Self> {
-        Arc::new(Self {
-            config: config.validate().unwrap(),
-            policy: None,
-            state: Arc::new(Mutex::new(ResidencyState::default())),
-            cache_residency: Arc::new(CacheResidency::default()),
-            load_finished: Condvar::new(),
-            loader,
-            catalog: Mutex::new(None),
-        })
+        Self::new(config, None, |_| loader).unwrap()
     }
 
     fn telemetry_entries(&self) -> Result<Vec<Arc<ResidentModel>>, TelemetryUnavailable> {
@@ -1353,17 +1362,80 @@ mod tests {
         assert!(engine.accelerator_allocations().unwrap().is_empty());
     }
 
+    struct PublishingLoader(Arc<CacheResidency>);
+
+    struct PublishingEngine {
+        // Like the mapped physical manager, the cache owner keeps the publisher alive.
+        _publisher: Mutex<Box<dyn FnMut(DeviceResidencyBytes) + Send>>,
+    }
+
+    impl InferenceEngine for PublishingEngine {
+        fn start_session(
+            &self,
+            request: EngineRequest,
+        ) -> Result<Box<dyn ExecutionSession>, Error> {
+            DeterministicEngine.start_session(request)
+        }
+    }
+
+    impl ModelLoader for PublishingLoader {
+        fn load(
+            &self,
+            model: &ModelRecord,
+            _config: ResidencyConfig,
+        ) -> Result<(Arc<dyn InferenceEngine>, OperatingPoint), Error> {
+            let mut publisher = self.0.publisher();
+            let bytes = usize::try_from(model.epoch).unwrap();
+            publisher(DeviceResidencyBytes {
+                device_active: bytes,
+                device_protected: bytes * 2,
+                device_warm: bytes * 4,
+                device_growth_reserved: bytes * 8,
+                device_transition_reserved: bytes * 16,
+                device_detached_transfer_reserved: bytes * 32,
+            });
+            Ok((
+                Arc::new(PublishingEngine {
+                    _publisher: Mutex::new(publisher),
+                }),
+                point(model.size_bytes),
+            ))
+        }
+    }
+
     #[test]
-    fn published_residency_does_not_lock_resident_entries() {
-        let engine = ResidentEngine::with_loader(
-            config(1_000),
-            Arc::new(FreeMemoryLoader { free_bytes: 800 }),
-        );
+    fn published_residency_follows_cache_lifetime_without_locking_entries() {
+        let engine = ResidentEngine::new(config(1_000), None, |totals| {
+            Arc::new(PublishingLoader(totals))
+        })
+        .unwrap();
+        let first = model("first", "one", 2, 10);
+        let second = model("second", "two", 5, 10);
+        let sample = |bytes| DeviceResidency {
+            active_bytes: bytes,
+            protected_bytes: bytes * 2,
+            warm_bytes: bytes * 4,
+            growth_reserved_bytes: bytes * 8,
+            transition_reserved_bytes: bytes * 16,
+            detached_reserved_bytes: bytes * 32,
+            context_slots: None,
+        };
+
         assert_eq!(engine.device_residency(), Ok(DeviceResidency::default()));
+        let retained = engine.load(&first, None).unwrap();
+        engine.prepare_model(&second).unwrap();
         let guard = engine.state.lock();
-        assert_eq!(engine.device_residency(), Ok(DeviceResidency::default()));
+        assert_eq!(engine.device_residency(), Ok(sample(7)));
         assert_eq!(engine.context_slots(), Err(TelemetryUnavailable::Busy));
         drop(guard);
+
+        engine.retire_model(&second.id, second.epoch);
+        assert_eq!(engine.device_residency(), Ok(sample(2)));
+        engine.retire_model(&first.id, first.epoch);
+        // A caller can still hold an entry after it stops appearing in the inventory.
+        assert!(engine.status().is_empty());
+        assert_eq!(engine.device_residency(), Ok(sample(2)));
+        drop(retained);
         assert_eq!(engine.device_residency(), Ok(DeviceResidency::default()));
     }
 

@@ -293,6 +293,8 @@ impl PhysicalManager {
         &mut self,
         mut publish: Box<dyn FnMut(DeviceResidencyBytes) + Send>,
     ) {
+        #[cfg(debug_assertions)]
+        self.assert_capacity_metrics();
         drop(self.residency_publisher.take());
         let last = Self::device_residency_bytes(&self.metrics);
         publish(last);
@@ -311,6 +313,10 @@ impl PhysicalManager {
     }
 
     fn publish_residency_change(&mut self) {
+        // Check even without a publisher or a changed device snapshot (e.g. host-only changes).
+        #[cfg(debug_assertions)]
+        self.assert_capacity_metrics();
+
         let Some(publisher) = &mut self.residency_publisher else {
             return;
         };
@@ -319,6 +325,46 @@ impl PhysicalManager {
             publisher.last = current;
             (publisher.publish)(current);
         }
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_capacity_metrics(&self) {
+        // Derive the expected totals without using the incremental classification or deltas.
+        let mut expected = DeviceResidencyBytes::default();
+        let mut host_used = 0;
+        for rep in self.representations.values() {
+            if rep.host {
+                host_used += rep.bytes;
+            }
+            if rep.device {
+                let refs = rep.references;
+                if refs.active != 0 {
+                    expected.device_active += rep.bytes;
+                }
+                if refs.active != 0 || refs.reservations != 0 || refs.transfers != 0 {
+                    expected.device_protected += rep.bytes;
+                } else {
+                    expected.device_warm += rep.bytes;
+                }
+            }
+        }
+        expected.device_growth_reserved = self.growth.values().map(|entry| entry.bytes).sum();
+        expected.device_transition_reserved = self
+            .transitions
+            .values()
+            .map(|entry| entry.reserved_bytes)
+            .sum();
+        expected.device_detached_transfer_reserved = self
+            .transfers
+            .values()
+            .filter(|entry| entry.detached && !entry.completed)
+            .map(|entry| entry.bytes)
+            .sum();
+
+        debug_assert_eq!(Self::device_residency_bytes(&self.metrics), expected);
+        debug_assert_eq!(self.metrics.host_used, host_used, "host_used");
+        debug_assert_eq!(self.metrics.device_total, self.capacity.device_bytes);
+        debug_assert_eq!(self.metrics.host_total, self.capacity.host_bytes);
     }
 
     fn update_representation(
@@ -1170,6 +1216,57 @@ mod tests {
                 },
                 warm,
                 empty,
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_growth_publishes_partial_evictions_without_reserving_bytes() {
+        use std::sync::{Arc, Mutex};
+
+        let mut manager = PhysicalManager::new(Capacity {
+            device_bytes: 8,
+            host_bytes: 0,
+        });
+        let map = mapping(1);
+        let protected = manager
+            .register(map, Component::GlobalKv, 1, 6, Tier::Device, 1)
+            .unwrap();
+        let warm = manager
+            .register(mapping(2), Component::GlobalKv, 1, 2, Tier::Device, 1)
+            .unwrap();
+        manager
+            .prepare_transition(
+                context(1),
+                1,
+                map,
+                1,
+                ComponentMask::GLOBAL_KV,
+                &[protected],
+                false,
+            )
+            .unwrap();
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&snapshots);
+        manager.set_device_residency_publisher(Box::new(move |bytes| {
+            recorded.lock().unwrap().push(bytes);
+        }));
+
+        assert_eq!(manager.reserve_growth(4), Err(Error::DeviceCapacity));
+        assert!(!manager.representation(warm).unwrap().device);
+        assert!(manager.representation(protected).unwrap().device);
+        let after = DeviceResidencyBytes {
+            device_protected: 6,
+            ..DeviceResidencyBytes::default()
+        };
+        assert_eq!(
+            *snapshots.lock().unwrap(),
+            [
+                DeviceResidencyBytes {
+                    device_warm: 2,
+                    ..after
+                },
+                after,
             ]
         );
     }

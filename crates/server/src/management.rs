@@ -46,6 +46,7 @@ pub struct GpuMemory {
     residency: Option<DeviceResidency>,
     allocation_unavailable_reason: Option<TelemetryUnavailable>,
     residency_unavailable_reason: Option<TelemetryUnavailable>,
+    context_slots_unavailable_reason: Option<TelemetryUnavailable>,
 }
 
 #[derive(Serialize)]
@@ -65,6 +66,7 @@ impl GpuMemory {
         devices: Vec<cusco_executor::AcceleratorMemory>,
         allocations: Result<&[cusco_executor::AcceleratorAllocation], TelemetryUnavailable>,
         residency: Result<DeviceResidency, TelemetryUnavailable>,
+        context_slots: Result<Option<crate::ContextSlotOccupancy>, TelemetryUnavailable>,
         placement: impl Fn(&cusco_executor::AcceleratorMemory) -> GpuPlacement,
     ) -> Self {
         let devices = devices
@@ -101,11 +103,18 @@ impl GpuMemory {
                 }
             })
             .collect();
+        let context_slots =
+            context_slots.and_then(|slots| slots.ok_or(TelemetryUnavailable::Unavailable));
+        let residency = residency.map(|mut bytes| {
+            bytes.context_slots = context_slots.ok();
+            bytes
+        });
         Self {
             devices,
             residency: residency.ok(),
             allocation_unavailable_reason: allocations.err(),
             residency_unavailable_reason: residency.err(),
+            context_slots_unavailable_reason: context_slots.err(),
         }
     }
 }
@@ -200,14 +209,13 @@ impl Management {
         } else {
             self.server.engine.accelerator_allocations()
         };
-        let residency = self.server.engine.device_residency().map(|mut bytes| {
-            bytes.context_slots = self.server.engine.context_slots().ok().flatten();
-            bytes
-        });
+        let residency = self.server.engine.device_residency();
+        let context_slots = self.server.engine.context_slots();
         GpuMemory::from_samples(
             devices,
             allocations.as_deref().map_err(|reason| *reason),
             residency,
+            context_slots,
             |device| self.server.engine.gpu_placement(device),
         )
     }
@@ -408,6 +416,7 @@ mod tests {
             vec![device("0"), device("1")],
             Ok(&allocations),
             Err(TelemetryUnavailable::Unsupported),
+            Err(TelemetryUnavailable::Unsupported),
             |device| match device.device_id.as_str() {
                 "0" => GpuPlacement::BackendAutomatic,
                 _ => GpuPlacement::Unavailable,
@@ -423,7 +432,8 @@ mod tests {
                  "placement": {"status": "unavailable"},
                  "model_bytes": 30, "context_bytes": 20, "compute_bytes": 5}
             ], "residency": null, "allocation_unavailable_reason": null,
-                "residency_unavailable_reason": "unsupported"})
+                "residency_unavailable_reason": "unsupported",
+                "context_slots_unavailable_reason": "unsupported"})
         );
     }
 
@@ -457,6 +467,7 @@ gpu_overrides:
             vec![device(id)],
             Ok(&[]),
             Err(TelemetryUnavailable::Unsupported),
+            Err(TelemetryUnavailable::Unsupported),
             |device| {
                 assert_eq!(device.device_id, id);
                 GpuPlacement::Effective(policy.resolve(&base, &device.name, Some(pci_id)))
@@ -486,13 +497,15 @@ gpu_overrides:
         let unknown = GpuMemory::from_samples(
             vec![device("0")],
             Err(TelemetryUnavailable::Unsupported),
-            Err(TelemetryUnavailable::Busy),
+            Err(TelemetryUnavailable::Unavailable),
+            Err(TelemetryUnavailable::Unsupported),
             |_| GpuPlacement::Unavailable,
         );
         let known = GpuMemory::from_samples(
             vec![device("0")],
             Ok(&[]),
             Ok(DeviceResidency::default()),
+            Ok(None),
             |_| GpuPlacement::Unavailable,
         );
         let unknown = serde_json::to_value(unknown).unwrap();
@@ -504,9 +517,10 @@ gpu_overrides:
         assert_eq!(unknown["devices"][0]["free_bytes"], 800);
         assert!(unknown["residency"].is_null());
         assert_eq!(unknown["allocation_unavailable_reason"], "unsupported");
-        assert_eq!(unknown["residency_unavailable_reason"], "busy");
+        assert_eq!(unknown["residency_unavailable_reason"], "unavailable");
         assert!(known["allocation_unavailable_reason"].is_null());
         assert!(known["residency_unavailable_reason"].is_null());
+        assert_eq!(known["context_slots_unavailable_reason"], "unavailable");
         assert_eq!(
             known["residency"],
             serde_json::json!({
@@ -519,23 +533,97 @@ gpu_overrides:
                 vec![],
                 Ok(&[]),
                 Err(TelemetryUnavailable::Unsupported),
+                Err(TelemetryUnavailable::Unsupported),
                 |_| GpuPlacement::Unavailable,
             ))
             .unwrap(),
             serde_json::json!({"devices": [], "residency": null,
                 "allocation_unavailable_reason": null,
-                "residency_unavailable_reason": "unsupported"})
+                "residency_unavailable_reason": "unsupported",
+                "context_slots_unavailable_reason": "unsupported"})
         );
         let busy_allocations = GpuMemory::from_samples(
             vec![device("0")],
             Err(TelemetryUnavailable::Busy),
             Ok(DeviceResidency::default()),
+            Ok(None),
             |_| GpuPlacement::Unavailable,
         );
         let busy_allocations = serde_json::to_value(busy_allocations).unwrap();
         assert_eq!(busy_allocations["allocation_unavailable_reason"], "busy");
         assert!(busy_allocations["devices"][0]["model_bytes"].is_null());
         assert!(busy_allocations["residency"].is_object());
+    }
+
+    #[test]
+    fn gpu_memory_reports_context_slots_independently_of_residency_bytes() {
+        struct TelemetryEngine(Result<Option<crate::ContextSlotOccupancy>, TelemetryUnavailable>);
+
+        impl crate::InferenceEngine for TelemetryEngine {
+            fn start_session(
+                &self,
+                _: crate::EngineRequest,
+            ) -> Result<Box<dyn crate::ExecutionSession>, Error> {
+                unreachable!("management telemetry does not start an inference session")
+            }
+
+            fn device_residency(&self) -> Result<DeviceResidency, TelemetryUnavailable> {
+                Ok(DeviceResidency {
+                    active_bytes: 128,
+                    protected_bytes: 512,
+                    ..DeviceResidency::default()
+                })
+            }
+
+            fn context_slots(
+                &self,
+            ) -> Result<Option<crate::ContextSlotOccupancy>, TelemetryUnavailable> {
+                self.0
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("cusco-management-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        for (sample, expected_slots, expected_reason) in [
+            (
+                Err(TelemetryUnavailable::Busy),
+                serde_json::Value::Null,
+                serde_json::json!("busy"),
+            ),
+            (
+                Err(TelemetryUnavailable::Unsupported),
+                serde_json::Value::Null,
+                serde_json::json!("unsupported"),
+            ),
+            (
+                Ok(None),
+                serde_json::Value::Null,
+                serde_json::json!("unavailable"),
+            ),
+            (
+                Ok(Some(crate::ContextSlotOccupancy { used: 0, total: 64 })),
+                serde_json::json!({"used": 0, "total": 64}),
+                serde_json::Value::Null,
+            ),
+        ] {
+            let server =
+                Server::open(root.join("state.json"), Arc::new(TelemetryEngine(sample))).unwrap();
+            let memory = serde_json::to_value(Management::new(&server).gpu_memory()).unwrap();
+            assert_eq!(memory["residency"]["active_bytes"], 128);
+            assert_eq!(memory["residency"]["protected_bytes"], 512);
+            assert_eq!(memory["residency"]["context_slots"], expected_slots);
+            assert!(
+                memory
+                    .get("residency_unavailable_reason")
+                    .unwrap()
+                    .is_null()
+            );
+            assert_eq!(
+                memory.get("context_slots_unavailable_reason").unwrap(),
+                &expected_reason
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -551,9 +639,9 @@ gpu_overrides:
             Ok(&allocations),
             Ok(DeviceResidency {
                 protected_bytes: 512,
-                context_slots: Some(crate::ContextSlotOccupancy { used: 0, total: 64 }),
                 ..DeviceResidency::default()
             }),
+            Ok(Some(crate::ContextSlotOccupancy { used: 0, total: 64 })),
             |_| GpuPlacement::Unavailable,
         );
         let memory = serde_json::to_value(memory).unwrap();
