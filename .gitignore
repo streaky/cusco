@@ -33,3 +33,5 @@ config.yaml
 .trn/
 
 *.profraw
+
+AGENTS.md
