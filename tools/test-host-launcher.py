@@ -97,6 +97,12 @@ signal.pause()
                 os.waitpid(pid, 0)
             os.close(fd)
 
+    def test_build_only_rejects_other_arguments_before_building(self):
+        result = subprocess.run(['./run-host.trn', '--build-only', '--http-debug', 'safe'], cwd=ROOT, env=self.env, capture_output=True, timeout=180)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'--build-only takes no other arguments', result.stderr)
+        self.assertEqual(result.stdout, b'')
+
 
 if __name__ == '__main__':
     unittest.main()

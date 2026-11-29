@@ -173,10 +173,12 @@ function find-sccache string throws throwable;
 class built-service
     executable string = ''
     library-directory string = ''
+    native-directory string = ''
 
-    function construct; executable string, library-directory string
+    function construct; executable string, library-directory string, native-directory string
         this.executable = executable
         this.library-directory = library-directory
+        this.native-directory = native-directory
 
 async function build-host built-service throws throwable; entries ref list of environment-entry
     root-path = absolute-path; '.'
@@ -226,7 +228,8 @@ async function build-host built-service throws throwable; entries ref list of en
     shim = build + '/shim'
     configure = list; '-S', source, '-B', llama, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', c-launcher, cxx-launcher, '-DCMAKE_CUDA_COMPILER_LAUNCHER=' + launcher, '-DGGML_CCACHE=OFF', '-DGGML_CUDA=' + backend, '-DLLAMA_BUILD_TESTS=OFF', '-DLLAMA_BUILD_EXAMPLES=OFF', '-DLLAMA_BUILD_TOOLS=OFF'
     if backend == 'ON'
-        configure.append; '-DCMAKE_CUDA_ARCHITECTURES=' + (setting; entries, 'CUSCO_CUDA_ARCHITECTURES', 'native')
+        # The supported local architectures; release builds override the list.
+        configure.append; '-DCMAKE_CUDA_ARCHITECTURES=' + (setting; entries, 'CUSCO_CUDA_ARCHITECTURES', '61;70')
     await command; 'cmake', move configure, settings
     await command; 'cmake', (list; '--build', llama, '--target', 'llama'), settings
     await command; 'cmake', (list; '-S', 'native', '-B', shim, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', c-launcher, cxx-launcher, '-DLLAMA_SOURCE_DIR=' + source, '-DLLAMA_BUILD_DIR=' + llama), settings
@@ -246,7 +249,7 @@ async function build-host built-service throws throwable; entries ref list of en
         settings.environment.append; (pair; 'TMPDIR', '/tmp')
     result = await command; 'terrane', (list; 'build', '--release', 'server'), settings, 'capture'
     service-path = absolute-path; result
-    return instance built-service; service-path.text, llama-libs
+    return instance built-service; service-path.text, llama-libs, shim
 
 async function run-service int throws throwable; program string, args list of string, options process-options
     # Subscribe before spawning; isolating the child prevents duplicate terminal signals.
@@ -278,15 +281,31 @@ async function main throws throwable;
     if marker.failed or not marker.exists
         fail; 'Run this launcher from the Cusco repository root (expected llama.cpp-version.txt).'
     entries = environment;
-    data = absolute-path; (setting; entries, 'CUSCO_DATA_DIR', default-data-dir)
-    config = join-path; data, (instance path; 'config.yaml')
-    service-args = list; '--config', config.text
+    raw-args list of string = list;
     for argument in (arguments;)
         if not argument.is-text
             fail; 'service arguments must be Unicode text'
-        if argument.text == '--config' or (argument.text.contains.start; '--config=')
+        raw-args.append; argument.text
+
+    if raw-args.length > 0 and raw-args[0] == '--build-only'
+        # Build the native libraries and the service, then report their paths
+        # as KEY=VALUE lines for host test tooling. Build logs go to stderr.
+        if raw-args.length != 1
+            fail; '--build-only takes no other arguments'
+        built = await build-host; entries
+        out = stdout;
+        report = 'CUSCO_NATIVE_LIB_DIR=' + built.native-directory + "\n" + 'CUSCO_LLAMA_LIB_DIR=' + built.library-directory + "\n" + 'CUSCO_SERVICE_BIN=' + built.executable + "\n"
+        _ = out.write-all; (report.encode; utf8)
+        _ = out.flush;
+        exit; (make-exit-status; 0)
+
+    data = absolute-path; (setting; entries, 'CUSCO_DATA_DIR', default-data-dir)
+    config = join-path; data, (instance path; 'config.yaml')
+    service-args = list; '--config', config.text
+    for argument in raw-args
+        if argument == '--config' or (argument.contains.start; '--config=')
             fail; 'set CUSCO_DATA_DIR instead of passing --config'
-        service-args.append; argument.text
+        service-args.append; argument
 
     check-data; data.text, config.text
     diagnostic; ('data directory: ' + data.text)
