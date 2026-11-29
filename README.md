@@ -71,23 +71,25 @@ buffers, compute buffers, other used memory, and free memory. When the
 breakdown is unavailable, the chart shows only device-wide used and free.
 
 **Cache residency** is separate. It shows how much represented state Cusco
-must protect and how much warm state it can evict, plus capacity reserved
-for growth and transfers across resident models. These are manager-accounted
+must protect (including the subset with active bindings) and how much warm
+state it can evict, plus capacity reserved for growth and transfers across
+resident models. A shared representation counts once. These are manager-accounted
 bytes, not extra VRAM to add to a GPU's bar. Eviction can make space inside a
 context buffer without returning that buffer to the driver.
 Context occupancy shows the active mappings' logical token positions against
 their context capacity. It is not a count of physical KV cells or a per-GPU
 byte measurement. A saved branch is not a second live context buffer.
 
-The daemon does not wait for busy model or residency locks to gather these
-samples. If either complete sample is temporarily unavailable, the dashboard
-prompts you to refresh. The GPU memory API keeps unavailable measurements
-`null` and reports `allocation_unavailable_reason` and
-`residency_unavailable_reason` separately: `busy` for lock contention,
-`unsupported` for an engine without the measurement, `unavailable` if the
-sample could not be obtained for another reason (for example, a native
-query failed), and `null` on success. No GPU devices is a valid empty result.
-Device-wide usage remains independent of these samples.
+The cache manager updates its byte totals when state changes. Refresh reads
+those totals even while a model is running; it does not have to inspect the
+model to find out which bytes are protected or warm. Native context occupancy
+is a separate measurement: `residency.context_slots` can be `null` while the
+cache byte totals are available.
+
+Device-wide memory and per-executor allocations are still sampled on request.
+An unavailable allocation breakdown is not zero usage. The GPU memory API
+reports `allocation_unavailable_reason` and `residency_unavailable_reason`
+separately; an engine without cache accounting reports `unsupported`.
 
 Cache counters cover completed generations since this daemon started, grouped by model and
 revision. **Token reuse** is total cached input tokens divided by total input

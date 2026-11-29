@@ -1,7 +1,7 @@
 use crate::{
-    DeviceResidency, EngineOutput, EngineRequest, Error, ExecutionSession, InferenceEngine,
-    PrioritySource, QuantumKind, QuantumObservation, SchedulerPolicyConfig, SchedulingClass,
-    SessionStep, TelemetryUnavailable,
+    ContextSlotOccupancy, DeviceResidency, EngineOutput, EngineRequest, Error, ExecutionSession,
+    InferenceEngine, PrioritySource, QuantumKind, QuantumObservation, SchedulerPolicyConfig,
+    SchedulingClass, SessionStep, TelemetryUnavailable,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -685,6 +685,10 @@ impl InferenceEngine for WorkloadScheduler {
 
     fn device_residency(&self) -> Result<DeviceResidency, TelemetryUnavailable> {
         self.inner.device_residency()
+    }
+
+    fn context_slots(&self) -> Result<Option<ContextSlotOccupancy>, TelemetryUnavailable> {
+        self.inner.context_slots()
     }
 
     fn gpu_placement(

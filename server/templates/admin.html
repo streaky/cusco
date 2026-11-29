@@ -73,7 +73,7 @@
       <h2 id="residency-title">Cache residency</h2>
       <p id="residency-unavailable">Cache residency data is unavailable.</p>
       <div id="residency-details" hidden>
-        <p>Aggregate accounting by Cusco’s cache manager, not a device memory measurement. Protected state can’t be evicted right now; warm state can. Reservations commit headroom for growth, transitions, or transfers still finishing after a transition was aborted.</p>
+        <p>Cusco counts each device-resident cache representation once, even when requests share it. Active bindings are part of protected cache; warm cache can be evicted. These are cache accounting totals, not additional GPU allocations.</p>
         <div id="residency-metrics"></div>
         <h3>Context occupancy</h3>
         <p>Logical positions in active native sequences, not physical KV slots or per-GPU memory. Serialized cache state is not counted.</p>
@@ -280,8 +280,9 @@
         byId('residency-details').hidden = !available;
         if (available) {
           byId('residency-metrics').replaceChildren(memoryMetrics([
-            ['Protected', residency.protected_bytes],
-            ['Warm', residency.warm_bytes],
+            ['Protected cache', residency.protected_bytes],
+            ['Of which active', residency.active_bytes],
+            ['Warm cache', residency.warm_bytes],
             ['Growth reserved', residency.growth_reserved_bytes],
             ['Transition reserved', residency.transition_reserved_bytes],
             ['Detached reserved', residency.detached_reserved_bytes],

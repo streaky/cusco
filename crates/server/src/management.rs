@@ -200,7 +200,10 @@ impl Management {
         } else {
             self.server.engine.accelerator_allocations()
         };
-        let residency = self.server.engine.device_residency();
+        let residency = self.server.engine.device_residency().map(|mut bytes| {
+            bytes.context_slots = self.server.engine.context_slots().ok().flatten();
+            bytes
+        });
         GpuMemory::from_samples(
             devices,
             allocations.as_deref().map_err(|reason| *reason),
@@ -507,7 +510,7 @@ gpu_overrides:
         assert_eq!(
             known["residency"],
             serde_json::json!({
-                "protected_bytes": 0, "warm_bytes": 0, "growth_reserved_bytes": 0,
+                "active_bytes": 0, "protected_bytes": 0, "warm_bytes": 0, "growth_reserved_bytes": 0,
                 "transition_reserved_bytes": 0, "detached_reserved_bytes": 0, "context_slots": null
             })
         );
