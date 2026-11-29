@@ -1,5 +1,5 @@
 use crate::gpu_policy::{GpuGroup, GpuOverride};
-use crate::{HttpDebugLevel, SchedulerPolicyConfig, ServerConfig};
+use crate::{HttpDebugLevel, ResidencyConfig, SchedulerPolicyConfig, ServerConfig};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -272,6 +272,21 @@ impl FromStr for HttpDebugLevel {
 }
 
 impl DaemonConfig {
+    /// Residency budgets and base execution settings. With a GPU policy,
+    /// `device_bytes` is the per-card default cap rather than a pooled total.
+    pub fn residency_config(&self) -> ResidencyConfig {
+        ResidencyConfig {
+            device_bytes: self.execution.device_capacity.0,
+            host_bytes: self.execution.host_capacity.0,
+            storage_bytes: self.execution.storage_capacity.0,
+            context_reserve_bytes: self.execution.context_reserve.0,
+            n_ctx: self.execution.context_tokens,
+            publication_interval_tokens: self.execution.publication_interval_tokens,
+            gpu_layers: self.execution.gpu_layers,
+            require_competent: self.execution.require_competent,
+        }
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = std::path::absolute(path)?;
         let mut config: Self = serde_yaml::from_slice(&fs::read(&path)?)?;

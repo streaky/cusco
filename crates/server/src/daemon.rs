@@ -1,6 +1,6 @@
 use crate::{
-    DaemonConfig, Error, ModelCatalog, ModelRecord, ResidencyConfig, ResidentEngine,
-    SearxngHostedTools, Server, WebSearchPolicy, WorkloadScheduler, load_user_models,
+    DaemonConfig, Error, ModelCatalog, ModelRecord, ResidentEngine, SearxngHostedTools, Server,
+    WebSearchPolicy, WorkloadScheduler, load_user_models,
 };
 use std::{fs, sync::Arc, time::Duration};
 use thiserror::Error as ThisError;
@@ -58,18 +58,9 @@ impl Daemon {
         cusco_executor::set_debug_logging(config.native_debug);
         let catalog = ModelCatalog::open(&config.paths.database)?;
         let engine = ResidentEngine::open_with_gpu_policy(
-            ResidencyConfig {
-                device_bytes: config.execution.device_capacity.0,
-                host_bytes: config.execution.host_capacity.0,
-                storage_bytes: config.execution.storage_capacity.0,
-                context_reserve_bytes: config.execution.context_reserve.0,
-                n_ctx: config.execution.context_tokens,
-                publication_interval_tokens: config.execution.publication_interval_tokens,
-                gpu_layers: config.execution.gpu_layers,
-                require_competent: config.execution.require_competent,
-            },
+            config.residency_config(),
             &config.paths.spill,
-            config.has_gpu_policy().then(|| config.clone()),
+            config.gpu_policy(),
         )
         .map_err(|error| DaemonError::Startup(error.to_string()))?;
         engine.attach_catalog(catalog.clone());

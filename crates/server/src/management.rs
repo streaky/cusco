@@ -446,6 +446,8 @@ gpu_overrides:
 ",
         )
         .unwrap();
+        let policy = config.gpu_policy().unwrap();
+        let base = config.residency_config();
         let id = "stable-backend-id";
         let pci_id = "0000:02:00.0";
         let memory = GpuMemory::from_samples(
@@ -454,7 +456,7 @@ gpu_overrides:
             Err(TelemetryUnavailable::Unsupported),
             |device| {
                 assert_eq!(device.device_id, id);
-                GpuPlacement::Effective(config.resolve_gpu_policy(&device.name, Some(pci_id)))
+                GpuPlacement::Effective(policy.resolve(&base, &device.name, Some(pci_id)))
             },
         );
         let memory = serde_json::to_value(memory).unwrap();

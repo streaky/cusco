@@ -1,18 +1,22 @@
+mod placement;
+
 use crate::{
-    DaemonConfig, EngineRequest, Error, ExecutionSession, InferenceEngine, MappedEngine,
-    ModelCatalog, ModelRecord, SessionStep, TelemetryUnavailable,
+    EngineRequest, Error, ExecutionSession, InferenceEngine, MappedEngine, ModelCatalog,
+    ModelRecord, SessionStep, TelemetryUnavailable,
     catalog::{
         MEASURED_EXECUTION_PROFILE_SCHEMA_MAJOR, MeasuredExecutionProfile, MeasurementSource,
     },
+    gpu_policy::GpuPolicy,
     management::GpuPlacement,
 };
 use cusco_context_store::ModelEpoch;
 use cusco_executor::{ABI_VERSION, AcceleratorMemory, OperatingPoint};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
+use placement::{Placement, Reservation, physical_pci_id};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -220,46 +224,24 @@ impl ResidentModel {
     }
 }
 
-struct Placement {
-    device_id: String,
-    context_tokens: u32,
-}
-
-fn physical_pci_id(device_id: &str) -> Option<&str> {
-    let pci = match device_id.split_once("-v") {
-        Some((pci, index))
-            if !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
-            pci
-        }
-        Some(_) => return None,
-        None => device_id,
-    };
-    let (domain, bus_device) = pci.split_once(':')?;
-    let bytes = bus_device.as_bytes();
-    (matches!(domain.len(), 4 | 8)
-        && domain.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && bytes.len() == 7
-        && bytes[2] == b':'
-        && bytes[5] == b'.'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| matches!(index, 2 | 5) || byte.is_ascii_hexdigit()))
-    .then_some(pci)
-}
-
 #[derive(Default)]
 struct ResidencyState {
     entries: HashMap<(String, u64), Arc<ResidentModel>>,
     clock: u64,
     metrics: ResidencyMetrics,
+    /// Budgets of admitted policy loads whose native allocation is in flight.
+    reservations: HashMap<u64, Reservation>,
+    next_reservation: u64,
+    /// Model epochs a policy load is currently admitting or loading.
+    loading: HashSet<(String, u64)>,
 }
 
 pub struct ResidentEngine {
     config: ResidencyConfig,
-    policy: Option<DaemonConfig>,
+    policy: Option<GpuPolicy>,
     state: Arc<Mutex<ResidencyState>>,
+    /// Signalled whenever a policy load of some model epoch finishes.
+    load_finished: Condvar,
     loader: Arc<dyn ModelLoader>,
     catalog: Mutex<Option<ModelCatalog>>,
 }
@@ -279,7 +261,7 @@ impl ResidentEngine {
     pub(crate) fn open_with_gpu_policy(
         config: ResidencyConfig,
         spill_dir: impl AsRef<Path>,
-        policy: Option<DaemonConfig>,
+        policy: Option<GpuPolicy>,
     ) -> Result<Arc<Self>, Error> {
         let spill_dir = spill_dir.as_ref().to_owned();
         fs::create_dir_all(&spill_dir).map_err(super::state_err)?;
@@ -287,6 +269,7 @@ impl ResidentEngine {
             config: config.validate()?,
             policy,
             state: Arc::new(Mutex::new(ResidencyState::default())),
+            load_finished: Condvar::new(),
             loader: Arc::new(NativeLoader { spill_dir }),
             catalog: Mutex::new(None),
         }))
@@ -298,6 +281,7 @@ impl ResidentEngine {
             config: config.validate().unwrap(),
             policy: None,
             state: Arc::new(Mutex::new(ResidencyState::default())),
+            load_finished: Condvar::new(),
             loader,
             catalog: Mutex::new(None),
         })
@@ -533,269 +517,6 @@ impl ResidentEngine {
             point.model_bytes = point.model_bytes.saturating_add(point.context_bytes);
         }
         point
-    }
-
-    fn load_with_policy(
-        &self,
-        policy: &DaemonConfig,
-        model: &ModelRecord,
-        control: Option<&crate::RequestControl>,
-    ) -> Result<Arc<ResidentModel>, Error> {
-        // Hold the admission lock through the native allocation and commit: a
-        // concurrent load must not spend the same device or global budget.
-        let mut state = self.state.lock();
-        let key = (model.id.clone(), model.epoch);
-        if let Some(entry) = state.entries.get(&key).cloned() {
-            state.clock = state.clock.wrapping_add(1);
-            entry.last_used.store(state.clock, Ordering::Release);
-            state.metrics.reuses += 1;
-            return Ok(entry);
-        }
-        let mut eligible = self
-            .loader
-            .accelerator_memory()
-            .into_iter()
-            .filter_map(|device| {
-                let effective =
-                    policy.resolve_gpu_policy(&device.name, physical_pci_id(&device.device_id));
-                (effective.enabled
-                    && effective.allows_model(&model.id)
-                    && device.total_bytes > 0
-                    && !device.device_id.is_empty())
-                .then_some((device, effective))
-            })
-            .collect::<Vec<_>>();
-        if eligible.is_empty() {
-            return Err(Error::State(format!(
-                "no eligible GPU under placement policy for model `{}`",
-                model.id
-            )));
-        }
-        if eligible
-            .iter()
-            .any(|(_, effective)| effective.gpu_layers > 0)
-        {
-            eligible.retain(|(_, effective)| effective.gpu_layers > 0);
-        }
-        let (model_bytes, model_layers) = self.model_dimensions(model)?;
-
-        let (device, selected_config, estimate) = loop {
-            if let Some(control) = control {
-                control.check()?;
-            }
-            let (device_used_total, host_used, storage_used) = state.entries.values().fold(
-                (0u64, 0u64, 0u64),
-                |(device, host, storage), entry| {
-                    let point = Self::effective_point(entry);
-                    (
-                        device.saturating_add(point.device_bytes),
-                        host.saturating_add(point.host_bytes),
-                        storage.saturating_add(point.model_bytes),
-                    )
-                },
-            );
-            let mut selected: Option<(&AcceleratorMemory, ResidencyConfig, OperatingPoint)> = None;
-            let mut victim = None;
-            for (device, effective) in &eligible {
-                if device.total_bytes == 0 {
-                    continue;
-                }
-                let device_used = state
-                    .entries
-                    .values()
-                    .filter(|entry| {
-                        entry
-                            .placement
-                            .as_ref()
-                            .is_some_and(|placement| placement.device_id == device.device_id)
-                    })
-                    .fold(0u64, |total, entry| {
-                        total.saturating_add(Self::effective_point(entry).device_bytes)
-                    });
-                // The base reserve describes the base context window. Project
-                // its per-token cost over this device's effective window;
-                // the measured allocation still has the final word.
-                let reserve = (u128::from(self.config.context_reserve_bytes)
-                    * u128::from(effective.context_tokens))
-                .div_ceil(u128::from(self.config.n_ctx))
-                .min(u128::from(u64::MAX)) as u64;
-                let base = ResidencyConfig {
-                    device_bytes: effective
-                        .device_capacity
-                        .0
-                        .min(device.total_bytes)
-                        .min(self.config.device_bytes),
-                    context_reserve_bytes: reserve,
-                    n_ctx: effective.context_tokens,
-                    publication_interval_tokens: effective.publication_interval_tokens,
-                    gpu_layers: effective.gpu_layers,
-                    ..self.config
-                };
-                let config = ResidencyConfig {
-                    device_bytes: base
-                        .device_bytes
-                        .saturating_sub(device_used)
-                        .min(device.free_bytes)
-                        .min(self.config.device_bytes.saturating_sub(device_used_total)),
-                    host_bytes: self.config.host_bytes.saturating_sub(host_used),
-                    storage_bytes: self.config.storage_bytes.saturating_sub(storage_used),
-                    ..base
-                };
-                if let Ok(point) = Self::estimate_with(config, model_bytes, model_layers)
-                    && (point.gpu_layers > 0 || config.gpu_layers == 0)
-                    && Self::fits_with(config, Self::with_headroom(point), std::iter::empty())
-                {
-                    if selected.as_ref().is_none_or(|(best, _, previous)| {
-                        point.gpu_layers > previous.gpu_layers
-                            || (point.gpu_layers == previous.gpu_layers
-                                && device.device_id < best.device_id)
-                    }) {
-                        selected = Some((device, config, point));
-                    }
-                } else if selected.is_none() {
-                    let minimum = ResidencyConfig {
-                        gpu_layers: if base.require_competent {
-                            base.gpu_layers
-                        } else {
-                            base.gpu_layers.min(1)
-                        },
-                        ..base
-                    };
-                    let Ok(point) = Self::estimate_with(minimum, model_bytes, model_layers) else {
-                        continue;
-                    };
-                    let point = Self::with_headroom(point);
-                    if (base.gpu_layers > 0 && point.gpu_layers == 0)
-                        || !Self::fits_with(base, point, std::iter::empty())
-                    {
-                        continue;
-                    }
-                    // Do not evict an unrelated model for a local constraint.
-                    // Reclaimed bytes only establish whether eviction might help;
-                    // admission always rechecks native free memory afterwards.
-                    let local_need = point.device_bytes.saturating_sub(
-                        base.device_bytes
-                            .saturating_sub(device_used)
-                            .min(device.free_bytes),
-                    );
-                    let device_need = point
-                        .device_bytes
-                        .saturating_sub(self.config.device_bytes.saturating_sub(device_used_total));
-                    let host_need = point.host_bytes.saturating_sub(config.host_bytes);
-                    let storage_need = point.model_bytes.saturating_sub(config.storage_bytes);
-                    let (mut local, mut gpu, mut host, mut storage) = (0u64, 0u64, 0u64, 0u64);
-                    let mut oldest = None;
-                    for (key, entry) in &state.entries {
-                        if entry.record.id == model.id
-                            || entry.active.load(Ordering::Acquire) != 0
-                            || entry.sessions.load(Ordering::Acquire) != 0
-                            || Arc::strong_count(entry) != 1
-                        {
-                            continue;
-                        }
-                        let on_device = entry
-                            .placement
-                            .as_ref()
-                            .is_some_and(|placement| placement.device_id == device.device_id);
-                        let reclaim = Self::effective_point(entry);
-                        if on_device {
-                            local = local.saturating_add(reclaim.device_bytes);
-                        }
-                        gpu = gpu.saturating_add(reclaim.device_bytes);
-                        host = host.saturating_add(reclaim.host_bytes);
-                        storage = storage.saturating_add(reclaim.model_bytes);
-                        let helps = if local_need > 0 {
-                            on_device && reclaim.device_bytes > 0
-                        } else {
-                            (device_need > 0 && reclaim.device_bytes > 0)
-                                || (host_need > 0 && reclaim.host_bytes > 0)
-                                || (storage_need > 0 && reclaim.model_bytes > 0)
-                        };
-                        if helps {
-                            let order = (entry.last_used.load(Ordering::Acquire), key);
-                            oldest = Some(oldest.map_or(order, |current| order.min(current)));
-                        }
-                    }
-                    if local >= local_need
-                        && gpu >= device_need
-                        && host >= host_need
-                        && storage >= storage_need
-                        && let Some(oldest) = oldest
-                    {
-                        victim = Some(victim.map_or(oldest, |current| oldest.min(current)));
-                    }
-                }
-            }
-            if let Some((device, config, point)) = selected {
-                break (
-                    device,
-                    ResidencyConfig {
-                        gpu_layers: point.gpu_layers,
-                        ..config
-                    },
-                    point,
-                );
-            }
-            let Some((_, victim)) = victim else {
-                return Err(Error::State(format!(
-                    "no eligible GPU with sufficient residency capacity for model `{}`",
-                    model.id
-                )));
-            };
-            let victim = victim.clone();
-            state.entries.remove(&victim);
-            state.metrics.unloads += 1;
-            Self::refresh_metrics(&mut state);
-            let current = self.loader.accelerator_memory();
-            for (device, _) in &mut eligible {
-                if let Some(candidate) = current
-                    .iter()
-                    .find(|sample| sample.device_id == device.device_id)
-                {
-                    device.total_bytes = candidate.total_bytes;
-                    device.free_bytes = candidate.free_bytes.min(candidate.total_bytes);
-                } else {
-                    device.total_bytes = 0;
-                    device.free_bytes = 0;
-                }
-            }
-        };
-        let result = self
-            .loader
-            .load_on_device(model, selected_config, &device.device_id)
-            .and_then(|(engine, native)| {
-                if let Some(control) = control {
-                    control.check()?;
-                }
-                let point = Self::with_headroom(Self::conservative_point(native, estimate));
-                if point.gpu_layers != selected_config.gpu_layers
-                    || (selected_config.require_competent && !point.competent)
-                    || !Self::fits_with(selected_config, point, std::iter::empty())
-                {
-                    return Err(Error::State(format!(
-                        "measured operating point exceeds placement limits on GPU `{}`",
-                        device.device_id
-                    )));
-                }
-                Ok((engine, point))
-            });
-        match result {
-            Ok((engine, point)) => Ok(Self::insert_entry(
-                &mut state,
-                key,
-                model,
-                engine,
-                point,
-                Some(Placement {
-                    device_id: device.device_id.clone(),
-                    context_tokens: selected_config.n_ctx,
-                }),
-            )),
-            Err(error) => {
-                state.metrics.load_failures += 1;
-                Err(error)
-            }
-        }
     }
 
     fn conservative_point(native: OperatingPoint, estimate: OperatingPoint) -> OperatingPoint {
@@ -1046,6 +767,17 @@ impl ResidentEngine {
             return Ok(false);
         }
         if !target.context_resident.load(Ordering::Acquire) {
+            // A placed model's device bytes count against its own card only,
+            // so only that card's contexts or host-resident ones can help.
+            let helps = |entry: &ResidentModel| {
+                target.placement.as_ref().is_none_or(|placement| {
+                    entry.point.device_bytes == 0
+                        || entry
+                            .placement
+                            .as_ref()
+                            .is_some_and(|other| other.card == placement.card)
+                })
+            };
             let mut idle = state
                 .entries
                 .values()
@@ -1054,17 +786,27 @@ impl ResidentEngine {
                         && entry.active.load(Ordering::Acquire) == 0
                         && entry.sessions.load(Ordering::Acquire) == 0
                         && entry.context_resident.load(Ordering::Acquire)
+                        && helps(entry)
                 })
                 .cloned()
                 .collect::<Vec<_>>();
             idle.sort_by_key(|entry| (entry.last_used.load(Ordering::Acquire), entry.record.epoch));
             loop {
-                let retained = state
-                    .entries
-                    .values()
-                    .filter(|entry| !Arc::ptr_eq(entry, target))
-                    .map(|entry| Self::effective_point(entry));
-                if Self::fits_with(config, target.point, retained) {
+                let fits = match &target.placement {
+                    Some(placement) => {
+                        Self::fits_placed(config, &state, target, placement, target.point)
+                    }
+                    None => Self::fits_with(
+                        config,
+                        target.point,
+                        state
+                            .entries
+                            .values()
+                            .filter(|entry| !Arc::ptr_eq(entry, target))
+                            .map(|entry| Self::effective_point(entry)),
+                    ),
+                };
+                if fits {
                     target.context_resident.store(true, Ordering::Release);
                     state.metrics.context_reloads += 1;
                     break;
@@ -1236,9 +978,11 @@ impl InferenceEngine for ResidentEngine {
         let Some(policy) = &self.policy else {
             return GpuPlacement::BackendAutomatic;
         };
-        GpuPlacement::Effective(
-            policy.resolve_gpu_policy(&device.name, physical_pci_id(&device.device_id)),
-        )
+        GpuPlacement::Effective(policy.resolve(
+            &self.config,
+            &device.name,
+            physical_pci_id(&device.device_id),
+        ))
     }
 
     fn accelerator_allocations(
@@ -1693,6 +1437,12 @@ mod tests {
     struct PolicyLoader {
         devices: Mutex<Vec<AcceleratorMemory>>,
         loads: Mutex<Vec<(String, ResidencyConfig)>>,
+        /// Revisions whose native load fails.
+        failures: Mutex<Vec<String>>,
+        /// Holds the native load of revision `slow` between two barriers.
+        blocker: Option<(Arc<Barrier>, Arc<Barrier>)>,
+        /// Load engines whose idle contexts can be spilled.
+        demotable: bool,
     }
 
     impl ModelLoader for PolicyLoader {
@@ -1711,24 +1461,37 @@ mod tests {
             device_id: &str,
         ) -> Result<(Arc<dyn InferenceEngine>, OperatingPoint), Error> {
             self.loads.lock().push((device_id.into(), config));
-            let mapped = MappedEngine::open_at_epoch_with_spill(
-                &model.path,
-                config.n_ctx,
-                0,
-                config.device_bytes as usize,
-                config.host_bytes as usize,
-                ModelEpoch(model.epoch),
-                None,
-                0,
-                config.publication_interval_tokens,
-            )?;
+            if let Some((entered, release)) = &self.blocker
+                && model.revision == "slow"
+            {
+                entered.wait();
+                release.wait();
+            }
+            if self.failures.lock().contains(&model.revision) {
+                return Err(Error::State("injected load failure".into()));
+            }
+            let engine: Arc<dyn InferenceEngine> = if self.demotable {
+                Arc::new(DemotableEngine)
+            } else {
+                MappedEngine::open_at_epoch_with_spill(
+                    &model.path,
+                    config.n_ctx,
+                    0,
+                    config.device_bytes as usize,
+                    config.host_bytes as usize,
+                    ModelEpoch(model.epoch),
+                    None,
+                    0,
+                    config.publication_interval_tokens,
+                )?
+            };
             let mut measured = point(model.size_bytes);
             if config.gpu_layers == 0 {
                 measured.gpu_layers = 0;
                 measured.device_bytes = 0;
                 measured.competent = false;
             }
-            Ok((mapped, measured))
+            Ok((engine, measured))
         }
 
         fn accelerator_memory(&self) -> Vec<AcceleratorMemory> {
@@ -1746,7 +1509,7 @@ mod tests {
     }
 
     fn policy_engine(loader: Arc<PolicyLoader>) -> Arc<ResidentEngine> {
-        let policy: DaemonConfig = serde_yaml::from_str(
+        let daemon: crate::DaemonConfig = serde_yaml::from_str(
             r#"
 version: 1
 paths: {database: db, models: models, spill: spill, user_models: local, user_config: user.yaml}
@@ -1770,12 +1533,27 @@ gpu_overrides:
         let mut base = config(1000);
         base.context_reserve_bytes = 16;
         let mut engine = ResidentEngine::with_loader(base, loader);
-        Arc::get_mut(&mut engine).unwrap().policy = Some(policy);
+        Arc::get_mut(&mut engine).unwrap().policy = daemon.gpu_policy();
         engine
     }
 
+    fn policy_override<'a>(
+        engine: &'a mut Arc<ResidentEngine>,
+        group: &str,
+    ) -> &'a mut crate::gpu_policy::GpuOverride {
+        Arc::get_mut(engine)
+            .unwrap()
+            .policy
+            .as_mut()
+            .unwrap()
+            .overrides
+            .iter_mut()
+            .find(|rule| rule.group == group)
+            .unwrap()
+    }
+
     #[test]
-    fn policy_selects_stably_and_passes_effective_settings() {
+    fn policy_prefers_the_card_with_most_room_and_passes_effective_settings() {
         let loader = Arc::new(PolicyLoader::default());
         *loader.devices.lock() = vec![
             policy_device("0000:00:00.0", "disabled", 1000),
@@ -1786,19 +1564,21 @@ gpu_overrides:
         let first = model("gemma-first", "a", 1, 100);
         engine.prepare_model(&first).unwrap();
         engine.prepare_model(&first).unwrap();
+        // Another process now uses most of the first card.
+        loader.devices.lock()[1].free_bytes = 150;
         engine
             .prepare_model(&model("gemma-other", "b", 2, 100))
             .unwrap();
 
         let loads = loader.loads.lock();
         assert_eq!(loads.len(), 2);
-        assert_eq!(loads[0].0, "0000:01:00.0");
-        assert_eq!(loads[0].1.n_ctx, 256);
-        assert_eq!(loads[0].1.publication_interval_tokens, 7);
-        assert_eq!(loads[0].1.context_reserve_bytes, 32);
-        assert_eq!(loads[1].0, "0000:02:00.0");
-        assert_eq!(loads[1].1.n_ctx, 64);
-        assert_eq!(loads[1].1.context_reserve_bytes, 8);
+        assert_eq!(loads[0].0, "0000:02:00.0");
+        assert_eq!(loads[0].1.n_ctx, 64);
+        assert_eq!(loads[0].1.context_reserve_bytes, 8);
+        assert_eq!(loads[1].0, "0000:01:00.0");
+        assert_eq!(loads[1].1.n_ctx, 256);
+        assert_eq!(loads[1].1.publication_interval_tokens, 7);
+        assert_eq!(loads[1].1.context_reserve_bytes, 32);
     }
 
     #[test]
@@ -1881,17 +1661,186 @@ gpu_overrides:
     }
 
     #[test]
-    fn policy_respects_global_device_capacity_across_individually_eligible_gpus() {
+    fn policy_budgets_each_card_independently_of_the_base_capacity() {
         let loader = Arc::new(PolicyLoader::default());
         *loader.devices.lock() = vec![
             policy_device("0000:01:00.0", "preferred", 1000),
             policy_device("0000:02:00.0", "Tesla PG500-B", 1000),
         ];
         let mut engine = policy_engine(loader.clone());
-        Arc::get_mut(&mut engine).unwrap().config.device_bytes = 210;
+        // The base capacity is the default cap of a card without an override,
+        // not a total across cards; the preferred card's own cap exceeds it.
+        Arc::get_mut(&mut engine).unwrap().config.device_bytes = 150;
+        let control = Arc::new(RequestControl::new());
         let first = model("gemma-first", "a", 1, 100);
         let second = model("gemma-other", "b", 2, 100);
-        let session = engine
+        let _first = engine
+            .start_session(test_request(&first, "prompt", 1, control.clone()))
+            .unwrap();
+        let _second = engine
+            .start_session(test_request(&second, "prompt", 1, control))
+            .unwrap();
+        let devices = engine
+            .status()
+            .into_iter()
+            .map(|status| status.device_id.unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(devices, ["0000:01:00.0", "0000:02:00.0"]);
+        assert!(
+            engine
+                .prepare_model(&model("gemma-third", "c", 3, 100))
+                .unwrap_err()
+                .to_string()
+                .contains("sufficient")
+        );
+        assert_eq!(loader.loads.lock().len(), 2);
+    }
+
+    #[test]
+    fn policy_load_runs_without_the_residency_lock() {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let loader = Arc::new(PolicyLoader {
+            blocker: Some((entered.clone(), release.clone())),
+            ..PolicyLoader::default()
+        });
+        *loader.devices.lock() = vec![policy_device("0000:02:00.0", "Tesla PG500-B", 1000)];
+        let engine = policy_engine(loader.clone());
+        let resident = model("gemma-first", "a", 1, 100);
+        let mut session = engine
+            .start_session(test_request(
+                &resident,
+                "prompt",
+                2,
+                Arc::new(RequestControl::new()),
+            ))
+            .unwrap();
+        let worker = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.prepare_model(&model("gemma-slow", "slow", 2, 100)))
+        };
+        entered.wait();
+        assert!(
+            engine.state.try_lock().is_some(),
+            "a policy load held the residency lock across the native load"
+        );
+        // Another resident model keeps executing, and status stays available.
+        session.step().unwrap();
+        assert_eq!(engine.status().len(), 1);
+        release.wait();
+        worker.join().unwrap().unwrap();
+        assert_eq!(engine.status().len(), 2);
+    }
+
+    #[test]
+    fn policy_reservations_keep_concurrent_loads_from_sharing_a_card() {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let loader = Arc::new(PolicyLoader {
+            blocker: Some((entered.clone(), release.clone())),
+            ..PolicyLoader::default()
+        });
+        *loader.devices.lock() = vec![policy_device("0000:01:00.0", "preferred", 1000)];
+        let engine = policy_engine(loader.clone());
+        let slow = model("gemma-slow", "slow", 1, 100);
+        let loading = {
+            let engine = engine.clone();
+            let slow = slow.clone();
+            thread::spawn(move || engine.prepare_model(&slow))
+        };
+        entered.wait();
+        // The in-flight load's reservation already holds the card's budget.
+        assert!(
+            engine
+                .prepare_model(&model("gemma-other", "b", 2, 100))
+                .unwrap_err()
+                .to_string()
+                .contains("sufficient")
+        );
+        // A second request for the same epoch waits for, then reuses, the load.
+        let waiting = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.prepare_model(&slow))
+        };
+        release.wait();
+        loading.join().unwrap().unwrap();
+        waiting.join().unwrap().unwrap();
+        assert_eq!(loader.loads.lock().len(), 1);
+        assert_eq!(engine.status().len(), 1);
+    }
+
+    #[test]
+    fn policy_failed_load_after_eviction_leaves_evicted_models_unloaded() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![policy_device("0000:01:00.0", "preferred", 1000)];
+        loader.failures.lock().push("bad".into());
+        let engine = policy_engine(loader.clone());
+        let first = model("gemma-first", "a", 1, 100);
+        engine.prepare_model(&first).unwrap();
+        assert!(
+            engine
+                .prepare_model(&model("gemma-bad", "bad", 2, 100))
+                .unwrap_err()
+                .to_string()
+                .contains("injected")
+        );
+        // The idle model was unloaded to free the card before the failed load;
+        // it is not restored, but it can be loaded again.
+        assert!(engine.status().is_empty());
+        assert_eq!(engine.metrics().unloads, 1);
+        assert_eq!(engine.metrics().load_failures, 1);
+        engine.prepare_model(&first).unwrap();
+        assert_eq!(engine.status()[0].id, first.id);
+    }
+
+    #[test]
+    fn policy_stops_after_an_eviction_that_does_not_free_live_memory() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![policy_device("0000:02:00.0", "Tesla PG500-B", 1000)];
+        let engine = policy_engine(loader.clone());
+        engine
+            .prepare_model(&model("gemma-a", "a", 1, 100))
+            .unwrap();
+        engine
+            .prepare_model(&model("gemma-b", "b", 2, 100))
+            .unwrap();
+        // Another process takes the memory that unloading would release.
+        loader.devices.lock()[0].free_bytes = 50;
+        assert!(
+            engine
+                .prepare_model(&model("gemma-c", "c", 3, 100))
+                .unwrap_err()
+                .to_string()
+                .contains("sufficient")
+        );
+        let statuses = engine.status();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].id, "gemma-b");
+        assert_eq!(engine.metrics().unloads, 1);
+    }
+
+    #[test]
+    fn policy_spills_contexts_before_unloading_and_reloads_within_the_card() {
+        let loader = Arc::new(PolicyLoader {
+            demotable: true,
+            ..PolicyLoader::default()
+        });
+        *loader.devices.lock() = vec![policy_device("0000:01:00.0", "preferred", 1000)];
+        let mut engine = policy_engine(loader.clone());
+        policy_override(&mut engine, "preferred").device_capacity =
+            Some(crate::config::ByteSize(80));
+        let first = model("gemma-first", "a", 1, 10);
+        engine.prepare_model(&first).unwrap();
+        engine
+            .prepare_model(&model("gemma-second", "b", 2, 10))
+            .unwrap();
+        assert_eq!(engine.status().len(), 2);
+        assert_eq!(engine.metrics().context_spills, 1);
+        assert_eq!(engine.metrics().unloads, 0);
+
+        // Reloading the first context must respect the card's own budget, so
+        // the other context on that card is spilled in turn.
+        let _session = engine
             .start_session(test_request(
                 &first,
                 "prompt",
@@ -1899,18 +1848,29 @@ gpu_overrides:
                 Arc::new(RequestControl::new()),
             ))
             .unwrap();
-        assert!(
-            engine
-                .prepare_model(&second)
-                .unwrap_err()
-                .to_string()
-                .contains("sufficient")
-        );
-        assert_eq!(loader.loads.lock().len(), 1);
-        drop(session);
+        assert_eq!(engine.metrics().context_spills, 2);
+        assert_eq!(engine.metrics().context_reloads, 1);
+        assert!(engine.metrics().device_bytes <= 80);
+    }
+
+    #[test]
+    fn policy_budgets_virtual_devices_by_their_physical_card() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![
+            policy_device("0000:01:00.0-v0", "preferred", 1000),
+            policy_device("0000:01:00.0-v1", "preferred", 1000),
+        ];
+        let engine = policy_engine(loader.clone());
+        engine
+            .prepare_model(&model("gemma-first", "a", 1, 100))
+            .unwrap();
+        let second = model("gemma-second", "b", 2, 100);
         engine.prepare_model(&second).unwrap();
-        assert_eq!(engine.status().len(), 1);
-        assert_eq!(engine.status()[0].id, second.id);
+        // The 200 B cap belongs to the card, not to each virtual device.
+        let statuses = engine.status();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].id, second.id);
+        assert_eq!(engine.metrics().unloads, 1);
     }
 
     #[test]
@@ -1932,15 +1892,7 @@ gpu_overrides:
         let loader = Arc::new(PolicyLoader::default());
         *loader.devices.lock() = vec![policy_device("0000:02:00.0", "Tesla PG500-B", 1000)];
         let mut engine = policy_engine(loader.clone());
-        Arc::get_mut(&mut engine)
-            .unwrap()
-            .policy
-            .as_mut()
-            .unwrap()
-            .gpu_overrides
-            .iter_mut()
-            .find(|rule| rule.group == "alternate")
-            .unwrap()
+        policy_override(&mut engine, "alternate")
             .models
             .deny
             .push("gemma-local-*".into());
@@ -1967,16 +1919,8 @@ gpu_overrides:
         let loader = Arc::new(PolicyLoader::default());
         *loader.devices.lock() = vec![policy_device("0000:01:00.0", "preferred", 0)];
         let mut engine = policy_engine(loader.clone());
-        let engine_mut = Arc::get_mut(&mut engine).unwrap();
-        engine_mut.config.require_competent = false;
-        engine_mut
-            .policy
-            .as_mut()
-            .unwrap()
-            .gpu_overrides
-            .iter_mut()
-            .find(|rule| rule.group == "preferred")
-            .unwrap()
+        Arc::get_mut(&mut engine).unwrap().config.require_competent = false;
+        policy_override(&mut engine, "preferred")
             .execution
             .gpu_layers = Some(0);
         let first = model("gemma-cpu", "a", 1, 100);

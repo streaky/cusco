@@ -62,16 +62,21 @@ fn displaced_host_round_trip_is_exact_and_transactional() {
 }
 
 #[test]
-#[ignore = "requires an external GGUF and a GPU"]
+#[ignore = "requires an external GGUF and at least two GPUs"]
 fn explicit_device_restricts_weights_context_and_compute() {
     let model = std::env::var("CUSCO_TEST_MODEL").expect("CUSCO_TEST_MODEL must name a GGUF");
     let devices = accelerator_memory();
-    // Exercise a nonfirst device when one is present.
-    let id = &devices
-        .last()
-        .expect("at least one GPU is required")
-        .device_id;
-    let mut executor = Executor::open_on_device(&model, 128, 1, id).unwrap();
+    // On one GPU the selected device is also the default one, which cannot
+    // distinguish restriction from backend-default placement.
+    assert!(
+        devices.len() >= 2,
+        "at least two visible GPUs are required, found {}",
+        devices.len()
+    );
+    let id = &devices.last().unwrap().device_id;
+    // Offload every layer: with one layer llama.cpp offloads only the output
+    // layer, which owns no KV state, so context bytes would stay on the host.
+    let mut executor = Executor::open_on_device(&model, 128, 999, id).unwrap();
     let tokens = executor.tokenize("selected device").unwrap();
     executor.decode(&tokens).unwrap();
     let allocations = executor.accelerator_allocations().unwrap();

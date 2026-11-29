@@ -72,6 +72,8 @@ execution:
   # Maximum model and context bytes admitted to GPU/device memory. This is an
   # operator ceiling: each load is additionally capped by accelerator memory
   # currently free, with allocator headroom retained for transient allocations.
+  # With gpu_groups/gpu_overrides configured, this is instead the default cap
+  # of each card without its own device_capacity, not a total across cards.
   device_capacity: 30 GiB
   # Maximum model and context bytes admitted to system memory.
   host_capacity: 32 GiB
@@ -89,6 +91,7 @@ execution:
   # Maximum model layers requested for GPU offload. This is an absolute,
   # model-relative cap, not a percentage: values above a model's layer count
   # effectively request full offload, while deeper models may still be partial.
+  # Must be nonnegative when gpu_groups or gpu_overrides are configured.
   gpu_layers: 99
   # Require the executor's current "competent" operating point, which presently
   # means requesting every model layer on the GPU. Leave this false to permit
@@ -102,10 +105,16 @@ execution:
 # with the base settings. To reserve one, disable it explicitly. If both name
 # and PCI ID are specified, both must match. GPU names and canonical model IDs
 # are case-sensitive; `*` matches any sequence, including `/`. Use the PCI ID
-# from the dashboard for a particular slot, not a CUDA ordinal.
+# from the dashboard for a particular slot, not a CUDA ordinal. For a CUDA
+# virtual device the dashboard shows a `-vN` suffix; omit it, because a
+# selector and its device_capacity apply to the whole physical card.
 # Within one allow list any pattern suffices; across rules every allow list
 # must match. An omitted allow list adds no restriction; an empty one denies
 # all models. A deny match or enabled: false cannot be reversed by later rules.
+# Each card's device_capacity is independent and may exceed the base value;
+# it is clamped to the card's physical memory. Host and storage capacity stay
+# daemon-wide. A policy requires a visible GPU even for a gpu_layers: 0
+# override, which selects the card but runs CPU-only.
 gpu_groups: {}
 gpu_overrides: []
 # Example (replace the two empty sections above):

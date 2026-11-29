@@ -874,35 +874,43 @@ operators to choose a large numeric sentinel. The resolved placement remains
 subject to capacity admission and the native executor's reported feasible
 operating points.
 
-Device policy should likewise become an explicit top-level configuration
-section rather than extending the current daemon-wide `device_capacity`
-scalar. A deployment must be able to include or disable discovered devices and
-assign capacity independently, for example:
+Device policy is an explicit top-level configuration rather than an extension
+of the daemon-wide `device_capacity` scalar. Named `gpu_groups` select
+discovered devices by backend name pattern and/or physical PCI address, and
+ordered `gpu_overrides` apply to every matching group: they can disable a
+card, restrict the models it admits by canonical catalog identity, override
+the execution settings used for models placed there, and assign that card's
+capacity, for example:
 
 ```yaml
-gpu:
-  devices:
-    - id: 0
-      disabled: true
-    - id: 1
-      device_capacity: 10 GiB
+gpu_groups:
+  reserved: {match: {pci_id: "0000:2d:00.0"}}
+  workers: {match: {name: "NVIDIA GeForce GTX 1080 Ti"}}
+gpu_overrides:
+  - group: reserved
+    enabled: false
+  - group: workers
+    device_capacity: 10 GiB
 ```
 
-The device identifier is a backend device selector, not a claim that capacity
-or topology is uniform across devices. Cusco should discover each device and
-its physical memory capacity through the native backend. A configured
-`device_capacity` is an optional upper bound on the capacity Cusco may use,
-not the source of the device's physical capacity and never a way to increase
-it; when omitted, policy derives the usable budget from detected capacity
-after allocator, driver, and operator-reserved headroom. Admission must track
-that budget independently per device and never pool capacities into a single
-fungible total. Model placement policy may select one device or a declared
-device set, and per-model placement overrides are resolved against the
-selected devices. Configuration validation must reject duplicate or unknown
-selectors, caps above detected physical capacity, and model assignments that
-reference disabled devices. Omitting the section may retain a documented
-single-device autodiscovery fallback for simple deployments, but an explicit
-section is authoritative for device enablement and configured caps.
+A group is a selector, not a claim that capacity or topology is uniform
+across the devices it matches, and never a pool. Cusco discovers each device
+and its physical memory through the native backend. A configured
+`device_capacity` is an upper bound on the capacity Cusco may use on a card,
+not the source of its physical capacity and never a way to increase it: the
+effective budget is clamped to the detected capacity, and each load is
+further bounded by currently free memory with allocator headroom. Clamping
+rather than rejecting keeps one group usable across heterogeneous cards. With
+a policy configured, `execution.device_capacity` is the default cap of a card
+without its own override. Admission tracks each budget independently per
+physical card and never pools capacities into a single fungible total; the
+virtual devices of one card share its budget. Host and storage budgets remain
+daemon-wide. Each resident model is bound to exactly one card. Configuration
+validation rejects duplicate group names, unknown groups, and malformed
+selectors; policies do not assign models to devices, so an allow list on a
+disabled card is inert rather than invalid. Omitting both sections retains
+backend-default placement under the daemon-wide budget. Selecting a declared
+device set for one model (multi-device split) remains future work.
 
 These per-device budgets are inputs to model packing and request steering, not
 just startup validation. The residency controller must choose placements from

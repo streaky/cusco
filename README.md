@@ -107,16 +107,27 @@ one GPU by default; to use several, list their host IDs under the service's
 GPU reservation (`deploy.resources.reservations.devices[].device_ids`).
 
 Start with the `execution` defaults. Matching overrides apply in file order
-for GPU layers, context size, checkpoint interval, and per-card budget.
-The daemon-wide capacity still bounds placement across cards. Disabling a
-card is final, and a model must satisfy every matching allow list and none
-of the deny lists. These checks use the catalog model identity, not the
-alias a client types. A disabled card remains visible on `/admin` so you
-can distinguish policy from a missing device.
+for GPU layers, context size, checkpoint interval, and per-card budget. Each
+card has its own budget: its `device_capacity` override, otherwise the base
+`execution.device_capacity`. Budgets are not summed across cards, and the
+virtual devices of one physical card share that card's budget. Host and
+storage capacity remain daemon-wide. Disabling a card is final, and a model
+must satisfy every matching allow list and none of the deny lists. These
+checks use the catalog model identity, not the alias a client types. A
+disabled card remains visible on `/admin` so you can distinguish policy from
+a missing device.
+
 When several cards qualify, Cusco prefers the one that can offload the most
-layers, breaking ties by stable device ID. A resident model keeps its card
-for reuse. If none qualifies, the operation fails instead of loading on a
-disabled card or silently falling back to the CPU.
+layers, then the card with the most room left (its remaining budget, bounded
+by currently free memory), so models spread across equally capable cards.
+Ties are broken by stable device ID. A resident model
+keeps its card for reuse. To make room, Cusco first spills idle contexts on
+that card and then unloads idle models, at most once per load. Unloading
+happens before the new model loads, so a load that then fails leaves those
+idle models unloaded; they reload on their next use. If no card qualifies,
+the operation fails instead of loading on a disabled card or silently falling
+back to the CPU. A policy therefore needs a visible GPU even when an override
+sets `gpu_layers: 0`.
 
 ## What makes it Cusco?
 

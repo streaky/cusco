@@ -1,5 +1,5 @@
-use crate::DaemonConfig;
 use crate::config::{ByteSize, ConfigError};
+use crate::{DaemonConfig, ResidencyConfig};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
@@ -122,15 +122,27 @@ impl ResolvedGpuPolicy {
     }
 }
 
-impl DaemonConfig {
-    pub fn has_gpu_policy(&self) -> bool {
-        !self.gpu_groups.is_empty() || !self.gpu_overrides.is_empty()
-    }
+/// The configured per-GPU placement rules, without the daemon's other settings.
+/// Base execution settings come from the engine's [`ResidencyConfig`], so the
+/// policy and the residency budgets cannot disagree.
+#[derive(Clone, Debug, Default)]
+pub struct GpuPolicy {
+    pub groups: BTreeMap<String, GpuGroup>,
+    pub overrides: Vec<GpuOverride>,
+}
 
-    pub fn resolve_gpu_policy(&self, name: &str, pci_id: Option<&str>) -> ResolvedGpuPolicy {
+impl GpuPolicy {
+    /// Resolves the effective policy of one GPU. `pci_id` is its physical PCI
+    /// address; backend IDs that are not PCI addresses never match `pci_id`.
+    pub fn resolve(
+        &self,
+        base: &ResidencyConfig,
+        name: &str,
+        pci_id: Option<&str>,
+    ) -> ResolvedGpuPolicy {
         let pci_id = pci_id.and_then(parse_pci_id);
         let matched_groups = self
-            .gpu_groups
+            .groups
             .iter()
             .filter(|(_, group)| {
                 group
@@ -148,12 +160,12 @@ impl DaemonConfig {
             matched_groups,
             enabled: true,
             models: ResolvedGpuModelRules::default(),
-            context_tokens: self.execution.context_tokens,
-            publication_interval_tokens: self.execution.publication_interval_tokens,
-            gpu_layers: self.execution.gpu_layers,
-            device_capacity: self.execution.device_capacity,
+            context_tokens: base.n_ctx,
+            publication_interval_tokens: base.publication_interval_tokens,
+            gpu_layers: base.gpu_layers,
+            device_capacity: ByteSize(base.device_bytes),
         };
-        for rule in &self.gpu_overrides {
+        for rule in &self.overrides {
             if policy.matched_groups.binary_search(&rule.group).is_err() {
                 continue;
             }
@@ -181,6 +193,20 @@ impl DaemonConfig {
         }
         policy
     }
+}
+
+impl DaemonConfig {
+    pub fn has_gpu_policy(&self) -> bool {
+        !self.gpu_groups.is_empty() || !self.gpu_overrides.is_empty()
+    }
+
+    /// The placement policy, or `None` for backend-default placement.
+    pub fn gpu_policy(&self) -> Option<GpuPolicy> {
+        self.has_gpu_policy().then(|| GpuPolicy {
+            groups: self.gpu_groups.clone(),
+            overrides: self.gpu_overrides.clone(),
+        })
+    }
 
     pub(crate) fn validate_gpu_policy(&self) -> Result<(), ConfigError> {
         if self.has_gpu_policy() && self.execution.gpu_layers < 0 {
@@ -207,7 +233,7 @@ impl DaemonConfig {
                 && parse_pci_id(pci_id).is_none()
             {
                 return Err(ConfigError::Invalid(format!(
-                    "gpu_groups.{name}.match.pci_id must be a PCI address such as 0000:01:00.0"
+                    "gpu_groups.{name}.match.pci_id must be a physical PCI address such as 0000:01:00.0, without a virtual-device -vN suffix"
                 )));
             }
         }
@@ -241,11 +267,11 @@ impl DaemonConfig {
                     "gpu_overrides[{index}].execution.gpu_layers must be nonnegative"
                 )));
             }
-            if let Some(capacity) = rule.device_capacity
-                && (capacity.0 == 0 || capacity.0 > self.execution.device_capacity.0)
-            {
+            // Each card's cap is independent: it is neither bounded by nor
+            // summed into the base `execution.device_capacity`.
+            if rule.device_capacity.is_some_and(|capacity| capacity.0 == 0) {
                 return Err(ConfigError::Invalid(format!(
-                    "gpu_overrides[{index}].device_capacity must be nonzero and no larger than execution.device_capacity"
+                    "gpu_overrides[{index}].device_capacity must be nonzero"
                 )));
             }
         }
@@ -326,12 +352,19 @@ execution:
         serde_yaml::from_str::<DaemonConfig>(&format!("{BASE_YAML}{policy}"))?.validate()
     }
 
+    fn resolve(config: &DaemonConfig, name: &str, pci_id: Option<&str>) -> ResolvedGpuPolicy {
+        config
+            .gpu_policy()
+            .unwrap_or_default()
+            .resolve(&config.residency_config(), name, pci_id)
+    }
+
     #[test]
     fn omitted_and_empty_groups_and_overrides_use_execution_defaults() {
         for yaml in ["", "gpu_groups: {}\ngpu_overrides: []\n"] {
             let config = parse(yaml).unwrap();
             assert!(!config.has_gpu_policy());
-            let policy = config.resolve_gpu_policy("GPU", None);
+            let policy = resolve(&config, "GPU", None);
             assert!(policy.matched_groups.is_empty());
             assert!(policy.allows_model("any-model"));
             assert_eq!(policy.context_tokens, config.execution.context_tokens);
@@ -364,7 +397,7 @@ gpu_overrides:
         )
         .unwrap();
         assert!(config.has_gpu_policy());
-        let policy = config.resolve_gpu_policy("Tesla PG500-16", Some("00000000:ab:01.0"));
+        let policy = resolve(&config, "Tesla PG500-16", Some("00000000:ab:01.0"));
         assert_eq!(policy.matched_groups, ["dedicated", "fleet", "location"]);
         assert_eq!(policy.context_tokens, 2048);
         assert_eq!(policy.publication_interval_tokens, 16);
@@ -386,12 +419,12 @@ gpu_overrides:
         assert_eq!(json["device_capacity"], "4294967296 B");
         assert_eq!(json["models"]["allow"][1][0], "*-F16.gguf");
 
-        let no_pci = config.resolve_gpu_policy("Tesla PG500-16", None);
+        let no_pci = resolve(&config, "Tesla PG500-16", None);
         assert_eq!(no_pci.matched_groups, ["fleet"]);
         assert!(no_pci.allows_model("local"));
-        let synthetic = config.resolve_gpu_policy("Tesla PG500-16", Some("backend-0"));
+        let synthetic = resolve(&config, "Tesla PG500-16", Some("backend-0"));
         assert_eq!(synthetic, no_pci);
-        let wrong_name = config.resolve_gpu_policy("Other", Some("0000:ab:01.0"));
+        let wrong_name = resolve(&config, "Other", Some("0000:ab:01.0"));
         assert_eq!(wrong_name.matched_groups, ["location"]);
         assert_eq!(wrong_name.context_tokens, config.execution.context_tokens);
     }
@@ -414,10 +447,10 @@ gpu_overrides:
 ",
         )
         .unwrap();
-        let enabled = config.resolve_gpu_policy("Enabled", None);
+        let enabled = resolve(&config, "Enabled", None);
         assert!(enabled.enabled);
         assert!(!enabled.allows_model("anything"));
-        let disabled = config.resolve_gpu_policy("Disabled", None);
+        let disabled = resolve(&config, "Disabled", None);
         assert!(!disabled.enabled);
         assert!(!disabled.allows_model("anything"));
     }
@@ -506,7 +539,6 @@ gpu_overrides:
                 "execution.gpu_layers must be nonnegative",
             ),
             ("device_capacity: 0 B", "must be nonzero"),
-            ("device_capacity: 9 GiB", "no larger"),
             ("execution: {context_reserve: 1 GiB}", "unknown field"),
         ] {
             let yaml = format!(
@@ -518,5 +550,15 @@ gpu_overrides:
                 "{yaml}"
             );
         }
+        // A card's cap is independent of the base default, including above it.
+        let config = parse(
+            "gpu_groups: {g: {match: {name: '*'}}}\n\
+             gpu_overrides: [{group: g, device_capacity: 24 GiB}]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(&config, "GPU", None).device_capacity,
+            ByteSize(24 << 30)
+        );
     }
 }
