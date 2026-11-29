@@ -10,15 +10,16 @@ Cusco is an experimental inference server for llama.cpp that lets you branch a m
 
 ## Quick start
 
-Run these commands from `projects/cusco` in a Terrane checkout containing `packages/http-server` and `packages/template`. You’ll need Docker Compose and an NVIDIA GPU available to containers. Set `CUSCO_GPU_DEVICE_ID` if you want a device other than `0`.
+Run these commands from `projects/cusco` in a Terrane checkout containing `packages/http-server` and `packages/template`. You’ll need the `terrane` command, CMake, Ninja and the CUDA toolkit on the host to build, plus Docker Compose and an NVIDIA GPU available to containers to run. Set `CUSCO_GPU_DEVICE_ID` if you want a device other than `0`.
 
-Compose mounts one writable host directory at `/data`. On first setup, put the [example configuration](config.example.yaml) inside that directory as `config.yaml`. Adjust its memory and storage budgets for your machine. Cusco creates `db/`, `models/`, `spill/`, and `user-models/` on startup; it does not generate or overwrite the config.
+`tools/build-image.sh` builds the service and its native libraries in the checkout, exactly as the host development runner does, and packages them into the `cusco-server` image; Compose only runs that image. Compose mounts one writable host directory at `/data`. On first setup, put the [example configuration](config.example.yaml) inside that directory as `config.yaml`. Adjust its memory and storage budgets for your machine. Cusco creates `db/`, `models/`, `spill/`, and `user-models/` on startup; it does not generate or overwrite the config.
 
 ```sh
 mkdir -p "${CUSCO_DATA_DIR:-./data}"
 cp config.example.yaml "${CUSCO_DATA_DIR:-./data}/config.yaml"
 export CUSCO_BEARER_TOKEN="$(openssl rand -hex 32)"
-docker compose up --build --wait server
+tools/build-image.sh
+docker compose up --wait server
 ```
 
 **Upgrading from separate mounts?** Copy your existing root `config.yaml` into the data directory instead of copying the example. If you use local model declarations, also copy `config/user.yaml` there as `user.yaml`. Existing `./data` subdirectories stay in place; if you used custom model directories, make their contents available under the new data root before restarting.
@@ -151,9 +152,11 @@ Compatibility is selective. Chat Completions does not return tool calls. Respons
 
 ## Verify or explore
 
-- **Without a GPU:** `docker compose -f compose.test.yaml run --rm acceptance-model-free` exercises the Terrane controllers with a deterministic engine and checks selected Rust contracts. It tests the protocol, not model quality.
-- **With a GPU:** `CUSCO_GPU_DEVICE_ID=0 docker compose -f compose.test.yaml run --rm acceptance` fetches the validation model and checks real execution, including checkpoint continuation, scheduling, and the HTTP API. The report is written to `results/acceptance-report.json`.
+- **Without a GPU:** `tools/host-gate.sh acceptance-model-free` exercises the Terrane controllers with a deterministic engine and checks selected Rust contracts. It tests the protocol, not model quality.
+- **With a GPU:** `CUSCO_GPU_DEVICE_ID=0 tools/host-gate.sh acceptance` fetches the validation model and checks real execution, including checkpoint continuation, scheduling, and the HTTP API. The report is written to `results/acceptance-report.json`.
 - **Operate or develop the service:** the [service guide](docs/service-guide.md) covers direct builds, OpenWebUI setup, diagnostics, shutdown, SDK conformance, and the individual performance proofs. The [design outline](docs/outline.md) explains the model-state architecture in depth.
+
+The gates run on the host against the in-place build from `./run-host.trn`, and need `uv` for the pinned Python test environment.
 
 ## License
 

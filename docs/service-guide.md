@@ -86,43 +86,49 @@ decimal constructor alone breaks ordinary ratios of zero or one.
 
 Cusco currently targets Linux. Native Windows and macOS support is not
 currently planned; development, packaging, and verification assume a Linux
-host and the documented Docker Compose workflow.
+host. Verification runs on that host; Docker Compose is the production
+deployment interface only.
 
 ## Run the acceptance gates
 
-The canonical GPU-less contract gate is:
+Every gate runs against the in-place host build: `tools/host-gate.sh` builds
+the native libraries and the service with `./run-host.trn --build-only` and
+prepares the pinned Python environment under `.trn/` with `uv`. The canonical
+GPU-less contract gate is:
 
 ```sh
-docker compose -f compose.test.yaml run --rm acceptance-model-free
+tools/host-gate.sh acceptance-model-free
 ```
 
 The canonical real-model/GPU gate is:
 
 ```sh
-docker compose -f compose.test.yaml run --rm acceptance
+CUSCO_GPU_DEVICE_ID=0 tools/host-gate.sh acceptance
 ```
 
 Both replay the versioned test set in `config/acceptance.json`. The real gate
 runs executor continuation, mapped publication, representation scaling,
 sustained scheduler, and API smoke workloads, then writes a provenance-indexed
-`results/acceptance-report.json`. Focused proof services remain useful
-diagnostics, but do not replace the complete gate.
+`results/acceptance-report.json`. Focused proofs remain useful diagnostics,
+but do not replace the complete gate.
 
 The model-free gate executes the Terrane controller suite through the pinned
 official OpenAI SDK as well as selected Rust contracts. Rust selectors must
 match at least one executable test; an empty filter is a gate failure.
-`docker compose -f compose.test.yaml run --rm test` merges Rust unit-test and
-instrumented protocol-fixture coverage before enforcing the 80% per-file
-threshold. The extracted host-boundary files must appear in that report.
+`tools/host-gate.sh coverage` merges Rust unit-test and instrumented
+protocol-fixture coverage before enforcing the 80% per-file threshold. The
+extracted host-boundary files must appear in that report. GPU-less gates hide
+every GPU from the process.
 
 ## Run the OpenAI SDK conformance gate
 
-Bootstrap the reviewed `oai-lens` revision. Compose starts a dedicated
-model-backed server and waits for its model pull before launching the runner:
+Bootstrap the reviewed `oai-lens` revision, then run the gate. It starts a
+model-backed candidate through `tools/host-test.sh`, installs the model, and
+runs the pinned runner from its own environment under `.trn/`:
 
 ```sh
 tools/fetch-oai-lens.sh
-docker compose -f compose.test.yaml run --rm oai-lens
+tools/host-gate.sh oai-lens
 ```
 
 The runner source remains in the ignored `.tools/oai-lens/` checkout. The
@@ -146,10 +152,10 @@ compatibility, without relaxing the pinned expectations.
 
 ## Run the representation measurement proof
 
-With the validation GGUF and NVIDIA runtime available, run:
+With the validation GGUF and an NVIDIA GPU available, run:
 
 ```sh
-docker compose -f compose.test.yaml run --rm representation-proof
+tools/host-gate.sh representation-proof
 ```
 
 The versioned workload in `config/representation-workload.json` crosses several
@@ -163,34 +169,40 @@ Import telemetry includes backend-specific validation and rollback copies.
 The common lower bound is the imported payload size: a backend that validates
 without disturbing active state need not perform a snapshot/restore cycle.
 
-The narrower `mapped-proof` service remains available as a staged-restore versus
+The narrower `mapped-proof` gate remains available as a staged-restore versus
 mapped-activation diagnostic. It writes `results/mapped-proof.json` and does not claim
 kernel-level graph or cache reuse.
 
-All real-model gates share one cached artifact:
+All real-model gates share one artifact:
 `hf://unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-Q3_K_M.gguf`.
-Fetch it once with `docker compose -f compose.test.yaml run --rm model-fetch`.
-Proof services accept the `hf://` identity directly, and the smoke gate installs
-that identity through the model-management API. The registry resolves and
-validates the cached local artifact internally; tests do not depend on cache
-layout or create copied, hard-linked, or symlinked paths. The model supports
-vision and tool use, but the current executor gate exercises tool use only;
-image projection remains unavailable until the native projector path lands.
+Its file is downloaded once into the ignored `test-models/` store, which the
+harness links in as each run's registry file cache; later runs only resolve
+the revision. Proofs accept the `hf://` identity directly, and the smoke gate
+installs that identity through the model-management API. The registry resolves
+and validates the cached local artifact internally; tests do not depend on
+cache layout or create copied, hard-linked, or symlinked paths. The model
+supports vision and tool use, but the current executor gate exercises tool use
+only; image projection remains unavailable until the native projector path
+lands.
 
 
 ## Run the unified API smoke report
 
 ```sh
-CUSCO_GPU_DEVICE_ID=0 docker compose -f compose.test.yaml run --rm api-smoke
+CUSCO_GPU_DEVICE_ID=0 tools/host-gate.sh api-smoke
 ```
 
-This deterministic, model-backed smoke suite exercises buffered and streaming
-OpenAI generation, strict structured output, required tool calls, response
-lifecycle operations, and the primary Cusco context, compaction, and status APIs
-against the standard Gemma test model. It writes `results/smoke-report.json`
-with per-scenario status and latency, request/token totals, semantic-compaction
-evidence, and aggregate min/median/max latency. The executor and
-mapped-execution Compose proofs remain lower-level engineering diagnostics.
+`tools/host-test.sh` starts the service on a fresh test data directory
+(`/tmp/cusco-test-data` by default) from `config/test.yaml`, installs the model
+through the API, and runs the client. This deterministic, model-backed smoke
+suite exercises buffered and streaming OpenAI generation, strict structured
+output, required tool calls, response lifecycle operations, and the primary
+Cusco context, compaction, and status APIs against the standard Gemma test
+model. It writes `results/smoke-report.json` with per-scenario status and
+latency, request/token totals, semantic-compaction evidence, and aggregate
+min/median/max latency. The executor and mapped-execution proofs remain
+lower-level engineering diagnostics. Run `tools/host-test.sh` without a command
+to keep the test service running for manual requests.
 
 ## Run the production Compose service
 
@@ -201,7 +213,8 @@ as `user.yaml`. For a new installation:
 ```sh
 mkdir -p "${CUSCO_DATA_DIR:-./data}"
 cp config.example.yaml "${CUSCO_DATA_DIR:-./data}/config.yaml"
-CUSCO_BEARER_TOKEN='replace-with-a-secret' docker compose up --build -d server
+tools/build-image.sh
+CUSCO_BEARER_TOKEN='replace-with-a-secret' docker compose up -d server
 ```
 
 The production service mounts that single directory at `/data`, reads
@@ -214,34 +227,32 @@ persists the SQLite catalog under `/data/db`, and uses bounded storage under
 those resources. Requests with `store: false` remain stateless and do not
 publish there. Override `CUSCO_LISTEN_ADDRESS`, `CUSCO_PORT`, and
 `CUSCO_GPU_DEVICE_ID` as needed.
-The default `data/` and `data-dev/` directories are ignored by Git and excluded
-from the Docker build context. Keep custom data directories outside the checkout:
-setting `CUSCO_DATA_DIR` does not create a Docker or Git ignore rule. The test
-stack uses `models/` and `user-models/` under the same Compose data root but
-does not share the production catalog or spill directory.
+The default `data/` and `data-dev/` directories are ignored by Git. Keep custom
+data directories outside the checkout: setting `CUSCO_DATA_DIR` does not create
+a Git ignore rule.
 
 The single writable mount also makes `user-models/` writable by the service.
 For read-only operator weights, overlay `/data/user-models` with a separate
 read-only bind mount in your Compose override.
 
-The build context is the surrounding Terrane checkout, not Cusco alone. Compose
-selects `projects/cusco/Dockerfile`; its Dockerfile-specific ignore rules include
-only the compiler, required packages, and Cusco sources while excluding caches,
-operator configuration, and data. Production copies `cusco-service`, llama.cpp,
-ggml, cuBLAS, and NCCL into the matching CUDA base image. The NVIDIA container
-runtime supplies the host driver; no SDK, compiler, checkout, or model
-weights are shipped. The acceptance services use the same executable in the
-development stage, where the build and proof tools remain available.
-Runtime `.state/` directories are excluded at every depth, including package
-database test volumes. Unrelated packages, projects, and tools remain excluded
-when their parent directories are reopened for the source allowlist. Do not
-change database-volume permissions to make them readable by the Docker builder.
+Compose runs the `cusco-server` image (override with `CUSCO_IMAGE`) and never
+builds or pulls it. `tools/build-image.sh [tag]` produces it from the same
+in-place host build that `./run-host.trn` uses: it runs
+`./run-host.trn --build-only`, stages `cusco-service` with the llama.cpp, ggml
+and CUDA toolkit libraries it loads (cuBLAS and the CUDA runtime) under
+`target/image-context`, and builds the `Dockerfile` on that staged context.
+Nothing is compiled inside Docker. The pinned Arch Linux base supplies glibc,
+libstdc++, libgomp and curl of the same generation as the build host, and the
+NVIDIA container runtime supplies the host driver; no SDK, compiler, checkout,
+or model weights are shipped. The image build fails if any staged binary has
+an unresolved library, so bump the base image digest if the host toolchain
+moves ahead of it.
 
 ## Run the daemon directly
 
 `./run-host.trn` is a local development convenience, not a production supervisor
 or a Docker entrypoint. For deployment, use the [production Compose service](#run-the-production-compose-service):
-the image builds the binary ahead of time and starts `cusco-service` directly.
+the image packages the binary ahead of time and starts `cusco-service` directly.
 If the launcher crashes or is killed with SIGKILL, the service can keep
 running: it does not receive TERM automatically. Before restarting, identify
 the service still listening on the configured port, send that process SIGTERM,
@@ -257,7 +268,7 @@ It runs `terrane fetch server` to prepare locked dependencies for the service
 and its build-time consumers, then builds and starts Cusco. Build outputs stay under `target/` and
 Terrane's `server/.trn/` cache. Subsequent runs rebuild changed inputs only.
 Set `CUSCO_GGML_CUDA=OFF` for an explicit CPU build without the CUDA toolkit,
-or `CUSCO_CUDA_ARCHITECTURES` to override the default native GPU architecture.
+or `CUSCO_CUDA_ARCHITECTURES` to override the default `61;70` GPU architectures.
 
 When `sccache` is on PATH, the launcher uses it for C, C++, CUDA, and Terrane's
 cacheable Rust compilations. It starts a host daemon on a Unix socket accessible

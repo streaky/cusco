@@ -1435,7 +1435,7 @@ The canonical representation baseline is the versioned deterministic workload
 in `config/representation-workload.json`, executed with:
 
 ```text
-docker compose -f compose.test.yaml run --rm representation-proof
+tools/host-gate.sh representation-proof
 ```
 
 Its reusable artifact separates correctness from performance: exact token and
@@ -1513,10 +1513,10 @@ The repository makes ownership boundaries visible through separate crates and mo
 ```text
 /
 ├── Cargo.toml                 Rust workspace
-├── Dockerfile                 multi-stage CPU and CUDA development/build image
+├── Dockerfile                 production image over the staged host build
 ├── compose.yaml               production runtime interface with bind-mounted data
-├── compose.test.yaml          build, test, proof, benchmark, and local-dev services
-├── .dockerignore              explicit build-context and data-directory boundary
+├── run-host.trn               in-place host build, development runner, build-only report
+├── test-models/               ignored persistent model store for host tests
 ├── crates/
 │   ├── api-types/             canonical requests, events, errors, usage records
 │   ├── auth/                  principal providers and authorization policy seam
@@ -1556,34 +1556,31 @@ The repository makes ownership boundaries visible through separate crates and mo
 
 Crate boundaries are dependency rules, not merely organization. `context-store` must not depend on HTTP or native tensor layouts. `executor-sys` contains no policy. `executor` turns raw handles into safe Rust state transitions but does not decide eviction. Protocol adapters depend on `api-types` and `server-core`, never directly on the scheduler, model cache, or FFI. `server-api` hosts adapters but does not define their application semantics. The CLI uses the same core service traits in-process or through the supported versioned HTTP APIs. Native conformance tests must be runnable without starting the HTTP server.
 
-## Container-first build and test interface
+## Host build and test, container production
 
-Docker images and Docker Compose are the primary supported interfaces for building, testing, benchmarking, and running Cusco. Contributors and automation should not install compiler toolchains, CUDA development packages, patched llama.cpp artifacts, or project dependencies directly on the development host. A host build may exist as an explicitly unsupported expert escape hatch, but documentation, CI, acceptance commands, and generated provenance must use the container path.
+Building, testing, and benchmarking run on the Linux development host against one in-place build. `./run-host.trn` builds the pinned llama.cpp libraries, the executor shim, and the service inside the checkout; it runs the development service, and `./run-host.trn --build-only` reports the built paths for tooling. `tools/host-gate.sh` runs every verification gate (coverage, the model-free and real-model acceptance gates, the focused proofs, the API smoke, and SDK conformance) against that build, and `tools/host-test.sh` starts a test service on a fresh data directory from `config/test.yaml`. Build products are never installed outside the checkout or copied into a separate tree, and verification never runs in containers.
 
-The repository provides one multi-stage `Dockerfile` with two complementary Compose files:
+Docker is the production interface, and the image is packaged from the same in-place build rather than compiled in a container. `tools/build-image.sh` stages the release service with the llama.cpp, ggml and CUDA toolkit libraries it loads, and the `Dockerfile` copies them onto a pinned base whose glibc and libstdc++ match the build host; the NVIDIA container runtime supplies the driver. `compose.yaml` is the production-oriented runtime definition. Its `server` service has an explicit restart policy and health check, runs the release binary from that image, and bind-mounts the ignored data directory read-write at a stable container path. It does not hide persistent state in anonymous or named Docker volumes.
 
-- `compose.yaml` is the production-oriented runtime definition. Its `server` service has an explicit restart policy and health check, runs the release binary from the production image target, and bind-mounts the ignored `./data/models`, `./data/state`, and `./data/spill` paths read-write at stable container paths. It does not hide persistent state in anonymous or named Docker volumes.
-`compose.test.yaml` is the development and verification definition. It contains GPU-less coverage, executor and mapped proofs, transactional integration gates, concurrency workloads, and the unified real-model API smoke. Test result and external model mounts remain explicit and may be read-only where mutation is unnecessary.
+Compiler, Rust, CUDA, CMake, and Python/tooling versions are pinned by an immutable lock: the Rust toolchain file, `llama.cpp-version.txt`, the image digests for production, `tools/host-requirements.txt` and the oai-lens lock for the Python environments that host tooling creates under the ignored `.trn/`, and the pinned `cargo-llvm-cov`. Acceptance provenance records the source identity, toolchain, CUDA architecture targets, GPU, workloads, and model. Model weights, Hugging Face caches, benchmark outputs, compiler caches, and the ignored `./data` tree must not be copied into image layers; the host keeps model files in the ignored `test-models/` store.
 
-The same build stages should be used locally and in CI. Compiler, Rust, CUDA, CMake, and Python/tooling versions must be pinned by image digest or another immutable lock, and the resulting provenance must record the base-image identity, executor source identity, patch manifest, build arguments, GPU architecture targets, and runtime image identity. BuildKit caches and mounted dependency caches may accelerate builds, but a clean build must not depend on untracked host state. Model weights, Hugging Face caches, benchmark outputs, compiler caches, and the ignored production `./data` tree must not be copied into image layers.
-
-
-The default early GPU test configuration in `compose.test.yaml` selects one host device explicitly. `CUSCO_GPU_DEVICE_ID` permits an override. Production `compose.yaml` declares the selected accelerator; multi-GPU device sets and placement policy are future work. Early tests never silently choose another GPU if the configured one is unavailable.
+Real-model gates expose one GPU explicitly: `CUSCO_GPU_DEVICE_ID` names its `nvidia-smi` index. GPU-less gates hide every GPU. Production `compose.yaml` declares the selected accelerator. Gates never silently choose another GPU if the configured one is unavailable.
 
 CUDA architecture support is intentionally split between local iteration and release coverage. Normal local development and verification compile `sm_61` and `sm_70`. Production release builds target the useful architecture range from `sm_61` through `sm_120`, including every intervening real architecture supported by the pinned CUDA toolchain and llama.cpp executor; when one binary cannot cover that range, the release matrix publishes non-overlapping compatible images with explicit architecture provenance. Newer GPUs may use progressively stronger native kernels and capabilities rather than being constrained to the oldest common implementation.
 
-Canonical commands should remain short and explicit about which Compose contract they use:
+Canonical commands are short and name the gate they run:
 
 ```text
-docker compose -f compose.test.yaml build
-docker compose -f compose.test.yaml run --rm test
-docker compose -f compose.test.yaml run --rm mapped-proof
-docker compose -f compose.test.yaml run --rm representation-proof
-docker compose -f compose.test.yaml run --rm executor-proof
+tools/host-gate.sh coverage
+tools/host-gate.sh acceptance-model-free
+tools/host-gate.sh acceptance
+tools/host-gate.sh mapped-proof
+tools/host-gate.sh representation-proof
+tools/host-gate.sh executor-proof
 docker compose up -d server
 ```
 
-Project scripts may wrap these commands for ergonomics, but must not create a second host-native build path with different dependency resolution, build flags, tests, or runtime behavior.
+Tooling must not create a second build path with different dependency resolution, build flags, tests, or runtime behavior from `run-host.trn`.
 
 ## llama.cpp source, patch, and build management
 
