@@ -11,6 +11,7 @@ from openai import OpenAI
 from pathlib import Path
 import selectors
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -148,6 +149,25 @@ class HybridServiceTests(unittest.TestCase):
         process.send_signal(signal.SIGTERM)
         self.assertEqual(process.wait(timeout=10), 0)
         self.assertTrue((self.root / "db/catalog.sqlite").is_file())
+
+    def test_http_listener_is_exclusive_and_restarts_after_server_closes_connection(self):
+        process = self.launch()
+        self.config["listen"] = f"{self.host}:{self.port}"
+        self.write_config()
+        duplicate = subprocess.run([BINARY, "--config", self.path], env=self.environment,
+                                   capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(duplicate.returncode, 0)
+        self.assertIn("Address already in use", duplicate.stderr)
+        # Wait for the server's FIN before closing our socket: it, not the
+        # client, must be the endpoint in TIME_WAIT when the next daemon binds.
+        with socket.create_connection((self.host, self.port), timeout=5) as client:
+            client.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            with client.makefile("rb") as stream:
+                self.assertIn(b"ready\n", stream.read())
+        process.terminate()
+        self.assertEqual(process.wait(timeout=10), 0)
+        self.launch()
+        self.assertEqual(self.request("GET", "/health")[::2], (200, b"ready\n"))
 
     def test_explicit_debug_override_wins_over_invalid_environment(self):
         self.environment["CUSCO_HTTP_DEBUG"] = "not-a-level"

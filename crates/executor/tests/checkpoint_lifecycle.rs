@@ -10,6 +10,15 @@ fn displaced_host_round_trip_is_exact_and_transactional() {
     let mut executor = Executor::open(&model, 4096, 99).unwrap();
     let devices = accelerator_memory();
     let allocations = executor.accelerator_allocations().unwrap();
+    assert_eq!(
+        executor.operating_point().device_bytes,
+        allocations
+            .iter()
+            .map(|allocation| {
+                allocation.weights_bytes + allocation.context_bytes + allocation.compute_bytes
+            })
+            .sum::<u64>()
+    );
     if devices.is_empty() {
         assert!(allocations.is_empty());
     } else {
@@ -59,6 +68,51 @@ fn displaced_host_round_trip_is_exact_and_transactional() {
     let prepared = executor.prepare_restore(&prior, prior.checksum).unwrap();
     executor.commit_restore(prepared).unwrap();
     assert!(executor.decode(&[replacement[0]]).is_ok());
+}
+
+#[test]
+#[ignore = "requires an external GGUF and at least two GPUs"]
+fn explicit_device_restricts_weights_context_and_compute() {
+    let model = std::env::var("CUSCO_TEST_MODEL").expect("CUSCO_TEST_MODEL must name a GGUF");
+    let devices = accelerator_memory();
+    // On one GPU the selected device is also the default one, which cannot
+    // distinguish restriction from backend-default placement.
+    assert!(
+        devices.len() >= 2,
+        "at least two visible GPUs are required, found {}",
+        devices.len()
+    );
+    let id = &devices.last().unwrap().device_id;
+    // Offload every layer: with one layer llama.cpp offloads only the output
+    // layer, which owns no KV state, so context bytes would stay on the host.
+    let mut executor = Executor::open_on_device(&model, 128, 999, id).unwrap();
+    let initial = executor.accelerator_allocations().unwrap();
+    assert_eq!(
+        executor.operating_point().device_bytes,
+        initial
+            .iter()
+            .map(|allocation| {
+                allocation.weights_bytes + allocation.context_bytes + allocation.compute_bytes
+            })
+            .sum::<u64>()
+    );
+    let tokens = executor.tokenize("selected device").unwrap();
+    executor.decode(&tokens).unwrap();
+    let allocations = executor.accelerator_allocations().unwrap();
+    let [allocation] = allocations.as_slice() else {
+        panic!("expected one GPU allocation entry, got {allocations:?}");
+    };
+    assert_eq!(&allocation.device_id, id);
+    assert!(allocation.weights_bytes > 0);
+    assert!(allocation.context_bytes > 0);
+    assert!(allocation.compute_bytes > 0);
+    assert!(executor.operating_point().device_bytes > 0);
+    drop(executor);
+
+    let mut cpu = Executor::open_on_device(&model, 128, 0, id).unwrap();
+    cpu.decode(&tokens).unwrap();
+    assert!(cpu.accelerator_allocations().unwrap().is_empty());
+    assert_eq!(cpu.operating_point().device_bytes, 0);
 }
 
 #[test]

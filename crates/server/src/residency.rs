@@ -1,17 +1,22 @@
+mod placement;
+
 use crate::{
     EngineRequest, Error, ExecutionSession, InferenceEngine, MappedEngine, ModelCatalog,
     ModelRecord, SessionStep, TelemetryUnavailable,
     catalog::{
         MEASURED_EXECUTION_PROFILE_SCHEMA_MAJOR, MeasuredExecutionProfile, MeasurementSource,
     },
+    gpu_policy::GpuPolicy,
+    management::GpuPlacement,
 };
 use cusco_context_store::ModelEpoch;
-use cusco_executor::{ABI_VERSION, OperatingPoint};
-use parking_lot::Mutex;
+use cusco_executor::{ABI_VERSION, AcceleratorMemory, OperatingPoint};
+use parking_lot::{Condvar, Mutex, MutexGuard};
+use placement::{Placement, Reservation, physical_pci_id};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -93,6 +98,10 @@ pub struct ResidentModelStatus {
     pub context_resident: bool,
     pub last_used: u64,
     pub operating_point: OperatingPoint,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u32>,
 }
 
 trait ModelLoader: Send + Sync {
@@ -101,6 +110,19 @@ trait ModelLoader: Send + Sync {
         model: &ModelRecord,
         config: ResidencyConfig,
     ) -> Result<(Arc<dyn InferenceEngine>, OperatingPoint), Error>;
+    fn load_on_device(
+        &self,
+        _model: &ModelRecord,
+        _config: ResidencyConfig,
+        _device_id: &str,
+    ) -> Result<(Arc<dyn InferenceEngine>, OperatingPoint), Error> {
+        Err(Error::State(
+            "explicit accelerator binding is unavailable".into(),
+        ))
+    }
+    fn accelerator_memory(&self) -> Vec<AcceleratorMemory> {
+        Vec::new()
+    }
     fn free_accelerator_bytes(&self) -> Option<u64> {
         None
     }
@@ -110,14 +132,15 @@ struct NativeLoader {
     spill_dir: PathBuf,
 }
 
-impl ModelLoader for NativeLoader {
-    fn load(
+impl NativeLoader {
+    fn open(
         &self,
         model: &ModelRecord,
         config: ResidencyConfig,
+        device_id: Option<&str>,
     ) -> Result<(Arc<dyn InferenceEngine>, OperatingPoint), Error> {
         let spill_dir = self.spill_dir.join(format!("{}-{}", model.id, model.epoch));
-        let engine = MappedEngine::open_at_epoch_with_spill(
+        let engine = MappedEngine::open_at_epoch_with_spill_on_device(
             &model.path,
             config.n_ctx,
             config.gpu_layers,
@@ -130,11 +153,36 @@ impl ModelLoader for NativeLoader {
             usize::try_from(config.context_reserve_bytes)
                 .map_err(|_| Error::State("context reserve exceeds address space".into()))?,
             config.publication_interval_tokens,
+            device_id,
         )?;
         let mut point = engine.operating_point();
         point.model_bytes = model.size_bytes;
         Ok((engine, point))
     }
+}
+
+impl ModelLoader for NativeLoader {
+    fn load(
+        &self,
+        model: &ModelRecord,
+        config: ResidencyConfig,
+    ) -> Result<(Arc<dyn InferenceEngine>, OperatingPoint), Error> {
+        self.open(model, config, None)
+    }
+
+    fn load_on_device(
+        &self,
+        model: &ModelRecord,
+        config: ResidencyConfig,
+        device_id: &str,
+    ) -> Result<(Arc<dyn InferenceEngine>, OperatingPoint), Error> {
+        self.open(model, config, Some(device_id))
+    }
+
+    fn accelerator_memory(&self) -> Vec<AcceleratorMemory> {
+        cusco_executor::accelerator_memory()
+    }
+
     fn free_accelerator_bytes(&self) -> Option<u64> {
         Some(cusco_executor::free_accelerator_bytes())
     }
@@ -144,10 +192,13 @@ struct ResidentModel {
     record: ModelRecord,
     engine: Arc<dyn InferenceEngine>,
     point: OperatingPoint,
+    placement: Option<Placement>,
     active: AtomicUsize,
     sessions: AtomicUsize,
     retiring: AtomicBool,
     context_resident: AtomicBool,
+    spilling_context: AtomicBool,
+    spill_finished: Condvar,
     last_used: AtomicU64,
 }
 
@@ -163,6 +214,14 @@ impl ResidentModel {
             context_resident: self.context_resident.load(Ordering::Acquire),
             last_used: self.last_used.load(Ordering::Acquire),
             operating_point: self.point,
+            device_id: self
+                .placement
+                .as_ref()
+                .map(|placement| placement.device_id.clone()),
+            context_tokens: self
+                .placement
+                .as_ref()
+                .map(|placement| placement.context_tokens),
         }
     }
 }
@@ -172,11 +231,46 @@ struct ResidencyState {
     entries: HashMap<(String, u64), Arc<ResidentModel>>,
     clock: u64,
     metrics: ResidencyMetrics,
+    /// Budgets of policy allocations while loading or being released.
+    reservations: HashMap<u64, Reservation>,
+    next_reservation: u64,
+    /// Pooled storage held for in-flight logical context spills.
+    spill_reserved: u64,
+    /// Model epochs a policy load is currently admitting or loading.
+    loading: HashSet<(String, u64)>,
+}
+
+impl ResidencyState {
+    fn spill_reservation(&self) -> OperatingPoint {
+        OperatingPoint {
+            model_bytes: self.spill_reserved,
+            context_bytes: 0,
+            device_bytes: 0,
+            host_bytes: 0,
+            gpu_layers: 0,
+            model_layers: 0,
+            competent: false,
+        }
+    }
+}
+
+fn spill_fits(entry: &ResidentModel, storage_room: u64) -> bool {
+    entry.point.device_bytes == 0
+        && entry.point.context_bytes > 0
+        && entry.point.context_bytes <= storage_room
+        && entry.context_resident.load(Ordering::Acquire)
+        && !entry.spilling_context.load(Ordering::Acquire)
+        && !entry.retiring.load(Ordering::Acquire)
+        && entry.active.load(Ordering::Acquire) == 0
+        && entry.sessions.load(Ordering::Acquire) == 0
 }
 
 pub struct ResidentEngine {
     config: ResidencyConfig,
+    policy: Option<GpuPolicy>,
     state: Arc<Mutex<ResidencyState>>,
+    /// Signalled whenever a policy load of some model epoch finishes.
+    load_finished: Condvar,
     loader: Arc<dyn ModelLoader>,
     catalog: Mutex<Option<ModelCatalog>>,
 }
@@ -190,11 +284,21 @@ impl ResidentEngine {
         config: ResidencyConfig,
         spill_dir: impl AsRef<Path>,
     ) -> Result<Arc<Self>, Error> {
+        Self::open_with_gpu_policy(config, spill_dir, None)
+    }
+
+    pub(crate) fn open_with_gpu_policy(
+        config: ResidencyConfig,
+        spill_dir: impl AsRef<Path>,
+        policy: Option<GpuPolicy>,
+    ) -> Result<Arc<Self>, Error> {
         let spill_dir = spill_dir.as_ref().to_owned();
         fs::create_dir_all(&spill_dir).map_err(super::state_err)?;
         Ok(Arc::new(Self {
             config: config.validate()?,
+            policy,
             state: Arc::new(Mutex::new(ResidencyState::default())),
+            load_finished: Condvar::new(),
             loader: Arc::new(NativeLoader { spill_dir }),
             catalog: Mutex::new(None),
         }))
@@ -204,7 +308,9 @@ impl ResidentEngine {
     fn with_loader(config: ResidencyConfig, loader: Arc<dyn ModelLoader>) -> Arc<Self> {
         Arc::new(Self {
             config: config.validate().unwrap(),
+            policy: None,
             state: Arc::new(Mutex::new(ResidencyState::default())),
+            load_finished: Condvar::new(),
             loader,
             catalog: Mutex::new(None),
         })
@@ -356,6 +462,11 @@ impl ResidentEngine {
         {
             return Ok(profile);
         }
+        let (model_bytes, model_layers) = self.model_dimensions(model)?;
+        Self::estimate_with(effective_config, model_bytes, model_layers)
+    }
+
+    fn model_dimensions(&self, model: &ModelRecord) -> Result<(u64, u32), Error> {
         let model_bytes = if model.size_bytes == 0 {
             fs::metadata(&model.path).map_err(super::state_err)?.len()
         } else {
@@ -366,24 +477,31 @@ impl ResidentEngine {
                 "model exceeds the configured storage residency budget".into(),
             ));
         }
-        let model_layers = Self::model_block_count(model)?;
+        Ok((model_bytes, Self::model_block_count(model)?))
+    }
+
+    fn estimate_with(
+        effective_config: ResidencyConfig,
+        model_bytes: u64,
+        model_layers: u32,
+    ) -> Result<OperatingPoint, Error> {
         let gpu_layers = Self::select_gpu_layers(effective_config, model_bytes, model_layers);
         let device_bytes = if gpu_layers == 0 {
             0
         } else {
             Self::estimate_device_bytes(model_bytes, model_layers, gpu_layers)
-                .saturating_add(self.config.context_reserve_bytes)
+                .saturating_add(effective_config.context_reserve_bytes)
         };
-        let host_bytes = model_bytes.saturating_add(self.config.context_reserve_bytes);
+        let host_bytes = model_bytes.saturating_add(effective_config.context_reserve_bytes);
         let competent = gpu_layers == model_layers;
-        if self.config.require_competent && !competent {
+        if effective_config.require_competent && !competent {
             return Err(Error::State(
                 "configured residency budgets cannot fit a competent operating point".into(),
             ));
         }
         Ok(OperatingPoint {
             model_bytes,
-            context_bytes: self.config.context_reserve_bytes,
+            context_bytes: effective_config.context_reserve_bytes,
             device_bytes,
             host_bytes,
             gpu_layers: i32::try_from(gpu_layers)
@@ -420,14 +538,30 @@ impl ResidentEngine {
     fn effective_point(entry: &ResidentModel) -> OperatingPoint {
         let mut point = entry.point;
         if !entry.context_resident.load(Ordering::Acquire) {
+            // Only host-backed contexts release capacity in the manager's budget.
             if point.device_bytes == 0 {
                 point.host_bytes = point.host_bytes.saturating_sub(point.context_bytes);
-            } else {
-                point.device_bytes = point.device_bytes.saturating_sub(point.context_bytes);
             }
             point.model_bytes = point.model_bytes.saturating_add(point.context_bytes);
         }
         point
+    }
+
+    fn conservative_point(native: OperatingPoint, estimate: OperatingPoint) -> OperatingPoint {
+        OperatingPoint {
+            model_bytes: native.model_bytes.max(estimate.model_bytes),
+            context_bytes: native.context_bytes.max(estimate.context_bytes),
+            device_bytes: native.device_bytes.max(estimate.device_bytes),
+            host_bytes: native.host_bytes.max(estimate.host_bytes),
+            ..native
+        }
+    }
+
+    fn with_headroom(point: OperatingPoint) -> OperatingPoint {
+        OperatingPoint {
+            device_bytes: point.device_bytes.saturating_add(point.device_bytes / 20),
+            ..point
+        }
     }
 
     fn load(
@@ -437,6 +571,9 @@ impl ResidentEngine {
     ) -> Result<Arc<ResidentModel>, Error> {
         if let Some(control) = control {
             control.check()?;
+        }
+        if let Some(policy) = &self.policy {
+            return self.load_with_policy(policy, model, control);
         }
         let key = (model.id.clone(), model.epoch);
         {
@@ -463,22 +600,27 @@ impl ResidentEngine {
                 .cloned()
                 .collect::<Vec<_>>();
             idle.sort_by_key(|entry| (entry.last_used.load(Ordering::Acquire), entry.record.epoch));
+            let mut idle_demotions = idle.iter();
             while !self.fits(
                 estimate,
                 state
                     .entries
                     .values()
-                    .map(|entry| Self::effective_point(entry)),
+                    .map(|entry| Self::effective_point(entry))
+                    .chain(std::iter::once(state.spill_reservation())),
             ) {
-                let Some(candidate) = idle
-                    .iter()
-                    .find(|entry| entry.context_resident.load(Ordering::Acquire))
+                let storage_room = self
+                    .config
+                    .storage_bytes
+                    .saturating_sub(state.pooled_usage().1)
+                    .saturating_sub(estimate.model_bytes);
+                let Some(candidate) = idle_demotions.find(|entry| spill_fits(entry, storage_room))
                 else {
                     break;
                 };
                 let count = candidate.engine.demote_inactive()?;
                 if count == 0 {
-                    break;
+                    continue;
                 }
                 candidate.context_resident.store(false, Ordering::Release);
                 state.metrics.context_spills =
@@ -488,7 +630,10 @@ impl ResidentEngine {
             let mut victims = Vec::new();
             while !self.fits(
                 estimate,
-                retained.iter().map(|entry| Self::effective_point(entry)),
+                retained
+                    .iter()
+                    .map(|entry| Self::effective_point(entry))
+                    .chain(std::iter::once(state.spill_reservation())),
             ) {
                 let victim = idle
                     .get(victims.len())
@@ -512,22 +657,10 @@ impl ResidentEngine {
                 return Err(error);
             }
         };
-        // A backend-wide free-memory delta can include unrelated devices and
-        // concurrent allocations. Never let it weaken the conservative
-        // admission estimate derived before loading.
-        let measured_point = OperatingPoint {
-            model_bytes: point.model_bytes.max(estimate.model_bytes),
-            context_bytes: point.context_bytes.max(estimate.context_bytes),
-            device_bytes: point.device_bytes.max(estimate.device_bytes),
-            host_bytes: point.host_bytes.max(estimate.host_bytes),
-            ..point
-        };
-        let point = OperatingPoint {
-            device_bytes: measured_point
-                .device_bytes
-                .saturating_add(measured_point.device_bytes / 20),
-            ..measured_point
-        };
+        // Native measurements may not include all costs covered by the
+        // conservative estimate; they can raise it but never weaken it.
+        let measured_point = Self::conservative_point(point, estimate);
+        let point = Self::with_headroom(measured_point);
         if let Some(control) = control
             && let Err(error) = control.check()
         {
@@ -554,9 +687,13 @@ impl ResidentEngine {
             .entries
             .iter()
             .filter(|(key, entry)| {
-                !victim_keys.contains(key) || entry.active.load(Ordering::Acquire) != 0
+                !victim_keys.contains(key)
+                    || entry.active.load(Ordering::Acquire) != 0
+                    || entry.sessions.load(Ordering::Acquire) != 0
+                    || entry.spilling_context.load(Ordering::Acquire)
             })
-            .map(|(_, entry)| Self::effective_point(entry));
+            .map(|(_, entry)| Self::effective_point(entry))
+            .chain(std::iter::once(state.spill_reservation()));
         if !self.fits(point, retained) {
             state.metrics.load_failures += 1;
             return Err(Error::State(
@@ -570,27 +707,49 @@ impl ResidentEngine {
         for victim in candidate_victims {
             let victim_key = (victim.record.id.clone(), victim.record.epoch);
             if victim.active.load(Ordering::Acquire) == 0
+                && victim.sessions.load(Ordering::Acquire) == 0
+                && !victim.spilling_context.load(Ordering::Acquire)
+                && state
+                    .entries
+                    .get(&victim_key)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, &victim))
                 && state.entries.remove(&victim_key).is_some()
             {
                 state.metrics.unloads += 1;
             }
         }
+        Ok(Self::insert_entry(
+            &mut state, key, model, engine, point, None,
+        ))
+    }
+
+    fn insert_entry(
+        state: &mut ResidencyState,
+        key: (String, u64),
+        model: &ModelRecord,
+        engine: Arc<dyn InferenceEngine>,
+        point: OperatingPoint,
+        placement: Option<Placement>,
+    ) -> Arc<ResidentModel> {
         state.clock = state.clock.wrapping_add(1);
         let last_used = state.clock;
         let entry = Arc::new(ResidentModel {
             record: model.clone(),
             engine,
             point,
+            placement,
             active: AtomicUsize::new(0),
             sessions: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
             context_resident: AtomicBool::new(true),
+            spilling_context: AtomicBool::new(false),
+            spill_finished: Condvar::new(),
             last_used: AtomicU64::new(last_used),
         });
         state.entries.insert(key, entry.clone());
         state.metrics.loads += 1;
-        Self::refresh_metrics(&mut state);
-        Ok(entry)
+        Self::refresh_metrics(state);
+        entry
     }
 
     fn refresh_metrics(state: &mut ResidencyState) {
@@ -633,6 +792,7 @@ impl ResidentEngine {
             entry.retiring.store(true, Ordering::Release);
             if entry.active.load(Ordering::Acquire) == 0
                 && entry.sessions.load(Ordering::Acquire) == 0
+                && !entry.spilling_context.load(Ordering::Acquire)
                 && state.entries.remove(&key).is_some()
             {
                 state.metrics.unloads += 1;
@@ -641,6 +801,38 @@ impl ResidentEngine {
         }
         Self::refresh_metrics(&mut state);
     }
+
+    /// Reserve storage and pin the idle entry before dropping the manager
+    /// lock. Acquisitions of this entry wait for the spill result, but work on
+    /// other residents and other spills can proceed.
+    fn spill_context(
+        state: &mut MutexGuard<'_, ResidencyState>,
+        candidate: &Arc<ResidentModel>,
+    ) -> Result<(), Error> {
+        let bytes = candidate.point.context_bytes;
+        state.spill_reserved += bytes;
+        candidate.spilling_context.store(true, Ordering::Release);
+        let result = MutexGuard::unlocked(state, || candidate.engine.demote_inactive());
+        state.spill_reserved -= bytes;
+        candidate.spilling_context.store(false, Ordering::Release);
+        candidate.spill_finished.notify_all();
+        if let Ok(count) = result.as_ref()
+            && *count != 0
+        {
+            candidate.context_resident.store(false, Ordering::Release);
+            state.metrics.context_spills =
+                state.metrics.context_spills.saturating_add(*count as u64);
+        }
+        if candidate.retiring.load(Ordering::Acquire) {
+            let key = (candidate.record.id.clone(), candidate.record.epoch);
+            if state.entries.remove(&key).is_some() {
+                state.metrics.unloads += 1;
+            }
+        }
+        Self::refresh_metrics(state);
+        result.map(|_| ())
+    }
+
     fn acquire_entry(
         config: ResidencyConfig,
         shared: &Arc<Mutex<ResidencyState>>,
@@ -648,50 +840,57 @@ impl ResidentEngine {
     ) -> Result<bool, Error> {
         let mut state = shared.lock();
         let key = (target.record.id.clone(), target.record.epoch);
-        let Some(current) = state.entries.get(&key) else {
-            return Ok(false);
-        };
-        if !Arc::ptr_eq(current, target) {
-            return Ok(false);
-        }
-        if !target.context_resident.load(Ordering::Acquire) {
-            let mut idle = state
-                .entries
-                .values()
-                .filter(|entry| {
-                    !Arc::ptr_eq(entry, target)
-                        && entry.active.load(Ordering::Acquire) == 0
-                        && entry.sessions.load(Ordering::Acquire) == 0
-                        && entry.context_resident.load(Ordering::Acquire)
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            idle.sort_by_key(|entry| (entry.last_used.load(Ordering::Acquire), entry.record.epoch));
-            loop {
-                let retained = state
-                    .entries
-                    .values()
-                    .filter(|entry| !Arc::ptr_eq(entry, target))
-                    .map(|entry| Self::effective_point(entry));
-                if Self::fits_with(config, target.point, retained) {
-                    target.context_resident.store(true, Ordering::Release);
-                    state.metrics.context_reloads += 1;
-                    break;
-                }
-                let Some(candidate) = idle
-                    .iter()
-                    .find(|entry| entry.context_resident.load(Ordering::Acquire))
-                else {
-                    return Err(Error::State("residency capacity is exhausted".into()));
-                };
-                let count = candidate.engine.demote_inactive()?;
-                if count == 0 {
-                    return Err(Error::State("residency capacity is exhausted".into()));
-                }
-                candidate.context_resident.store(false, Ordering::Release);
-                state.metrics.context_spills =
-                    state.metrics.context_spills.saturating_add(count as u64);
+        let mut tried = HashSet::new();
+        loop {
+            let Some(current) = state.entries.get(&key) else {
+                return Ok(false);
+            };
+            if !Arc::ptr_eq(current, target) {
+                return Ok(false);
             }
+            if target.spilling_context.load(Ordering::Acquire) {
+                target.spill_finished.wait(&mut state);
+                continue;
+            }
+            if target.context_resident.load(Ordering::Acquire) {
+                break;
+            }
+            let fits = match &target.placement {
+                Some(placement) => {
+                    Self::fits_placed(config, &state, target, placement, target.point)
+                }
+                None => Self::fits_with(
+                    config,
+                    target.point,
+                    state
+                        .entries
+                        .values()
+                        .filter(|entry| !Arc::ptr_eq(entry, target))
+                        .map(|entry| Self::effective_point(entry))
+                        .chain(std::iter::once(state.spill_reservation())),
+                ),
+            };
+            if fits {
+                target.context_resident.store(true, Ordering::Release);
+                state.metrics.context_reloads += 1;
+                break;
+            }
+            let storage_room = config.storage_bytes.saturating_sub(state.pooled_usage().1);
+            let Some((key, candidate)) = state
+                .entries
+                .iter()
+                .filter(|(key, entry)| {
+                    !Arc::ptr_eq(entry, target)
+                        && !tried.contains(*key)
+                        && spill_fits(entry, storage_room)
+                })
+                .min_by_key(|(key, entry)| (entry.last_used.load(Ordering::Acquire), *key))
+            else {
+                return Err(Error::State("residency capacity is exhausted".into()));
+            };
+            tried.insert(key.clone());
+            let candidate = Arc::clone(candidate);
+            Self::spill_context(&mut state, &candidate)?;
         }
         target.active.fetch_add(1, Ordering::AcqRel);
         state.clock = state.clock.wrapping_add(1);
@@ -825,6 +1024,7 @@ impl InferenceEngine for ResidentEngine {
             entry.retiring.store(true, Ordering::Release);
             if entry.active.load(Ordering::Acquire) == 0
                 && entry.sessions.load(Ordering::Acquire) == 0
+                && !entry.spilling_context.load(Ordering::Acquire)
             {
                 state.entries.remove(&key);
                 state.metrics.unloads += 1;
@@ -839,6 +1039,17 @@ impl InferenceEngine for ResidentEngine {
             "metrics": self.metrics(),
             "models": self.status(),
         }))
+    }
+
+    fn gpu_placement(&self, device: &AcceleratorMemory) -> GpuPlacement {
+        let Some(policy) = &self.policy else {
+            return GpuPlacement::BackendAutomatic;
+        };
+        GpuPlacement::Effective(policy.resolve(
+            &self.config,
+            &device.name,
+            physical_pci_id(&device.device_id),
+        ))
     }
 
     fn accelerator_allocations(
@@ -1287,6 +1498,730 @@ mod tests {
             block_count: 1,
             epoch,
         }
+    }
+
+    #[derive(Default)]
+    struct PolicyLoader {
+        devices: Mutex<Vec<AcceleratorMemory>>,
+        loads: Mutex<Vec<(String, ResidencyConfig)>>,
+        /// Revisions whose native load fails.
+        failures: Mutex<Vec<String>>,
+        /// Holds the native load of revision `slow` between two barriers.
+        blocker: Option<(Arc<Barrier>, Arc<Barrier>)>,
+        /// Load engines whose idle contexts can be spilled.
+        demotable: bool,
+        measured: Mutex<HashMap<String, OperatingPoint>>,
+        spill_blocker: Option<(Arc<Barrier>, Arc<Barrier>)>,
+    }
+
+    impl ModelLoader for PolicyLoader {
+        fn load(
+            &self,
+            _model: &ModelRecord,
+            _config: ResidencyConfig,
+        ) -> Result<(Arc<dyn InferenceEngine>, OperatingPoint), Error> {
+            panic!("policy placement must not use automatic loading")
+        }
+
+        fn load_on_device(
+            &self,
+            model: &ModelRecord,
+            config: ResidencyConfig,
+            device_id: &str,
+        ) -> Result<(Arc<dyn InferenceEngine>, OperatingPoint), Error> {
+            self.loads.lock().push((device_id.into(), config));
+            if let Some((entered, release)) = &self.blocker
+                && model.revision == "slow"
+            {
+                entered.wait();
+                release.wait();
+            }
+            if self.failures.lock().contains(&model.revision) {
+                return Err(Error::State("injected load failure".into()));
+            }
+            let engine: Arc<dyn InferenceEngine> = if model.revision == "no-mapping" {
+                Arc::new(DeterministicEngine)
+            } else if let Some((entered, release)) = &self.spill_blocker
+                && model.revision == "spill-blocked"
+            {
+                Arc::new(BlockingSpillEngine(entered.clone(), release.clone()))
+            } else if self.demotable {
+                Arc::new(DemotableEngine)
+            } else {
+                MappedEngine::open_at_epoch_with_spill(
+                    &model.path,
+                    config.n_ctx,
+                    0,
+                    config.device_bytes as usize,
+                    config.host_bytes as usize,
+                    ModelEpoch(model.epoch),
+                    None,
+                    0,
+                    config.publication_interval_tokens,
+                )?
+            };
+            let mut measured = point(model.size_bytes);
+            if config.gpu_layers == 0 {
+                measured.gpu_layers = 0;
+                measured.device_bytes = 0;
+                measured.competent = false;
+            }
+            let measured = self
+                .measured
+                .lock()
+                .get(&model.revision)
+                .copied()
+                .unwrap_or(measured);
+            Ok((engine, measured))
+        }
+
+        fn accelerator_memory(&self) -> Vec<AcceleratorMemory> {
+            self.devices.lock().clone()
+        }
+    }
+
+    fn policy_device(device_id: &str, name: &str, free_bytes: u64) -> AcceleratorMemory {
+        AcceleratorMemory {
+            device_id: device_id.into(),
+            name: name.into(),
+            total_bytes: 1000,
+            free_bytes,
+        }
+    }
+
+    fn policy_engine(loader: Arc<PolicyLoader>) -> Arc<ResidentEngine> {
+        let daemon: crate::DaemonConfig = serde_yaml::from_str(
+            r#"
+version: 1
+paths: {database: db, models: models, spill: spill, user_models: local, user_config: user.yaml}
+execution: {device_capacity: "1000 B", host_capacity: "1000 B", storage_capacity: "1000 B", context_reserve: "16 B", context_tokens: 128}
+gpu_groups:
+  preferred: {match: {pci_id: "0000:01:00.0"}}
+  alternate: {match: {name: "Tesla PG500-*"}}
+  disabled: {match: {name: "disabled"}}
+gpu_overrides:
+  - group: alternate
+    execution: {context_tokens: 64, gpu_layers: 1}
+    models: {deny: ["restricted"]}
+  - group: preferred
+    device_capacity: "200 B"
+    execution: {context_tokens: 256, publication_interval_tokens: 7, gpu_layers: 1}
+    models: {allow: ["gemma-*"]}
+  - {group: disabled, enabled: false}
+"#,
+        )
+        .unwrap();
+        let mut base = config(1000);
+        base.context_reserve_bytes = 16;
+        let mut engine = ResidentEngine::with_loader(base, loader);
+        Arc::get_mut(&mut engine).unwrap().policy = daemon.gpu_policy();
+        engine
+    }
+
+    fn policy_override<'a>(
+        engine: &'a mut Arc<ResidentEngine>,
+        group: &str,
+    ) -> &'a mut crate::gpu_policy::GpuOverride {
+        Arc::get_mut(engine)
+            .unwrap()
+            .policy
+            .as_mut()
+            .unwrap()
+            .overrides
+            .iter_mut()
+            .find(|rule| rule.group == group)
+            .unwrap()
+    }
+
+    #[test]
+    fn policy_prefers_the_card_with_most_room_and_passes_effective_settings() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![
+            policy_device("0000:00:00.0", "disabled", 1000),
+            policy_device("0000:02:00.0", "Tesla PG500-B", 1000),
+            policy_device("0000:01:00.0", "Tesla PG500-A", 1000),
+        ];
+        let engine = policy_engine(loader.clone());
+        let first = model("gemma-first", "a", 1, 100);
+        engine.prepare_model(&first).unwrap();
+        engine.prepare_model(&first).unwrap();
+        // Another process now uses most of the first card.
+        loader.devices.lock()[1].free_bytes = 150;
+        engine
+            .prepare_model(&model("gemma-other", "b", 2, 100))
+            .unwrap();
+
+        let loads = loader.loads.lock();
+        assert_eq!(loads.len(), 2);
+        assert_eq!(loads[0].0, "0000:02:00.0");
+        assert_eq!(loads[0].1.n_ctx, 64);
+        assert_eq!(loads[0].1.context_reserve_bytes, 8);
+        assert_eq!(loads[1].0, "0000:01:00.0");
+        assert_eq!(loads[1].1.n_ctx, 256);
+        assert_eq!(loads[1].1.publication_interval_tokens, 7);
+        assert_eq!(loads[1].1.context_reserve_bytes, 32);
+    }
+
+    #[test]
+    fn policy_context_window_applies_to_preparation_on_a_reused_resident() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![policy_device("0000:02:00.0", "Tesla PG500-B", 1000)];
+        let engine = policy_engine(loader.clone());
+        let record = model("gemma-first", "a", 1, 100);
+        engine.prepare_model(&record).unwrap();
+        let mut request = test_request(&record, "x", 2, Arc::new(RequestControl::new()));
+        request.prior_tokens = vec![1; 63];
+        let mut session = engine.start_session(request).unwrap();
+        let Err(error) = session.step() else {
+            panic!("preparation accepted a request over the effective context window");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("request exceeds model context capacity")
+        );
+        assert_eq!(loader.loads.lock().len(), 1);
+    }
+
+    #[test]
+    fn policy_counts_retiring_sessions_on_their_original_gpu() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![policy_device("0000:01:00.0", "preferred", 1000)];
+        let engine = policy_engine(loader.clone());
+        let first = model("gemma-first", "a", 1, 100);
+        let next = model("gemma-first", "b", 2, 100);
+        let session = engine
+            .start_session(test_request(
+                &first,
+                "prompt",
+                1,
+                Arc::new(RequestControl::new()),
+            ))
+            .unwrap();
+        engine.retire_model(&first.id, first.epoch);
+        assert!(engine.status()[0].retiring);
+        assert!(
+            engine
+                .prepare_model(&next)
+                .unwrap_err()
+                .to_string()
+                .contains("sufficient")
+        );
+        assert_eq!(loader.loads.lock().len(), 1);
+        drop(session);
+        engine.prepare_model(&next).unwrap();
+        assert_eq!(loader.loads.lock().len(), 2);
+        assert_eq!(engine.status()[0].epoch, 2);
+    }
+
+    #[test]
+    fn policy_does_not_use_aliases_or_admit_beyond_device_free_memory() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![
+            policy_device("0000:01:00.0", "preferred", 130),
+            policy_device("0000:02:00.0", "Tesla PG500-B", 0),
+        ];
+        let engine = policy_engine(loader.clone());
+        let mut denied = model("restricted", "a", 1, 100);
+        denied.aliases.push("gemma-allowed".into());
+        assert!(
+            engine
+                .prepare_model(&denied)
+                .unwrap_err()
+                .to_string()
+                .contains("under placement policy")
+        );
+        assert!(
+            engine
+                .prepare_model(&model("gemma-first", "b", 2, 100))
+                .unwrap_err()
+                .to_string()
+                .contains("sufficient")
+        );
+        assert!(loader.loads.lock().is_empty());
+    }
+
+    #[test]
+    fn policy_budgets_each_card_independently_of_the_base_capacity() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![
+            policy_device("0000:01:00.0", "preferred", 1000),
+            policy_device("0000:02:00.0", "Tesla PG500-B", 1000),
+        ];
+        let mut engine = policy_engine(loader.clone());
+        // The base capacity is the default cap of a card without an override,
+        // not a total across cards; the preferred card's own cap exceeds it.
+        Arc::get_mut(&mut engine).unwrap().config.device_bytes = 150;
+        let control = Arc::new(RequestControl::new());
+        let first = model("gemma-first", "a", 1, 100);
+        let second = model("gemma-other", "b", 2, 100);
+        let _first = engine
+            .start_session(test_request(&first, "prompt", 1, control.clone()))
+            .unwrap();
+        let _second = engine
+            .start_session(test_request(&second, "prompt", 1, control))
+            .unwrap();
+        let devices = engine
+            .status()
+            .into_iter()
+            .map(|status| status.device_id.unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(devices, ["0000:01:00.0", "0000:02:00.0"]);
+        assert!(
+            engine
+                .prepare_model(&model("gemma-third", "c", 3, 100))
+                .unwrap_err()
+                .to_string()
+                .contains("sufficient")
+        );
+        assert_eq!(loader.loads.lock().len(), 2);
+    }
+
+    #[test]
+    fn policy_load_runs_without_the_residency_lock() {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let loader = Arc::new(PolicyLoader {
+            blocker: Some((entered.clone(), release.clone())),
+            ..PolicyLoader::default()
+        });
+        *loader.devices.lock() = vec![policy_device("0000:02:00.0", "Tesla PG500-B", 1000)];
+        let engine = policy_engine(loader.clone());
+        let resident = model("gemma-first", "a", 1, 100);
+        let mut session = engine
+            .start_session(test_request(
+                &resident,
+                "prompt",
+                2,
+                Arc::new(RequestControl::new()),
+            ))
+            .unwrap();
+        let worker = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.prepare_model(&model("gemma-slow", "slow", 2, 100)))
+        };
+        entered.wait();
+        assert!(
+            engine.state.try_lock().is_some(),
+            "a policy load held the residency lock across the native load"
+        );
+        // Another resident model keeps executing, and status stays available.
+        session.step().unwrap();
+        assert_eq!(engine.status().len(), 1);
+        release.wait();
+        worker.join().unwrap().unwrap();
+        assert_eq!(engine.status().len(), 2);
+    }
+
+    #[test]
+    fn policy_reservations_keep_concurrent_loads_from_sharing_a_card() {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let loader = Arc::new(PolicyLoader {
+            blocker: Some((entered.clone(), release.clone())),
+            ..PolicyLoader::default()
+        });
+        *loader.devices.lock() = vec![policy_device("0000:01:00.0", "preferred", 1000)];
+        let engine = policy_engine(loader.clone());
+        let slow = model("gemma-slow", "slow", 1, 100);
+        let loading = {
+            let engine = engine.clone();
+            let slow = slow.clone();
+            thread::spawn(move || engine.prepare_model(&slow))
+        };
+        entered.wait();
+        // The in-flight load's reservation already holds the card's budget.
+        assert!(
+            engine
+                .prepare_model(&model("gemma-other", "b", 2, 100))
+                .unwrap_err()
+                .to_string()
+                .contains("sufficient")
+        );
+        // A second request for the same epoch waits for, then reuses, the load.
+        let waiting = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.prepare_model(&slow))
+        };
+        release.wait();
+        loading.join().unwrap().unwrap();
+        waiting.join().unwrap().unwrap();
+        assert_eq!(loader.loads.lock().len(), 1);
+        assert_eq!(engine.status().len(), 1);
+    }
+
+    #[test]
+    fn policy_rechecks_all_budgets_when_a_measured_load_outgrows_its_reservation() {
+        for resource in ["device", "host", "storage"] {
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let loader = Arc::new(PolicyLoader {
+                blocker: Some((entered.clone(), release.clone())),
+                ..PolicyLoader::default()
+            });
+            *loader.devices.lock() = vec![policy_device("0000:01:00.0", "preferred", 1000)];
+            let mut engine = policy_engine(loader.clone());
+            let mut measurements = loader.measured.lock();
+            for (revision, bytes) in [("slow", 60), ("fast", 50)] {
+                let mut measured = point(10);
+                match resource {
+                    "device" => measured.device_bytes = bytes,
+                    "host" => measured.host_bytes = bytes,
+                    "storage" => measured.model_bytes = bytes,
+                    _ => unreachable!(),
+                }
+                measurements.insert(revision.into(), measured);
+            }
+            drop(measurements);
+            match resource {
+                "device" => {
+                    policy_override(&mut engine, "preferred").device_capacity =
+                        Some(crate::config::ByteSize(100));
+                }
+                "host" => Arc::get_mut(&mut engine).unwrap().config.host_bytes = 100,
+                "storage" => Arc::get_mut(&mut engine).unwrap().config.storage_bytes = 100,
+                _ => unreachable!(),
+            }
+            let loading = {
+                let engine = engine.clone();
+                thread::spawn(move || engine.prepare_model(&model("gemma-slow", "slow", 1, 10)))
+            };
+            entered.wait();
+            let fast = engine.prepare_model(&model("gemma-fast", "fast", 2, 10));
+            release.wait();
+            let slow = loading.join().unwrap();
+            fast.unwrap();
+            assert!(
+                slow.unwrap_err()
+                    .to_string()
+                    .contains("current placement limits"),
+                "{resource}"
+            );
+            assert_eq!(engine.status().len(), 1);
+            assert_eq!(engine.status()[0].id, "gemma-fast");
+            assert_eq!(engine.metrics().load_failures, 1);
+            assert!(engine.state.lock().reservations.is_empty());
+        }
+    }
+
+    #[test]
+    fn policy_failed_load_after_eviction_leaves_evicted_models_unloaded() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![policy_device("0000:01:00.0", "preferred", 1000)];
+        loader.failures.lock().push("bad".into());
+        let engine = policy_engine(loader.clone());
+        let first = model("gemma-first", "a", 1, 100);
+        engine.prepare_model(&first).unwrap();
+        assert!(
+            engine
+                .prepare_model(&model("gemma-bad", "bad", 2, 100))
+                .unwrap_err()
+                .to_string()
+                .contains("injected")
+        );
+        // The idle model was unloaded to free the card before the failed load;
+        // it is not restored, but it can be loaded again.
+        assert!(engine.status().is_empty());
+        assert_eq!(engine.metrics().unloads, 1);
+        assert_eq!(engine.metrics().load_failures, 1);
+        engine.prepare_model(&first).unwrap();
+        assert_eq!(engine.status()[0].id, first.id);
+    }
+
+    #[test]
+    fn policy_stops_after_an_eviction_that_does_not_free_live_memory() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![policy_device("0000:02:00.0", "Tesla PG500-B", 1000)];
+        let engine = policy_engine(loader.clone());
+        engine
+            .prepare_model(&model("gemma-a", "a", 1, 100))
+            .unwrap();
+        engine
+            .prepare_model(&model("gemma-b", "b", 2, 100))
+            .unwrap();
+        // Another process takes the memory that unloading would release.
+        loader.devices.lock()[0].free_bytes = 50;
+        assert!(
+            engine
+                .prepare_model(&model("gemma-c", "c", 3, 100))
+                .unwrap_err()
+                .to_string()
+                .contains("sufficient")
+        );
+        let statuses = engine.status();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].id, "gemma-b");
+        assert_eq!(engine.metrics().unloads, 1);
+    }
+
+    #[test]
+    fn policy_does_not_credit_estimates_as_reclaimable_live_memory() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![policy_device("0000:02:00.0", "Tesla PG500-B", 1000)];
+        loader
+            .measured
+            .lock()
+            .insert("small-native".into(), point(10));
+        let engine = policy_engine(loader.clone());
+        engine
+            .prepare_model(&model("gemma-a", "small-native", 1, 100))
+            .unwrap();
+        engine
+            .prepare_model(&model("gemma-b", "small-native", 2, 100))
+            .unwrap();
+        loader.devices.lock()[0].free_bytes = 60;
+        assert!(
+            engine
+                .prepare_model(&model("gemma-c", "c", 3, 100))
+                .is_err()
+        );
+        assert_eq!(engine.status().len(), 2);
+        assert_eq!(engine.metrics().unloads, 0);
+    }
+
+    #[test]
+    fn policy_does_not_credit_logical_spills_against_the_physical_cap() {
+        let loader = Arc::new(PolicyLoader {
+            demotable: true,
+            ..PolicyLoader::default()
+        });
+        *loader.devices.lock() = vec![policy_device("0000:01:00.0", "preferred", 1000)];
+        let mut engine = policy_engine(loader.clone());
+        policy_override(&mut engine, "preferred").device_capacity =
+            Some(crate::config::ByteSize(80));
+        let first = model("gemma-first", "a", 1, 10);
+        engine.prepare_model(&first).unwrap();
+        let second = model("gemma-second", "b", 2, 10);
+        engine.prepare_model(&second).unwrap();
+        assert_eq!(engine.status()[0].id, second.id);
+        assert_eq!(engine.status().len(), 1);
+        assert_eq!(engine.metrics().context_spills, 0);
+        assert_eq!(engine.metrics().unloads, 1);
+        assert!(engine.metrics().device_bytes <= 80);
+    }
+
+    fn cpu_policy_engine(
+        loader: Arc<PolicyLoader>,
+        host_bytes: u64,
+        storage_bytes: u64,
+    ) -> Arc<ResidentEngine> {
+        *loader.devices.lock() = vec![policy_device("0000:01:00.0", "preferred", 1000)];
+        let mut engine = policy_engine(loader);
+        let config = &mut Arc::get_mut(&mut engine).unwrap().config;
+        config.require_competent = false;
+        config.host_bytes = host_bytes;
+        config.storage_bytes = storage_bytes;
+        policy_override(&mut engine, "preferred")
+            .execution
+            .gpu_layers = Some(0);
+        engine
+    }
+
+    #[test]
+    fn policy_placement_and_context_reload_skip_idle_models_with_no_spillable_mapping() {
+        let loader = Arc::new(PolicyLoader {
+            demotable: true,
+            ..PolicyLoader::default()
+        });
+        let engine = cpu_policy_engine(loader, 125, 1000);
+        let first = model("gemma-first", "no-mapping", 1, 10);
+        let second = model("gemma-second", "spillable", 2, 10);
+        let third = model("gemma-third", "spillable", 3, 10);
+        engine.prepare_model(&first).unwrap();
+        engine.prepare_model(&second).unwrap();
+        engine.prepare_model(&third).unwrap();
+
+        assert_eq!(engine.metrics().context_spills, 1);
+        assert_eq!(engine.metrics().unloads, 0);
+        assert!(
+            !engine
+                .status()
+                .into_iter()
+                .find(|entry| entry.id == second.id)
+                .unwrap()
+                .context_resident
+        );
+        let _session = engine
+            .start_session(test_request(
+                &second,
+                "prompt",
+                1,
+                Arc::new(RequestControl::new()),
+            ))
+            .unwrap();
+        assert_eq!(engine.metrics().context_spills, 2);
+        assert_eq!(engine.metrics().context_reloads, 1);
+        assert_eq!(engine.metrics().unloads, 0);
+        assert!(
+            !engine
+                .status()
+                .into_iter()
+                .find(|entry| entry.id == third.id)
+                .unwrap()
+                .context_resident
+        );
+    }
+
+    struct BlockingSpillEngine(Arc<Barrier>, Arc<Barrier>);
+
+    impl InferenceEngine for BlockingSpillEngine {
+        fn start_session(
+            &self,
+            request: EngineRequest,
+        ) -> Result<Box<dyn ExecutionSession>, Error> {
+            DeterministicEngine.start_session(request)
+        }
+
+        fn demote_inactive(&self) -> Result<usize, Error> {
+            self.0.wait();
+            self.1.wait();
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn policy_reserves_pooled_storage_before_spilling_without_the_residency_lock() {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let loader = Arc::new(PolicyLoader {
+            demotable: true,
+            spill_blocker: Some((entered.clone(), release.clone())),
+            ..PolicyLoader::default()
+        });
+        let engine = cpu_policy_engine(loader, 100, 90);
+        engine
+            .prepare_model(&model("gemma-first", "spill-blocked", 1, 10))
+            .unwrap();
+        engine
+            .prepare_model(&model("gemma-second", "spillable", 2, 10))
+            .unwrap();
+        let loading = {
+            let engine = engine.clone();
+            thread::spawn(move || engine.prepare_model(&model("gemma-third", "c", 3, 10)))
+        };
+        entered.wait();
+        let other = engine.prepare_model(&model("gemma-fourth", "d", 4, 30));
+        release.wait();
+        loading.join().unwrap().unwrap();
+        assert!(other.is_err());
+        assert_eq!(engine.metrics().context_spills, 1);
+        assert_eq!(engine.metrics().unloads, 0);
+        assert_eq!(engine.metrics().storage_bytes, 62);
+    }
+
+    #[test]
+    fn virtual_device_share_does_not_clamp_the_physical_card_budget() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![
+            AcceleratorMemory {
+                total_bytes: 120,
+                ..policy_device("0000:01:00.0-v0", "preferred", 120)
+            },
+            AcceleratorMemory {
+                total_bytes: 120,
+                ..policy_device("0000:01:00.0-v1", "preferred", 120)
+            },
+        ];
+        let engine = policy_engine(loader.clone());
+        engine
+            .prepare_model(&model("gemma-first", "a", 1, 35))
+            .unwrap();
+        // The next free sample on both shares reflects the same allocation.
+        for device in loader.devices.lock().iter_mut() {
+            device.free_bytes = 85;
+        }
+        engine
+            .prepare_model(&model("gemma-second", "b", 2, 35))
+            .unwrap();
+        assert_eq!(engine.status().len(), 2);
+        assert_eq!(engine.metrics().unloads, 0);
+    }
+
+    #[test]
+    fn policy_budgets_virtual_devices_by_their_physical_card() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![
+            policy_device("0000:01:00.0-v0", "preferred", 1000),
+            policy_device("0000:01:00.0-v1", "preferred", 1000),
+        ];
+        let engine = policy_engine(loader.clone());
+        engine
+            .prepare_model(&model("gemma-first", "a", 1, 100))
+            .unwrap();
+        let second = model("gemma-second", "b", 2, 100);
+        engine.prepare_model(&second).unwrap();
+        // The 200 B cap belongs to the card, not to each virtual device.
+        let statuses = engine.status();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].id, second.id);
+        assert_eq!(engine.metrics().unloads, 1);
+    }
+
+    #[test]
+    fn policy_does_not_evict_for_an_intrinsically_impossible_offload() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![policy_device("0000:01:00.0", "preferred", 1000)];
+        let engine = policy_engine(loader.clone());
+        let first = model("gemma-first", "a", 1, 100);
+        let mut impossible = model("gemma-impossible", "b", 2, 100);
+        impossible.block_count = 2;
+        engine.prepare_model(&first).unwrap();
+        assert!(engine.prepare_model(&impossible).is_err());
+        assert_eq!(engine.status()[0].id, first.id);
+        assert_eq!(engine.metrics().unloads, 0);
+    }
+
+    #[test]
+    fn policy_prunes_a_host_victim_when_the_mandatory_card_victim_also_frees_host() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![policy_device("0000:02:00.0", "Tesla PG500-B", 1000)];
+        let mut engine = policy_engine(loader.clone());
+        Arc::get_mut(&mut engine).unwrap().config.host_bytes = 300;
+        policy_override(&mut engine, "alternate")
+            .models
+            .deny
+            .push("gemma-local-*".into());
+        let unrelated = model("gemma-other", "a", 1, 100);
+        engine.prepare_model(&unrelated).unwrap();
+        loader
+            .devices
+            .lock()
+            .push(policy_device("0000:01:00.0", "preferred", 1000));
+        engine
+            .prepare_model(&model("gemma-local-first", "b", 2, 100))
+            .unwrap();
+        engine
+            .prepare_model(&model("gemma-local-next", "c", 3, 100))
+            .unwrap();
+        let statuses = engine.status();
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses.iter().any(|status| status.id == unrelated.id));
+        assert_eq!(engine.metrics().unloads, 1);
+    }
+
+    #[test]
+    fn policy_allows_explicit_zero_but_does_not_fall_back_from_positive_layers() {
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![policy_device("0000:01:00.0", "preferred", 0)];
+        let mut engine = policy_engine(loader.clone());
+        Arc::get_mut(&mut engine).unwrap().config.require_competent = false;
+        policy_override(&mut engine, "preferred")
+            .execution
+            .gpu_layers = Some(0);
+        let first = model("gemma-cpu", "a", 1, 100);
+        engine.prepare_model(&first).unwrap();
+        assert_eq!(loader.loads.lock()[0].1.gpu_layers, 0);
+        assert_eq!(engine.metrics().device_bytes, 0);
+        loader
+            .devices
+            .lock()
+            .push(policy_device("0000:02:00.0", "Tesla PG500-B", 0));
+        assert!(
+            engine
+                .prepare_model(&model("gemma-no-fallback", "b", 2, 100))
+                .is_err()
+        );
+        assert_eq!(loader.loads.lock().len(), 1);
     }
 
     struct CapturingLoader {

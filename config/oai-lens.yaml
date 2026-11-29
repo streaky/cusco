@@ -1,5 +1,7 @@
+# tools/host-gate.sh oai-lens renders this with the test service address from
+# config/test.yaml and the active results directory.
 target:
-  base_url: http://oai-lens-server:8080/openai/v1
+  base_url: http://127.0.0.1:18080/openai/v1
   model: hf://unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-Q3_K_M.gguf
   api_key_env: CANDIDATE_API_KEY
   timeout_seconds: 120
@@ -10,4 +12,4 @@ capture:
 
 output:
   format: text
-  report: /results/oai-lens-report.json
+  report: results/oai-lens-report.json

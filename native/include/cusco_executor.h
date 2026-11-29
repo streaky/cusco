@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define CUSCO_EXECUTOR_ABI_VERSION 18u
+#define CUSCO_EXECUTOR_ABI_VERSION 19u
 
 typedef struct cusco_executor cusco_executor;
 typedef struct cusco_representation cusco_representation;
@@ -70,6 +70,10 @@ typedef enum {
 
 /* On success, writes a uniquely owned executor to out. The caller must close it. */
 cusco_status cusco_executor_open(const char *, uint32_t, int32_t, cusco_executor ** out);
+/* Selects exactly one GPU by the ID reported by the memory visitor. An unknown
+ * or ambiguous ID fails; zero GPU layers explicitly excludes GPU backends. */
+cusco_status cusco_executor_open_on_device(
+    const char *, uint32_t, int32_t, const char * device_id, cusco_executor ** out);
 void cusco_executor_close(cusco_executor *);
 cusco_capabilities cusco_executor_capabilities(const cusco_executor *);
 cusco_operating_point cusco_executor_operating_point(const cusco_executor *);

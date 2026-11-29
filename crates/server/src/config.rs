@@ -1,6 +1,8 @@
-use crate::{HttpDebugLevel, SchedulerPolicyConfig, ServerConfig};
+use crate::gpu_policy::{GpuGroup, GpuOverride};
+use crate::{HttpDebugLevel, ResidencyConfig, SchedulerPolicyConfig, ServerConfig};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -92,6 +94,10 @@ pub struct DaemonConfig {
     pub openapi: OpenApiConfig,
     pub paths: DataPaths,
     pub execution: ExecutionConfig,
+    #[serde(default, deserialize_with = "crate::gpu_policy::deserialize_groups")]
+    pub gpu_groups: BTreeMap<String, GpuGroup>,
+    #[serde(default)]
+    pub gpu_overrides: Vec<GpuOverride>,
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
@@ -266,6 +272,21 @@ impl FromStr for HttpDebugLevel {
 }
 
 impl DaemonConfig {
+    /// Residency budgets and base execution settings. With a GPU policy,
+    /// `device_bytes` is the per-card default cap rather than a pooled total.
+    pub fn residency_config(&self) -> ResidencyConfig {
+        ResidencyConfig {
+            device_bytes: self.execution.device_capacity.0,
+            host_bytes: self.execution.host_capacity.0,
+            storage_bytes: self.execution.storage_capacity.0,
+            context_reserve_bytes: self.execution.context_reserve.0,
+            n_ctx: self.execution.context_tokens,
+            publication_interval_tokens: self.execution.publication_interval_tokens,
+            gpu_layers: self.execution.gpu_layers,
+            require_competent: self.execution.require_competent,
+        }
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = std::path::absolute(path)?;
         let mut config: Self = serde_yaml::from_slice(&fs::read(&path)?)?;
@@ -320,6 +341,7 @@ impl DaemonConfig {
                 "context_tokens and publication_interval_tokens must be nonzero".into(),
             ));
         }
+        self.validate_gpu_policy()?;
         if self.vision.max_images == 0
             || self.vision.max_encoded_bytes == 0
             || self.vision.max_decoded_bytes == 0
@@ -427,6 +449,8 @@ mod tests {
                 gpu_layers: 0,
                 require_competent: false,
             },
+            gpu_groups: BTreeMap::new(),
+            gpu_overrides: Vec::new(),
             server: ServerConfig::default(),
             scheduler: SchedulerPolicyConfig::default(),
             vision: VisionConfig::default(),

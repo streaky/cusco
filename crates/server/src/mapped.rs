@@ -187,6 +187,33 @@ impl MappedEngine {
         spill_capacity: usize,
         publication_interval_tokens: usize,
     ) -> Result<Arc<Self>, Error> {
+        Self::open_at_epoch_with_spill_on_device(
+            model_path,
+            n_ctx,
+            gpu_layers,
+            device_bytes,
+            host_bytes,
+            model_epoch,
+            spill_dir,
+            spill_capacity,
+            publication_interval_tokens,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_at_epoch_with_spill_on_device(
+        model_path: impl AsRef<Path>,
+        n_ctx: u32,
+        gpu_layers: i32,
+        device_bytes: usize,
+        host_bytes: usize,
+        model_epoch: ModelEpoch,
+        spill_dir: Option<PathBuf>,
+        spill_capacity: usize,
+        publication_interval_tokens: usize,
+        device_id: Option<&str>,
+    ) -> Result<Arc<Self>, Error> {
         if let Some(path) = &spill_dir {
             reset_spill_directory(path)?;
         }
@@ -195,7 +222,11 @@ impl MappedEngine {
             .to_str()
             .ok_or_else(|| Error::State("model path is not UTF-8".into()))?
             .to_owned();
-        let mut executor = Executor::open(&model_path, n_ctx, gpu_layers).map_err(state_error)?;
+        let mut executor = match device_id {
+            Some(id) => Executor::open_on_device(&model_path, n_ctx, gpu_layers, id)
+                .map_err(|error| Error::State(format!("executor on GPU {id}: {error}")))?,
+            None => Executor::open(&model_path, n_ctx, gpu_layers).map_err(state_error)?,
+        };
         let capabilities = executor.capabilities();
         let profile =
             ExecutionProfile::from_capabilities(&capabilities, publication_interval_tokens)?;

@@ -28,20 +28,25 @@ static const char * stable_device_id(const ggml_backend_dev_props & props) {
     return props.device_id && *props.device_id ? props.device_id : props.name;
 }
 
-static uint64_t free_accelerator_bytes() {
-    uint64_t available = 0;
+static ggml_backend_dev_t find_accelerator(const char * id) {
+    ggml_backend_dev_t match = nullptr;
     const size_t count = ggml_backend_dev_count();
     for (size_t index = 0; index < count; ++index) {
-        ggml_backend_dev_t device = ggml_backend_dev_get(index);
+        const auto device = ggml_backend_dev_get(index);
         if (!is_gpu(device)) {
             continue;
         }
-        size_t free = 0;
-        size_t total = 0;
-        ggml_backend_dev_memory(device, &free, &total);
-        available += static_cast<uint64_t>(free);
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(device, &props);
+        const char * device_id = stable_device_id(props);
+        if (device_id && strcmp(id, device_id) == 0) {
+            if (match) {
+                return nullptr;
+            }
+            match = device;
+        }
     }
-    return available;
+    return match;
 }
 
 static bool native_debug_enabled = false;
@@ -140,7 +145,17 @@ void cusco_executor_set_debug_logging(int32_t enabled) {
 
 uint64_t cusco_executor_free_accelerator_bytes(void) {
     llama_backend_init();
-    return free_accelerator_bytes();
+    uint64_t available = 0;
+    const size_t count = ggml_backend_dev_count();
+    for (size_t index = 0; index < count; ++index) {
+        auto device = ggml_backend_dev_get(index);
+        if (is_gpu(device)) {
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(device, &free, &total);
+            available += free;
+        }
+    }
+    return available;
 }
 
 void cusco_executor_visit_accelerator_memory(
@@ -219,10 +234,11 @@ uint32_t cusco_executor_context_slots(
     return 1;
 }
 
-cusco_status cusco_executor_open(
+static cusco_status open_executor(
     const char * path,
     uint32_t n_ctx,
     int32_t gpu_layers,
+    const char * device_id,
     cusco_executor ** out) try {
     if (!path || !out) {
         return CUSCO_INVALID;
@@ -230,6 +246,9 @@ cusco_status cusco_executor_open(
     *out = nullptr;
     // Deterministic backend for model-free ABI lifecycle tests.
     if (strcmp(path, "mock://deterministic") == 0) {
+        if (device_id) {
+            return CUSCO_INVALID;
+        }
         auto * executor = new (std::nothrow) cusco_executor{};
         if (!executor) {
             return CUSCO_NOMEM;
@@ -251,11 +270,30 @@ cusco_status cusco_executor_open(
     }
 
     llama_backend_init();
-    const uint64_t accelerator_bytes_before = free_accelerator_bytes();
+    // For explicit CPU offload, validate the policy's device but pass an
+    // empty list: llama otherwise initializes GPU backends even at zero layers.
+    ggml_backend_dev_t devices[] = {nullptr, nullptr};
+    if (device_id) {
+        const auto selected = *device_id ? find_accelerator(device_id) : nullptr;
+        if (!selected) {
+            return CUSCO_INVALID;
+        }
+        if (gpu_layers != 0) {
+            devices[0] = selected;
+        }
+    }
     auto model_params = llama_model_default_params();
     model_params.n_gpu_layers = gpu_layers;
     model_params.check_tensors = true;
-    auto * model = llama_model_load_from_file(path, model_params);
+    if (device_id || gpu_layers == 0) {
+        // The context uses the model's device list for backend initialization,
+        // scheduling and buffers. Do not use the backend registry ordinal.
+        model_params.devices = devices;
+        model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
+        model_params.main_gpu = 0;
+    }
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+        llama_model_load_from_file(path, model_params), llama_model_free);
     if (!model) {
         return CUSCO_BACKEND;
     }
@@ -265,45 +303,82 @@ cusco_status cusco_executor_open(
     context_params.n_batch = n_ctx;
     context_params.n_seq_max = 1;
     context_params.swa_full = true;
-    auto * context = llama_init_from_model(model, context_params);
+    std::unique_ptr<llama_context, decltype(&llama_free)> context(
+        llama_init_from_model(model.get(), context_params), llama_free);
     if (!context) {
-        llama_model_free(model);
         return CUSCO_BACKEND;
     }
-    const uint64_t accelerator_bytes_after = free_accelerator_bytes();
+    // Attribute only buffers owned by this executor. An ambient VRAM delta
+    // includes other opens and backend-global allocations not freed on unload.
+    uint64_t owned_device_bytes = 0;
+    bool weights_on_device = false;
+    for (const auto & [buft, bytes] : llama_get_memory_breakdown(context.get())) {
+        // CUDA's shared CPU-pinned buffer type is not GPU-resident.
+        if (bytes.total() == 0 || ggml_backend_buft_is_host(buft)) {
+            continue;
+        }
+        const auto device = ggml_backend_buft_get_device(buft);
+        if (!is_gpu(device)) {
+            continue;
+        }
+        if ((device_id || gpu_layers == 0) && device != devices[0]) {
+            return CUSCO_BACKEND;
+        }
+        owned_device_bytes += bytes.total();
+        weights_on_device |= bytes.model != 0;
+    }
+    if (devices[0] && !weights_on_device) {
+        return CUSCO_BACKEND;
+    }
 
-    auto * executor = new (std::nothrow) cusco_executor{};
+    std::unique_ptr<cusco_executor> executor(new (std::nothrow) cusco_executor{});
     if (!executor) {
-        llama_free(context);
-        llama_model_free(model);
         return CUSCO_NOMEM;
     }
-    executor->model = model;
-    executor->ctx = context;
-    executor->vocab = llama_model_get_vocab(model);
+    executor->model = model.get();
+    executor->ctx = context.get();
+    executor->vocab = llama_model_get_vocab(model.get());
     executor->model_identity =
         hash_bytes(reinterpret_cast<const uint8_t *>(path), strlen(path));
     executor->block_table.emplace(0, 0);
     executor->positions.emplace(0, 0);
     executor->published_mappings.insert(0);
     executor->representations.emplace(
-        0, new cusco_representation{executor, 0, 0, 1, 0, {}});
+        0, new cusco_representation{executor.get(), 0, 0, 1, 0, {}});
     executor->active_mapping = 0;
     executor->next_mapping = 1;
-    executor->gpu_layers = gpu_layers;
-    executor->measured_device_bytes =
-        accelerator_bytes_before > accelerator_bytes_after
-            ? accelerator_bytes_before - accelerator_bytes_after
-            : 0;
+    executor->gpu_layers = device_id && gpu_layers < 0
+        ? llama_model_n_layer(model.get())
+        : gpu_layers;
+    executor->measured_device_bytes = owned_device_bytes;
     executor->mapping_epoch = 1;
     executor->completion_fence = 0;
-    llama_set_abort_callback(context, abort_decode, executor);
-    *out = executor;
+    llama_set_abort_callback(context.get(), abort_decode, executor.get());
+    context.release();
+    model.release();
+    *out = executor.release();
     return CUSCO_OK;
 } catch (const std::bad_alloc &) {
     return CUSCO_NOMEM;
 } catch (...) {
     return CUSCO_BACKEND;
+}
+
+cusco_status cusco_executor_open(
+    const char * path, uint32_t n_ctx, int32_t gpu_layers, cusco_executor ** out) {
+    return open_executor(path, n_ctx, gpu_layers, nullptr, out);
+}
+
+cusco_status cusco_executor_open_on_device(
+    const char * path, uint32_t n_ctx, int32_t gpu_layers, const char * device_id,
+    cusco_executor ** out) {
+    if (!device_id) {
+        if (out) {
+            *out = nullptr;
+        }
+        return CUSCO_INVALID;
+    }
+    return open_executor(path, n_ctx, gpu_layers, device_id, out);
 }
 
 void cusco_executor_close(cusco_executor * executor) {

@@ -687,6 +687,13 @@ impl InferenceEngine for WorkloadScheduler {
         self.inner.device_residency()
     }
 
+    fn gpu_placement(
+        &self,
+        device: &cusco_executor::AcceleratorMemory,
+    ) -> crate::management::GpuPlacement {
+        self.inner.gpu_placement(device)
+    }
+
     fn residency_status(&self) -> Option<Value> {
         let mut status = self.inner.residency_status().unwrap_or_else(|| json!({}));
         if let Some(object) = status.as_object_mut() {
@@ -1382,16 +1389,24 @@ mod tests {
         let control = request.control.clone();
         let mut session = scheduler.start_session(request).unwrap();
         assert!(matches!(session.step().unwrap(), SessionStep::Token { .. }));
-        assert_eq!(scheduler.status().metrics.waiting_for_consumer, 1);
+        let wait_for_consumer_count = |expected| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let observed = scheduler.status().metrics.waiting_for_consumer;
+                if observed == expected {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "expected {expected} waiting, observed {observed}"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait_for_consumer_count(1);
         drop(session);
         assert!(matches!(control.check(), Err(Error::Cancelled)));
-        for _ in 0..100 {
-            if scheduler.status().metrics.waiting_for_consumer == 0 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(scheduler.status().metrics.waiting_for_consumer, 0);
+        wait_for_consumer_count(0);
     }
 
     #[test]

@@ -93,6 +93,13 @@ unsafe extern "C" {
         gpu_layers: c_int,
         out: *mut *mut CuscoExecutor,
     ) -> c_int;
+    pub fn cusco_executor_open_on_device(
+        path: *const c_char,
+        n_ctx: c_uint,
+        gpu_layers: c_int,
+        device_id: *const c_char,
+        out: *mut *mut CuscoExecutor,
+    ) -> c_int;
     pub fn cusco_executor_close(executor: *mut CuscoExecutor);
     pub fn cusco_executor_capabilities(executor: *const CuscoExecutor) -> Capabilities;
     pub fn cusco_executor_operating_point(executor: *const CuscoExecutor) -> OperatingPoint;

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "test_set_version": "cusco-acceptance-v1",
   "model": "hf://unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-Q3_K_M.gguf",
-  "semantic_workload": "/work/config/semantic-compaction-workload.json",
+  "semantic_workload": "config/semantic-compaction-workload.json",
   "model_free": [
     {"crate": "cusco-context-store", "test": "publication_is_atomic_and_epoch_changes_invalidate_mappings", "contract": "logical publication and epoch invalidation"},
     {"crate": "cusco-context-store", "test": "publication_revision_rejects_aba_binding_changes", "contract": "publication ABA rollback"},
@@ -23,9 +23,9 @@
     {"protocol_suite": "server/tests/test_protocol_service.py", "contract": "HTTP protocol behavior, Responses lifecycle, and continuation"}
   ],
   "real_model": [
-    {"name": "executor", "command": ["cargo", "run", "-p", "cusco", "--", "proof", "{model}"], "artifact": "/results/executor-proof.json"},
-    {"name": "mapped", "command": ["cargo", "run", "-p", "cusco", "--", "mapped-proof", "{model}"], "artifact": "/results/mapped-proof.json"},
-    {"name": "representation", "command": ["cargo", "run", "-p", "cusco", "--", "representation-proof", "{model}"], "artifact": "/results/representation-proof.json", "workload": "/work/config/representation-workload.json"},
-    {"name": "scheduler", "command": ["cargo", "run", "-p", "cusco", "--", "scheduler-proof", "{model}"], "artifact": "/results/scheduler-proof.json", "workload": "/work/config/scheduler-workload.json"}
+    {"name": "executor", "command": ["cargo", "run", "-p", "cusco", "--", "proof", "{model}", "--output", "{results}/executor-proof.json"], "artifact": "{results}/executor-proof.json"},
+    {"name": "mapped", "command": ["cargo", "run", "-p", "cusco", "--", "mapped-proof", "{model}", "--output", "{results}/mapped-proof.json"], "artifact": "{results}/mapped-proof.json"},
+    {"name": "representation", "command": ["cargo", "run", "-p", "cusco", "--", "representation-proof", "{model}", "--output", "{results}/representation-proof.json"], "artifact": "{results}/representation-proof.json", "workload": "config/representation-workload.json"},
+    {"name": "scheduler", "command": ["cargo", "run", "-p", "cusco", "--", "scheduler-proof", "{model}", "--output", "{results}/scheduler-proof.json"], "artifact": "{results}/scheduler-proof.json", "workload": "config/scheduler-workload.json"}
   ]
 }

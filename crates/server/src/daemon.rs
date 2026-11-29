@@ -1,6 +1,6 @@
 use crate::{
-    DaemonConfig, Error, ModelCatalog, ModelRecord, ResidencyConfig, ResidentEngine,
-    SearxngHostedTools, Server, WebSearchPolicy, WorkloadScheduler, load_user_models,
+    DaemonConfig, Error, ModelCatalog, ModelRecord, ResidentEngine, SearxngHostedTools, Server,
+    WebSearchPolicy, WorkloadScheduler, load_user_models,
 };
 use std::{fs, sync::Arc, time::Duration};
 use thiserror::Error as ThisError;
@@ -57,18 +57,10 @@ impl Daemon {
         }
         cusco_executor::set_debug_logging(config.native_debug);
         let catalog = ModelCatalog::open(&config.paths.database)?;
-        let engine = ResidentEngine::open_with_spill(
-            ResidencyConfig {
-                device_bytes: config.execution.device_capacity.0,
-                host_bytes: config.execution.host_capacity.0,
-                storage_bytes: config.execution.storage_capacity.0,
-                context_reserve_bytes: config.execution.context_reserve.0,
-                n_ctx: config.execution.context_tokens,
-                publication_interval_tokens: config.execution.publication_interval_tokens,
-                gpu_layers: config.execution.gpu_layers,
-                require_competent: config.execution.require_competent,
-            },
+        let engine = ResidentEngine::open_with_gpu_policy(
+            config.residency_config(),
             &config.paths.spill,
+            config.gpu_policy(),
         )
         .map_err(|error| DaemonError::Startup(error.to_string()))?;
         engine.attach_catalog(catalog.clone());
@@ -194,18 +186,9 @@ mod tests {
     fn configured_file() -> (std::path::PathBuf, String) {
         let root = std::env::temp_dir().join(format!("cusco-daemon-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
-        let mut config = include_str!("../../../config/test.yaml").to_owned();
-        for (from, to) in [
-            ("/data/db/catalog.sqlite", root.join("db/catalog.sqlite")),
-            ("/data/models", root.join("models")),
-            ("/data/spill", root.join("spill")),
-            ("/data/user-models", root.join("user-models")),
-            ("/data/user.yaml", root.join("user.yaml")),
-        ] {
-            config = config.replace(from, &to.display().to_string());
-        }
+        // The test configuration's relative storage paths resolve beside it.
         let path = root.join("config.yaml");
-        fs::write(&path, config).unwrap();
+        fs::write(&path, include_str!("../../../config/test.yaml")).unwrap();
         (root, path.display().to_string())
     }
 

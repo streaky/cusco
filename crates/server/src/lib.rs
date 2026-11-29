@@ -25,6 +25,7 @@ mod daemon;
 mod generation;
 mod generation_plan;
 mod generation_tools;
+pub mod gpu_policy;
 mod hosted_tools;
 mod lifecycle;
 pub mod management;
@@ -56,6 +57,7 @@ pub(crate) use generation_tools::{
     HostedWebSearchExecution, append_tool_instructions, append_web_search_evidence,
     execute_hosted_web_search, tool_names, tool_value, validate_tools,
 };
+pub use gpu_policy::ResolvedGpuPolicy;
 pub use hosted_tools::{
     DisabledHostedTools, HostedToolError, HostedToolExecutor, SearxngHostedTools, WebSearchPolicy,
     WebSearchRequest, WebSearchResult,
@@ -682,6 +684,14 @@ pub trait InferenceEngine: Send + Sync {
     /// Samples physical-manager accounting without waiting for an inference quantum.
     fn device_residency(&self) -> Result<DeviceResidency, TelemetryUnavailable> {
         Err(TelemetryUnavailable::Unsupported)
+    }
+
+    /// Reports the engine's placement policy for an inventory sample.
+    fn gpu_placement(
+        &self,
+        _device: &cusco_executor::AcceleratorMemory,
+    ) -> management::GpuPlacement {
+        management::GpuPlacement::Unavailable
     }
 }
 
