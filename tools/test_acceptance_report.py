@@ -1,5 +1,7 @@
 import importlib.util
+import json
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -93,6 +95,70 @@ class AcceptanceReportTests(unittest.TestCase):
             ]})
         self.assertEqual(calls, [["python3", "server/tests/test_protocol_service.py"]])
         self.assertTrue(rows[0]["passed"])
+
+    def test_real_model_resolves_once_and_passes_the_pin_to_every_stage(self):
+        requested = "hf://org/override/weights.gguf"
+        identity = f"hf://org/override@{'a' * 40}/weights.gguf"
+        sha256 = "b" * 64
+        resolver_result = subprocess.CompletedProcess(
+            [], 0, stdout=json.dumps({
+                "identity": identity, "sha256": sha256, "path": "/store/model.gguf", "size": 17,
+            }),
+        )
+        manifest = json.loads(REPORT.MANIFEST.read_text())
+        with patch.object(REPORT.sys, "argv", ["acceptance-report.py", "--mode", "real-model", "--model", requested]), \
+                patch.dict(REPORT.os.environ, {"CUSCO_TEST_MODEL_URI": "hf://other/model/other.gguf"}), \
+                patch.object(REPORT.subprocess, "run", return_value=resolver_result) as resolver, \
+                patch.object(REPORT, "run_gate", return_value={"passed": True}) as gate, \
+                patch.object(REPORT, "write_report", return_value=0) as report:
+            self.assertEqual(REPORT.main(), 0)
+
+        resolver.assert_called_once()
+        self.assertEqual(resolver.call_args.args[0][-1], requested)
+        self.assertEqual(len(gate.call_args_list), len(manifest["real_model"]) + 1)
+        for call in gate.call_args_list:
+            self.assertEqual(call.kwargs["env"]["CUSCO_PINNED_MODEL_URI"], identity)
+            self.assertEqual(call.kwargs["env"]["CUSCO_PINNED_MODEL_SHA256"], sha256)
+            if call.args[0] != "api-smoke":
+                self.assertIn(identity, call.args[1])
+        self.assertEqual(gate.call_args.args[0], "api-smoke")
+        with patch.object(REPORT, "capture", return_value=None):
+            provenance = REPORT.provenance(manifest, report.call_args.args[3])
+        self.assertEqual(provenance["model"], {
+            "requested": requested, "identity": identity, "path": "/store/model.gguf",
+            "bytes": 17, "sha256": sha256,
+        })
+
+    def test_symbolic_resolver_result_cannot_start_a_gate(self):
+        result = subprocess.CompletedProcess([], 0, stdout=json.dumps({
+            "identity": "hf://org/model/weights.gguf", "sha256": "a" * 64,
+            "path": "/store/model.gguf", "size": 17,
+        }))
+        argv = ["acceptance-report.py", "--mode", "real-model"]
+        with patch.object(REPORT.sys, "argv", argv), \
+                patch.object(REPORT.subprocess, "run", return_value=result), \
+                patch.object(REPORT, "real_model") as gate, \
+                self.assertRaises(SystemExit) as error:
+            REPORT.main()
+        self.assertEqual(error.exception.code, 1)
+        gate.assert_not_called()
+
+    def test_last_failed_proof_skips_smoke(self):
+        manifest = {"real_model": [{"name": "scheduler", "command": ["proof"], "artifact": "proof.json"}]}
+        with patch.object(REPORT, "run_gate", return_value={"passed": False}), \
+                patch.object(REPORT, "api_smoke_gate") as smoke, \
+                patch.object(REPORT, "write_report", return_value=1):
+            pin = {"identity": "hf://org/model@abcdef/file.gguf", "sha256": "a" * 64}
+            self.assertEqual(REPORT.real_model(manifest, pin), 1)
+        smoke.assert_not_called()
+
+    def test_clean_dirty_and_unavailable_git_status_are_distinct(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(REPORT, "ROOT", Path(temp)):
+            self.assertIsNone(REPORT.provenance({})["source_dirty"])
+            subprocess.run(["git", "init", "--quiet", temp], check=True)
+            self.assertIs(REPORT.provenance({})["source_dirty"], False)
+            (Path(temp) / "change").touch()
+            self.assertIs(REPORT.provenance({})["source_dirty"], True)
 
     def test_summary_names_the_failure_skipped_gates_gpu_and_report(self):
         manifest = {

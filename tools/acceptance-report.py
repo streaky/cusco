@@ -34,7 +34,7 @@ def digest(path):
 
 def capture(command):
     try:
-        return subprocess.run(command, cwd=ROOT, text=True, capture_output=True, check=False).stdout.strip() or None
+        return subprocess.run(command, cwd=ROOT, text=True, capture_output=True, check=True).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -91,11 +91,7 @@ def provenance(manifest, model=None):
     if semantic_workload:
         value.setdefault("workloads", []).append(digest(semantic_workload))
     if model:
-        resolved = Path(model)
-        if resolved.is_file():
-            value["model"] = {"identity": manifest["model"], **digest(resolved)}
-        else:
-            value["model"] = {"identity": manifest["model"], "path": model}
+        value["model"] = model
     return value
 
 def advisory_evidence():
@@ -156,10 +152,13 @@ def summary(report, manifest, output):
         lines.append(f"  SKIP  {label:<{label_width}}  not run after the earlier failure")
     source = report["provenance"]
     revision = (source.get("source_revision") or "unknown")[:12]
-    lines.append(f"Source: {revision}{' (uncommitted changes)' if source.get('source_dirty') else ''}")
+    state = {True: "uncommitted changes", False: "clean", None: "worktree state unknown"}
+    lines.append(f"Source: {revision} ({state[source.get('source_dirty')]})")
     if report["mode"] == "real-model":
         model = source.get("model", {})
         lines.append(f"Model: {model.get('identity', manifest['model'])}")
+        if model.get("sha256"):
+            lines.append(f"Model SHA-256: {model['sha256']}")
         requested = source.get("requested_host_gpu")
         gpu = "all visible devices"
         if requested:
@@ -230,10 +229,38 @@ def model_free(manifest):
         if not gate["passed"]:
             break
     return write_report("model-free", manifest, gates)
-def api_smoke_gate(semantic_workload):
-    # tools/host-test.sh builds in place, starts the service on a fresh test data
-    # directory, installs the canonical model through the API, then runs the client.
-    env = os.environ | {
+
+
+def resolve_model(requested):
+    cache = os.environ.get("CUSCO_MODEL_CACHE", "/models/cache")
+    result = subprocess.run(
+        ["cargo", "run", "-p", "cusco", "--", "fetch", "--cache", cache, "--", requested],
+        cwd=ROOT, text=True, stdout=subprocess.PIPE, check=True,
+    )
+    record = json.loads(result.stdout)
+    if (not re.fullmatch(r"hf://[^/@]+/[^/@]+@[0-9a-f]{40}/[^/]+", record["identity"])
+            or not re.fullmatch(r"[0-9a-f]{64}", record["sha256"])
+            or not Path(record["path"]).is_absolute() or record["size"] <= 0):
+        raise ValueError("model resolver did not return a revision and blob digest")
+    return {
+        "requested": requested,
+        "identity": record["identity"],
+        "path": record["path"],
+        "bytes": record["size"],
+        "sha256": record["sha256"],
+    }
+
+
+def pinned_model_env(model):
+    return os.environ | {
+        "CUSCO_PINNED_MODEL_URI": model["identity"],
+        "CUSCO_PINNED_MODEL_SHA256": model["sha256"],
+    }
+
+
+def api_smoke_gate(semantic_workload, model):
+    # The harness verifies that the API installed this exact revision and digest.
+    env = pinned_model_env(model) | {
         "CUSCO_RESULT_DIR": str(RESULTS),
         "CUSCO_SMOKE_OUTPUT": str(RESULTS / "smoke-report.json"),
         "CUSCO_SEMANTIC_WORKLOAD": str(checkout_path(semantic_workload)),
@@ -252,28 +279,56 @@ def api_smoke_gate(semantic_workload):
 
 def real_model(manifest, model):
     gates = []
+    env = pinned_model_env(model)
     for item in manifest["real_model"]:
-        command = [part.format(model=model, results=RESULTS) for part in item["command"]]
+        command = [part.format(model=model["identity"], results=RESULTS) for part in item["command"]]
         artifact = item["artifact"].format(results=RESULTS)
-        gates.append(run_gate(item["name"], command, artifact=artifact, workload=item.get("workload")))
+        gates.append(run_gate(item["name"], command, artifact=artifact, workload=item.get("workload"), env=env))
         if not gates[-1]["passed"]:
             break
-    if len(gates) == len(manifest["real_model"]):
-        gates.append(api_smoke_gate(manifest["semantic_workload"]))
+    else:
+        gates.append(api_smoke_gate(manifest["semantic_workload"], model))
     return write_report("real-model", manifest, gates, model)
+
+
+def preflight_outputs(mode, manifest):
+    outputs = [RESULTS / f"acceptance-{mode}-report.json"]
+    if mode == "real-model":
+        outputs.extend((RESULTS / "acceptance-report.json", RESULTS / "smoke-report.json"))
+        outputs.extend(checkout_path(item["artifact"].format(results=RESULTS)) for item in manifest["real_model"])
+    for output in outputs:
+        try:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            if (
+                not os.access(output.parent, os.W_OK | os.X_OK, effective_ids=True)
+                or output.is_symlink()
+                or (output.exists() and (not output.is_file() or not os.access(output, os.W_OK, effective_ids=True)))
+            ):
+                raise PermissionError(output)
+        except OSError as error:
+            raise OSError(f"cannot write report to {output} (use a writable report path or CUSCO_RESULT_DIR)") from error
 
 
 def main():
     parser = argparse.ArgumentParser(description="Run Cusco's versioned acceptance test set")
     parser.add_argument("--mode", choices=("model-free", "real-model"), required=True)
     parser.add_argument("--model")
+    parser.add_argument("--preflight-outputs", action="store_true")
     args = parser.parse_args()
     manifest = json.loads(MANIFEST.read_text())
+    try:
+        preflight_outputs(args.mode, manifest)
+    except OSError as error:
+        parser.exit(1, f"cusco: {error}\n")
+    if args.preflight_outputs:
+        return 0
     if args.mode == "model-free":
         return model_free(manifest)
-    if not args.model:
-        parser.error("--model is required in real-model mode")
-    return real_model(manifest, args.model)
+    try:
+        model = resolve_model(args.model if args.model is not None else manifest["model"])
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        parser.exit(1, f"cusco: cannot resolve acceptance model: {error}\n")
+    return real_model(manifest, model)
 
 
 if __name__ == "__main__":

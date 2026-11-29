@@ -184,6 +184,8 @@ async function build-host built-service throws throwable; entries ref list of en
     root-path = absolute-path; '.'
     root = root-path.text
     backend = setting; entries, 'CUSCO_GGML_CUDA', 'ON'
+    if backend != 'ON' and backend != 'OFF'
+        fail; 'CUSCO_GGML_CUDA must be ON or OFF'
     settings = instance process-options;
     launcher string = ''
     if (setting; entries, 'TERRANE_SCCACHE', '1') == '1'
@@ -207,7 +209,6 @@ async function build-host built-service throws throwable; entries ref list of en
             settings.environment.append; (pair; 'CARGO_INCREMENTAL', '0')
 
     await command; 'terrane', (list; 'toolchain', 'install'), settings
-    build = root + '/target/host-' + backend
     tag = pinned-tag;
     if tag == '' or (tag.contains.start; '-') or (tag.contains; '/') or (tag.contains; "\n")
         fail; 'llama.cpp-version.txt must contain a single tag name'
@@ -221,6 +222,11 @@ async function build-host built-service throws throwable; entries ref list of en
     actual = await command; 'git', (list; '-C', source, 'rev-parse', '--verify', 'HEAD'), settings, 'capture'
     if actual != expected
         fail; 'llama.cpp checkout HEAD does not match the pinned tag ' + tag + ': ' + source
+    dirty = await command; 'git', (list; '-C', source, 'status', '--porcelain', '--untracked-files=all', '--ignored=matching'), settings, 'capture'
+    if dirty != ''
+        fail; 'llama.cpp checkout is not clean: ' + source + "\n" + dirty
+
+    build = root + '/target/host-' + backend + '/' + tag + '-' + expected
 
     c-launcher = '-DCMAKE_C_COMPILER_LAUNCHER=' + launcher
     cxx-launcher = '-DCMAKE_CXX_COMPILER_LAUNCHER=' + launcher
@@ -247,6 +253,15 @@ async function build-host built-service throws throwable; entries ref list of en
     if launcher != ''
         # Contained Cargo has a writable /tmp, not arbitrary host temp dirs.
         settings.environment.append; (pair; 'TMPDIR', '/tmp')
+    # Terrane keys its executable cache on RUSTFLAGS before Cargo sees the
+    # external archive. Include the bytes and the dynamic library build path.
+    archive = await command; 'sha256sum', (list; '--zero', '--', shim + '/libcusco_executor.a'), settings, 'capture'
+    digest = (archive.split; ' ')[0]
+    identity = '--cfg=cusco_native_archive="' + digest + '_' + backend + '_' + expected + '"'
+    rustflags = setting; entries, 'RUSTFLAGS'
+    if rustflags != ''
+        identity = rustflags + ' ' + identity
+    settings.environment.append; (pair; 'RUSTFLAGS', identity)
     result = await command; 'terrane', (list; 'build', '--release', 'server'), settings, 'capture'
     service-path = absolute-path; result
     return instance built-service; service-path.text, llama-libs, shim

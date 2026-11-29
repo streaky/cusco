@@ -2,11 +2,12 @@
 //! reclaim. Each physical card has its own budget; host and storage budgets
 //! remain daemon-wide.
 
-use super::{ResidencyConfig, ResidencyState, ResidentEngine, ResidentModel};
+use super::{ResidencyConfig, ResidencyState, ResidentEngine, ResidentModel, spill_fits};
 use crate::{Error, ModelRecord, RequestControl, ResolvedGpuPolicy, gpu_policy::GpuPolicy};
 use cusco_executor::{AcceleratorMemory, OperatingPoint};
 use std::{
     cmp::Reverse,
+    collections::{HashMap, HashSet},
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -21,6 +22,8 @@ pub(super) struct Placement {
     pub(super) card: String,
     /// The card's device budget resolved at admission.
     pub(super) device_budget: u64,
+    /// Measured executor-owned device buffers, excluding estimated headroom.
+    reclaimable_device_bytes: u64,
     pub(super) context_tokens: u32,
 }
 
@@ -83,7 +86,7 @@ impl ResidencyState {
     }
 
     /// Daemon-wide host and storage bytes, including in-flight loads.
-    fn pooled_usage(&self) -> (u64, u64) {
+    pub(super) fn pooled_usage(&self) -> (u64, u64) {
         self.entries
             .values()
             .map(|entry| ResidentEngine::effective_point(entry))
@@ -92,7 +95,7 @@ impl ResidencyState {
                     .values()
                     .map(|reservation| reservation.point),
             )
-            .fold((0u64, 0u64), |(host, storage), point| {
+            .fold((0u64, self.spill_reserved), |(host, storage), point| {
                 (
                     host.saturating_add(point.host_bytes),
                     storage.saturating_add(point.model_bytes),
@@ -106,6 +109,67 @@ fn on_card(entry: &ResidentModel, card: &str) -> bool {
         .placement
         .as_ref()
         .is_some_and(|placement| placement.card == card)
+}
+
+fn fits_remaining(
+    config: ResidencyConfig,
+    card_budget: u64,
+    device: u64,
+    host: u64,
+    storage: u64,
+    point: OperatingPoint,
+) -> bool {
+    device <= card_budget
+        && point.device_bytes <= card_budget - device
+        && host <= config.host_bytes
+        && point.host_bytes <= config.host_bytes - host
+        && storage <= config.storage_bytes
+        && point.model_bytes <= config.storage_bytes - storage
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Shortfall {
+    card: u64,
+    /// Physical bytes needed to restore the selected share's live-free room.
+    live: u128,
+    host: u64,
+    storage: u64,
+}
+
+impl Shortfall {
+    fn reclaim(entry: &ResidentModel, card: &str) -> Self {
+        let point = ResidentEngine::effective_point(entry);
+        let local = entry
+            .placement
+            .as_ref()
+            .filter(|placement| placement.card == card);
+        Self {
+            card: local.map_or(0, |_| point.device_bytes),
+            live: local.map_or(0, |placement| {
+                u128::from(placement.reclaimable_device_bytes)
+            }),
+            host: point.host_bytes,
+            storage: point.model_bytes,
+        }
+    }
+
+    fn minus(self, rhs: Self) -> Self {
+        Self {
+            card: self.card.saturating_sub(rhs.card),
+            live: self.live.saturating_sub(rhs.live),
+            host: self.host.saturating_sub(rhs.host),
+            storage: self.storage.saturating_sub(rhs.storage),
+        }
+    }
+
+    fn plus(self, rhs: Self) -> Self {
+        Self {
+            card: self.card.saturating_add(rhs.card),
+            live: self.live.saturating_add(rhs.live),
+            host: self.host.saturating_add(rhs.host),
+            storage: self.storage.saturating_add(rhs.storage),
+        }
+    }
 }
 
 /// Removes the loading marker and any reservation, even on early return.
@@ -147,9 +211,8 @@ struct PolicyLoad {
 
 enum PolicyPlan {
     Load(PolicyLoad),
-    /// Spill one idle model's contexts. This only changes manager accounting:
-    /// the native context allocation, and so live free memory, is unchanged.
-    Demote(Arc<ResidentModel>),
+    /// Spill one idle host context. Accelerator buffers cannot be freed this way.
+    Demote((String, u64), Arc<ResidentModel>),
     /// Unload these idle models together, then admit against fresh samples.
     Evict(Vec<(String, u64)>),
 }
@@ -157,35 +220,45 @@ enum PolicyPlan {
 /// Offloaded layers, then remaining card room, then the lowest device ID.
 type PlacementRank<'a> = (i32, u64, Reverse<&'a str>);
 
-#[derive(Clone, Copy)]
-struct ReclaimAllowance {
-    demote: bool,
-    evict: bool,
+struct EligibleDevice<'a> {
+    device: &'a AcceleratorMemory,
+    effective: ResolvedGpuPolicy,
+    shares: u64,
 }
 
-fn eligible_devices(
+fn eligible_devices<'a>(
     policy: &GpuPolicy,
     base: &ResidencyConfig,
-    inventory: Vec<AcceleratorMemory>,
+    inventory: &'a [AcceleratorMemory],
     model_id: &str,
-) -> Vec<(AcceleratorMemory, ResolvedGpuPolicy)> {
+) -> Vec<EligibleDevice<'a>> {
+    // CUDA reports one equal share of total/free memory per virtual device.
+    // Count all siblings, even ones ineligible for this model.
+    let mut shares = HashMap::new();
+    for device in inventory {
+        *shares.entry(card_of(&device.device_id)).or_insert(0u64) += 1;
+    }
     let mut eligible = inventory
-        .into_iter()
+        .iter()
         .filter_map(|device| {
             let effective = policy.resolve(base, &device.name, physical_pci_id(&device.device_id));
             (effective.enabled
                 && effective.allows_model(model_id)
                 && device.total_bytes > 0
                 && !device.device_id.is_empty())
-            .then_some((device, effective))
+            .then(|| EligibleDevice {
+                device,
+                effective,
+                shares: shares[card_of(&device.device_id)],
+            })
         })
         .collect::<Vec<_>>();
     // An explicit zero-layer card is used only when no card offers offload.
     if eligible
         .iter()
-        .any(|(_, effective)| effective.gpu_layers > 0)
+        .any(|candidate| candidate.effective.gpu_layers > 0)
     {
-        eligible.retain(|(_, effective)| effective.gpu_layers > 0);
+        eligible.retain(|candidate| candidate.effective.gpu_layers > 0);
     }
     eligible
 }
@@ -225,24 +298,29 @@ impl ResidentEngine {
             finished: false,
         };
         let dimensions = self.model_dimensions(model)?;
-        let mut allowance = ReclaimAllowance {
-            demote: true,
-            evict: true,
-        };
+        let mut may_evict = true;
+        let mut tried_demotions = HashSet::new();
         let load = loop {
             if let Some(control) = control {
                 control.check()?;
             }
             let inventory = self.loader.accelerator_memory();
             let mut state = self.state.lock();
-            let eligible = eligible_devices(policy, &self.config, inventory, &model.id);
+            let eligible = eligible_devices(policy, &self.config, &inventory, &model.id);
             if eligible.is_empty() {
                 return Err(Error::State(format!(
                     "no eligible GPU under placement policy for model `{}`",
                     model.id
                 )));
             }
-            match self.plan_policy_load(&state, &eligible, model, dimensions, allowance)? {
+            match self.plan_policy_load(
+                &state,
+                &eligible,
+                model,
+                dimensions,
+                may_evict,
+                &tried_demotions,
+            )? {
                 PolicyPlan::Load(load) => {
                     let id = state.next_reservation;
                     state.next_reservation = id.wrapping_add(1);
@@ -256,38 +334,35 @@ impl ResidentEngine {
                     pending.reservation = Some(id);
                     break load;
                 }
-                PolicyPlan::Demote(entry) => {
-                    drop(state);
-                    let count = entry.engine.demote_inactive()?;
-                    let mut state = self.state.lock();
-                    if count == 0 {
-                        allowance.demote = false;
-                        continue;
-                    }
-                    // A request that started meanwhile keeps the context
-                    // accounted as resident, which is conservative.
-                    if entry.active.load(Ordering::Acquire) == 0
-                        && entry.sessions.load(Ordering::Acquire) == 0
-                    {
-                        entry.context_resident.store(false, Ordering::Release);
-                    }
-                    state.metrics.context_spills =
-                        state.metrics.context_spills.saturating_add(count as u64);
-                    Self::refresh_metrics(&mut state);
+                PolicyPlan::Demote(key, entry) => {
+                    tried_demotions.insert(key);
+                    Self::spill_context(&mut state, &entry)?;
                 }
                 PolicyPlan::Evict(keys) => {
-                    let victims = keys
-                        .iter()
-                        .filter_map(|key| state.entries.remove(key))
-                        .collect::<Vec<_>>();
+                    let mut victims = Vec::with_capacity(keys.len());
+                    for key in keys {
+                        let entry = state.entries.remove(&key).unwrap();
+                        let id = state.next_reservation;
+                        state.next_reservation = id.wrapping_add(1);
+                        state.reservations.insert(
+                            id,
+                            Reservation {
+                                card: entry.placement.as_ref().unwrap().card.clone(),
+                                point: Self::effective_point(&entry),
+                            },
+                        );
+                        victims.push((id, entry));
+                    }
                     state.metrics.unloads += victims.len() as u64;
                     Self::refresh_metrics(&mut state);
                     // Evict at most once per load. If live memory does not
                     // recover as accounted, fail rather than cascade.
-                    allowance.evict = false;
-                    drop(state);
-                    // Release native allocations before resampling free memory.
-                    drop(victims);
+                    may_evict = false;
+                    for (id, entry) in victims {
+                        // Keep charging the victim until its native buffers are released.
+                        parking_lot::MutexGuard::unlocked(&mut state, || drop(entry));
+                        state.reservations.remove(&id);
+                    }
                 }
             }
         };
@@ -300,40 +375,62 @@ impl ResidentEngine {
         };
         let loaded = self
             .loader
-            .load_on_device(model, selected_config, &load.device_id)
-            .and_then(|(engine, native)| {
-                if let Some(control) = control {
-                    control.check()?;
-                }
+            .load_on_device(model, selected_config, &load.device_id);
+        let mut state = self.state.lock();
+        match loaded {
+            Ok((engine, native)) => {
                 let point = Self::with_headroom(Self::conservative_point(native, load.estimate));
-                if point.gpu_layers != selected_config.gpu_layers
+                // Release only our own estimate. The card and both pooled budgets
+                // must still fit alongside every other commit and reservation.
+                let id = pending.reservation.unwrap();
+                let mut reservation = state.reservations.remove(&id).unwrap();
+                let cancelled = control.and_then(|control| control.check().err());
+                let (device, _) = state.card_usage(&load.card);
+                let (host, storage) = state.pooled_usage();
+                if cancelled.is_some()
+                    || point.gpu_layers != selected_config.gpu_layers
                     || (selected_config.require_competent && !point.competent)
                     || !Self::fits_with(selected_config, point, std::iter::empty())
+                    || !fits_remaining(
+                        self.config,
+                        load.device_budget,
+                        device,
+                        host,
+                        storage,
+                        point,
+                    )
                 {
-                    return Err(Error::State(format!(
-                        "measured operating point exceeds placement limits on GPU `{}`",
-                        load.device_id
-                    )));
+                    // Keep charging the measured allocation until it is released.
+                    reservation.point = point;
+                    state.reservations.insert(id, reservation);
+                    state.metrics.load_failures += 1;
+                    drop(state);
+                    drop(engine);
+                    return Err(cancelled.unwrap_or_else(|| {
+                        Error::State(format!(
+                            "measured operating point exceeds current placement limits on GPU `{}`",
+                            load.device_id
+                        ))
+                    }));
                 }
-                Ok((engine, point))
-            });
-        let mut state = self.state.lock();
-        pending.finish(&mut state);
-        match loaded {
-            Ok((engine, point)) => Ok(Self::insert_entry(
-                &mut state,
-                key,
-                model,
-                engine,
-                point,
-                Some(Placement {
-                    device_id: load.device_id,
-                    card: load.card,
-                    device_budget: load.device_budget,
-                    context_tokens: selected_config.n_ctx,
-                }),
-            )),
+                pending.finish(&mut state);
+                Ok(Self::insert_entry(
+                    &mut state,
+                    key,
+                    model,
+                    engine,
+                    point,
+                    Some(Placement {
+                        device_id: load.device_id,
+                        card: load.card,
+                        device_budget: load.device_budget,
+                        context_tokens: selected_config.n_ctx,
+                        reclaimable_device_bytes: native.device_bytes,
+                    }),
+                ))
+            }
             Err(error) => {
+                pending.finish(&mut state);
                 state.metrics.load_failures += 1;
                 Err(error)
             }
@@ -343,10 +440,11 @@ impl ResidentEngine {
     fn plan_policy_load(
         &self,
         state: &ResidencyState,
-        eligible: &[(AcceleratorMemory, ResolvedGpuPolicy)],
+        eligible: &[EligibleDevice<'_>],
         model: &ModelRecord,
         (model_bytes, model_layers): (u64, u32),
-        allowance: ReclaimAllowance,
+        may_evict: bool,
+        tried_demotions: &HashSet<(String, u64)>,
     ) -> Result<PolicyPlan, Error> {
         let (host_used, storage_used) = state.pooled_usage();
         let mut idle = state
@@ -362,16 +460,21 @@ impl ResidentEngine {
         idle.sort_by_key(|(key, entry)| (entry.last_used.load(Ordering::Acquire), *key));
 
         let mut best: Option<(PlacementRank<'_>, PolicyLoad)> = None;
-        let mut demotion: Option<Arc<ResidentModel>> = None;
+        let mut demotion = None;
         let mut eviction: Option<Vec<(String, u64)>> = None;
-        for (device, effective) in eligible {
+        for EligibleDevice {
+            device,
+            effective,
+            shares,
+        } in eligible
+        {
             let card = card_of(&device.device_id);
             let (card_used, card_pending) = state.card_usage(card);
             // Live free memory may not yet show in-flight allocations.
             let live_free = device
                 .free_bytes
                 .min(device.total_bytes)
-                .saturating_sub(card_pending);
+                .saturating_sub(card_pending.div_ceil(*shares));
             // The base reserve describes the base context window. Project
             // its per-token cost over this card's effective window; the
             // measured allocation still has the final word.
@@ -380,7 +483,10 @@ impl ResidentEngine {
             .div_ceil(u128::from(self.config.n_ctx))
             .min(u128::from(u64::MAX)) as u64;
             let base = ResidencyConfig {
-                device_bytes: effective.device_capacity.0.min(device.total_bytes),
+                device_bytes: effective
+                    .device_capacity
+                    .0
+                    .min(device.total_bytes.saturating_mul(*shares)),
                 context_reserve_bytes: reserve,
                 n_ctx: effective.context_tokens,
                 publication_interval_tokens: effective.publication_interval_tokens,
@@ -419,7 +525,7 @@ impl ResidentEngine {
                 }
                 continue;
             }
-            if best.is_some() || !(allowance.demote || allowance.evict) {
+            if best.is_some() {
                 continue;
             }
             let minimum = ResidencyConfig {
@@ -428,6 +534,7 @@ impl ResidentEngine {
                 } else {
                     base.gpu_layers.min(1)
                 },
+                device_bytes: base.device_bytes.min(device.total_bytes),
                 ..base
             };
             let Ok(point) = Self::estimate_with(minimum, model_bytes, model_layers) else {
@@ -436,78 +543,70 @@ impl ResidentEngine {
             let point = Self::with_headroom(point);
             // Never reclaim for a placement this card's budget can never hold.
             if (base.gpu_layers > 0 && point.gpu_layers == 0)
-                || !Self::fits_with(base, point, std::iter::empty())
+                || !Self::fits_with(minimum, point, std::iter::empty())
             {
                 continue;
             }
-            let mut card_need = point.device_bytes.saturating_sub(card_room);
-            let mut live_need = point.device_bytes.saturating_sub(live_free);
-            let mut host_need = point.host_bytes.saturating_sub(config.host_bytes);
-            let mut storage_need = point.model_bytes.saturating_sub(config.storage_bytes);
+            let need = Shortfall {
+                card: point.device_bytes.saturating_sub(card_room),
+                live: u128::from(point.device_bytes.saturating_sub(live_free))
+                    * u128::from(*shares),
+                host: point.host_bytes.saturating_sub(config.host_bytes),
+                storage: point.model_bytes.saturating_sub(config.storage_bytes),
+            };
 
-            // Prefer spilling an idle context over unloading a model. Spilling
-            // moves context bytes into storage and cannot raise live free memory.
-            if allowance.demote && demotion.is_none() && live_need == 0 {
+            if demotion.is_none() && need.host > 0 && need.card == 0 && need.live == 0 {
                 let storage_room = config.storage_bytes.saturating_sub(point.model_bytes);
                 demotion = idle
                     .iter()
-                    .find(|(_, entry)| {
-                        let resident = entry.point;
-                        entry.context_resident.load(Ordering::Acquire)
-                            && resident.context_bytes > 0
-                            && resident.context_bytes <= storage_room
-                            && if resident.device_bytes == 0 {
-                                host_need > 0
-                            } else {
-                                card_need > 0 && on_card(entry, card)
-                            }
+                    .find(|(key, entry)| {
+                        !tried_demotions.contains(*key) && spill_fits(entry, storage_room)
                     })
-                    .map(|(_, entry)| Arc::clone(entry));
+                    .map(|(key, entry)| ((*key).clone(), Arc::clone(entry)));
             }
-            if !allowance.evict {
+            if !may_evict || demotion.is_some() {
                 continue;
             }
-            // Smallest least-recently-used set of idle models whose release
-            // covers every shortfall. An unrelated card's model never helps a
-            // local shortfall.
+            // Build an LRU reclaim plan, then remove any victims whose
+            // contribution is redundant once all shortfalls are covered.
+            let mut remaining = need;
             let mut victims = Vec::new();
+            let mut reclaimed = Shortfall::default();
             for (key, entry) in &idle {
-                if card_need == 0 && live_need == 0 && host_need == 0 && storage_need == 0 {
-                    break;
+                let reclaim = Shortfall::reclaim(entry, card);
+                let next = remaining.minus(reclaim);
+                if next != remaining {
+                    victims.push((*key, reclaim));
+                    reclaimed = reclaimed.plus(reclaim);
+                    remaining = next;
+                    if remaining == Shortfall::default() {
+                        break;
+                    }
                 }
-                let reclaim = Self::effective_point(entry);
-                let local = on_card(entry, card);
-                let helps = (local && (card_need > 0 || live_need > 0) && reclaim.device_bytes > 0)
-                    || (host_need > 0 && reclaim.host_bytes > 0)
-                    || (storage_need > 0 && reclaim.model_bytes > 0);
-                if !helps {
-                    continue;
-                }
-                if local {
-                    card_need = card_need.saturating_sub(reclaim.device_bytes);
-                    live_need = live_need.saturating_sub(entry.point.device_bytes);
-                }
-                host_need = host_need.saturating_sub(reclaim.host_bytes);
-                storage_need = storage_need.saturating_sub(reclaim.model_bytes);
-                victims.push((*key).clone());
             }
-            if !victims.is_empty()
-                && card_need == 0
-                && live_need == 0
-                && host_need == 0
-                && storage_need == 0
-                && eviction
-                    .as_ref()
-                    .is_none_or(|current| victims.len() < current.len())
+            if remaining != Shortfall::default() || victims.is_empty() {
+                continue;
+            }
+            // Prefer keeping the older choices if either one alone would do.
+            for index in (0..victims.len()).rev() {
+                let without = reclaimed.minus(victims[index].1);
+                if need.minus(without) == Shortfall::default() {
+                    reclaimed = without;
+                    victims.remove(index);
+                }
+            }
+            if eviction
+                .as_ref()
+                .is_none_or(|current| victims.len() < current.len())
             {
-                eviction = Some(victims);
+                eviction = Some(victims.into_iter().map(|(key, _)| key.clone()).collect());
             }
         }
         if let Some((_, load)) = best {
             return Ok(PolicyPlan::Load(load));
         }
-        if let Some(entry) = demotion {
-            return Ok(PolicyPlan::Demote(entry));
+        if let Some((key, entry)) = demotion {
+            return Ok(PolicyPlan::Demote(key, entry));
         }
         if let Some(victims) = eviction {
             return Ok(PolicyPlan::Evict(victims));
@@ -527,8 +626,9 @@ impl ResidentEngine {
         placement: &Placement,
         point: OperatingPoint,
     ) -> bool {
-        let (mut device, mut host, mut storage) =
-            (point.device_bytes, point.host_bytes, point.model_bytes);
+        let mut device = 0u64;
+        let mut host = 0u64;
+        let mut storage = state.spill_reserved;
         let others = state
             .entries
             .values()
@@ -552,8 +652,13 @@ impl ResidentEngine {
             host = host.saturating_add(other.host_bytes);
             storage = storage.saturating_add(other.model_bytes);
         }
-        device <= placement.device_budget
-            && host <= config.host_bytes
-            && storage <= config.storage_bytes
+        fits_remaining(
+            config,
+            placement.device_budget,
+            device,
+            host,
+            storage,
+            point,
+        )
     }
 }

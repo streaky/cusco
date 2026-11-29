@@ -10,6 +10,15 @@ fn displaced_host_round_trip_is_exact_and_transactional() {
     let mut executor = Executor::open(&model, 4096, 99).unwrap();
     let devices = accelerator_memory();
     let allocations = executor.accelerator_allocations().unwrap();
+    assert_eq!(
+        executor.operating_point().device_bytes,
+        allocations
+            .iter()
+            .map(|allocation| {
+                allocation.weights_bytes + allocation.context_bytes + allocation.compute_bytes
+            })
+            .sum::<u64>()
+    );
     if devices.is_empty() {
         assert!(allocations.is_empty());
     } else {
@@ -77,6 +86,16 @@ fn explicit_device_restricts_weights_context_and_compute() {
     // Offload every layer: with one layer llama.cpp offloads only the output
     // layer, which owns no KV state, so context bytes would stay on the host.
     let mut executor = Executor::open_on_device(&model, 128, 999, id).unwrap();
+    let initial = executor.accelerator_allocations().unwrap();
+    assert_eq!(
+        executor.operating_point().device_bytes,
+        initial
+            .iter()
+            .map(|allocation| {
+                allocation.weights_bytes + allocation.context_bytes + allocation.compute_bytes
+            })
+            .sum::<u64>()
+    );
     let tokens = executor.tokenize("selected device").unwrap();
     executor.decode(&tokens).unwrap();
     let allocations = executor.accelerator_allocations().unwrap();

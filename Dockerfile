@@ -12,6 +12,7 @@ COPY cusco-service /usr/local/bin/cusco-service
 # Fail the build, not the deployment, when the base cannot satisfy a library.
 RUN echo /usr/lib/cusco > /etc/ld.so.conf.d/cusco.conf \
  && ldconfig \
- && missing="$(ldd /usr/local/bin/cusco-service /usr/lib/cusco/* | grep 'not found' | grep -v 'libcuda\.so\.1' || true)" \
+ && dependencies="$(ldd /usr/local/bin/cusco-service /usr/lib/cusco/*)" \
+ && missing="$(printf '%s\n' "$dependencies" | grep -E '=> not found$' | grep -Ev '^[[:space:]]*(libcuda[.]so([.][^[:space:]]+)?|libnvidia-(ml|ptxjitcompiler|nvvm)[.]so[.][^[:space:]]+)[[:space:]]+=> not found$' || true)" \
  && if [ -n "$missing" ]; then echo "unresolved libraries:" >&2; echo "$missing" >&2; exit 1; fi
 CMD ["/usr/local/bin/cusco-service"]

@@ -22,6 +22,9 @@ tools/build-image.sh
 docker compose up --wait server
 ```
 
+For a custom image tag, export `CUSCO_IMAGE` or set it in the Compose `.env`;
+the build and launch select the same tag.
+
 **Upgrading from separate mounts?** Copy your existing root `config.yaml` into the data directory instead of copying the example. If you use local model declarations, also copy `config/user.yaml` there as `user.yaml`. Existing `./data` subdirectories stay in place; if you used custom model directories, make their contents available under the new data root before restarting.
 
 **Developing on the host?** From the Cusco checkout, use [`./run-host.trn`](docs/service-guide.md#run-the-daemon-directly). On first setup, copy `config.host.example.yaml` to `./data-dev/config.yaml`. The host example listens on `127.0.0.1:11443` and uses a separate development catalog. Compose still uses `./data` and starts the compiled `cusco-service` directly.
@@ -122,8 +125,10 @@ When several cards qualify, Cusco prefers the one that can offload the most
 layers, then the card with the most room left (its remaining budget, bounded
 by currently free memory), so models spread across equally capable cards.
 Ties are broken by stable device ID. A resident model
-keeps its card for reuse. To make room, Cusco first spills idle contexts on
-that card and then unloads idle models, at most once per load. Unloading
+keeps its card for reuse. Spilling a host-backed idle context can relieve host
+pressure; spilling a logical mapping does not release its native GPU buffers
+or reduce the physical card charge. To free VRAM, Cusco unloads idle models
+in at most one eviction round per load. Unloading
 happens before the new model loads, so a load that then fails leaves those
 idle models unloaded; they reload on their next use. If no card qualifies,
 the operation fails instead of loading on a disabled card or silently falling
@@ -152,7 +157,7 @@ Compatibility is selective. Chat Completions does not return tool calls. Respons
 
 ## Verify or explore
 
-- **Without a GPU:** `tools/host-gate.sh acceptance-model-free` exercises the Terrane controllers with a deterministic engine and checks selected Rust contracts. It tests the protocol, not model quality.
+- **Without a GPU or CUDA toolkit:** `tools/host-gate.sh acceptance-model-free` exercises the Terrane controllers with a deterministic engine and checks selected Rust contracts. It tests the protocol, not model quality.
 - **With a GPU:** `CUSCO_GPU_DEVICE_ID=0 tools/host-gate.sh acceptance` fetches the validation model and checks real execution, including checkpoint continuation, scheduling, and the HTTP API. The report is written to `results/acceptance-report.json`.
 - **Operate or develop the service:** the [service guide](docs/service-guide.md) covers direct builds, OpenWebUI setup, diagnostics, shutdown, SDK conformance, and the individual performance proofs. The [design outline](docs/outline.md) explains the model-state architecture in depth.
 

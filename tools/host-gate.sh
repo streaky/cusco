@@ -56,7 +56,8 @@ coverage_tools() {
 
 # Run one CLI proof; $1 is its subcommand and $2 its result file name.
 proof() {
-    cusco_select_gpu
+    cusco_preflight_outputs "$results/$2.json"
+    cusco_select_gpu required
     cusco_host_build
     proof_cache
     cargo run -p cusco -- "$1" "$cusco_canonical_model" --output "$results/$2.json"
@@ -70,51 +71,76 @@ fi
 [ "$#" -eq 1 ] || usage
 case $1 in
 coverage)
-    cusco_hide_gpus
-    cusco_host_build
+    cusco_preflight_outputs "$cusco_root/target/llvm-cov.json"
+    cusco_host_cpu_build
     cusco_host_python
     coverage_tools
     exec tools/coverage.sh
     ;;
 acceptance-model-free)
-    cusco_hide_gpus
-    cusco_host_build
+    cusco_preflight_outputs "$results/acceptance-model-free-report.json"
+    cusco_host_cpu_build
     cusco_host_python
     exec python3 tools/acceptance-report.py --mode model-free
     ;;
 acceptance)
-    cusco_select_gpu
-    cusco_host_build
     cusco_host_python
+    python3 tools/acceptance-report.py --mode real-model --preflight-outputs
+    cusco_select_gpu required
+    cusco_host_build
     proof_cache
-    python3 tools/acceptance-report.py --mode real-model --model "$cusco_canonical_model"
+    python3 tools/acceptance-report.py --mode real-model
     ;;
 executor-proof) proof proof executor-proof ;;
 mapped-proof | representation-proof | scheduler-proof) proof "$1" "$1" ;;
 api-smoke)
+    cusco_preflight_outputs "${CUSCO_SMOKE_OUTPUT:-$results/smoke-report.json}"
+    cusco_select_gpu required
     exec tools/host-test.sh python3 tools/smoke-report.py
     ;;
 oai-lens)
     lens=$cusco_root/.tools/oai-lens
+    config=$results/oai-lens-config.yaml
+    report=$results/oai-lens-report.json
+    gate_report=$results/oai-lens-gate.json
+    cusco_preflight_outputs "$config" "$report" "$gate_report"
     [ -d "$lens/.git" ] || cusco_fail "fetch oai-lens first with tools/fetch-oai-lens.sh"
-    [ "$(git -C "$lens" rev-parse HEAD)" = "$(tr -d '\r\n' <oai-lens-version.txt)" ] ||
+    revision=$(tr -d '\r\n' <oai-lens-version.txt)
+    [ "$(git -C "$lens" rev-parse --verify HEAD)" = "$revision" ] ||
         cusco_fail "$lens is not at the pinned oai-lens-version.txt revision; rerun tools/fetch-oai-lens.sh"
+    lens_status=$(git -C "$lens" status --porcelain --untracked-files=all) ||
+        cusco_fail "cannot inspect the oai-lens checkout at $lens"
+    [ -z "$lens_status" ] || cusco_fail "refusing to run a dirty oai-lens checkout at $lens"
     venv=$cusco_root/.trn/oai-lens-venv
     echo "cusco: preparing $venv" >&2
-    UV_PROJECT_ENVIRONMENT=$venv uv sync --quiet --frozen --no-dev --python 3.12 --project "$lens" ||
-        cusco_fail "cannot prepare the oai-lens environment"
+    (
+        # Install from the commit, not the worktree: ignored files and edits
+        # made after this check cannot influence the installed probe code.
+        snapshot=$(mktemp -d "${TMPDIR:-/tmp}/cusco-oai-lens.XXXXXX") || exit
+        trap 'rm -rf -- "$snapshot"' EXIT
+        git -C "$lens" archive "$revision" | tar -xf - -C "$snapshot" || exit
+        UV_PROJECT_ENVIRONMENT=$venv env -u PYTHONPATH -u PYTHONHOME uv sync --quiet --frozen --no-dev --python 3.12 \
+            --project "$snapshot" --no-editable --reinstall-package oai-lens
+    ) || cusco_fail "cannot prepare the pinned oai-lens environment"
     listen=$(sed -n 's/^listen:[[:space:]]*//p' config/test.yaml)
-    config=$results/oai-lens-config.yaml
-    sed -e "s#^\([[:space:]]*base_url:\).*#\1 http://$listen/openai/v1#" \
-        -e "s#^\([[:space:]]*report:\).*#\1 $results/oai-lens-report.json#" \
-        config/oai-lens.yaml >"$config"
+    env -u PYTHONPATH -u PYTHONHOME "$venv/bin/python" - "$listen" "$config" "$report" <<'PY'
+from pathlib import Path
+import sys
+import yaml
+
+listen, output_config, output_report = sys.argv[1:]
+config = yaml.safe_load(Path("config/oai-lens.yaml").read_text())
+config["target"]["base_url"] = f"http://{listen}/openai/v1"
+config["output"]["report"] = output_report
+Path(output_config).write_text(yaml.safe_dump(config))
+PY
     export CANDIDATE_API_KEY=${CUSCO_TEST_TOKEN:-host-test-token}
     exec tools/host-test.sh python3 tools/oai-lens-gate.py \
-        --report "$results/oai-lens-report.json" \
-        --gate-report "$results/oai-lens-gate.json" \
+        --report "$report" \
+        --gate-report "$gate_report" \
         --expectations config/oai-lens-expectations.json \
         --revision-file oai-lens-version.txt \
-        -- "$venv/bin/oai-lens" --config "$config" test
+        -- env -u PYTHONPATH -u PYTHONHOME "$venv/bin/oai-lens" --config "$config" test
     ;;
 *) usage ;;
 esac

@@ -15,26 +15,54 @@ cusco_fail() {
 
 # Build the native libraries and the release service in place, then expose them
 # to Cargo (which links the executor against them) and to the dynamic loader.
-# Skipped when CUSCO_SERVICE_BIN and both library directories are already set.
+# Skip the build, not loader setup, when all three output paths are supplied.
 cusco_host_build() {
-    if [ -n "${CUSCO_SERVICE_BIN:-}" ] && [ -n "${CUSCO_NATIVE_LIB_DIR:-}" ] &&
-        [ -n "${CUSCO_LLAMA_LIB_DIR:-}" ]; then
-        return
+    if [ -z "${CUSCO_SERVICE_BIN:-}" ] || [ -z "${CUSCO_NATIVE_LIB_DIR:-}" ] ||
+        [ -z "${CUSCO_LLAMA_LIB_DIR:-}" ]; then
+        local report key value
+        echo "cusco: building in place with ./run-host.trn --build-only" >&2
+        report=$(cd -- "$cusco_root" && ./run-host.trn --build-only) ||
+            cusco_fail "host build failed"
+        while IFS='=' read -r key value; do
+            case $key in
+            CUSCO_NATIVE_LIB_DIR | CUSCO_LLAMA_LIB_DIR | CUSCO_SERVICE_BIN) export "$key=$value" ;;
+            '') ;;
+            *) cusco_fail "unexpected build report line: $key=$value" ;;
+            esac
+        done <<<"$report"
+        [ -n "${CUSCO_SERVICE_BIN:-}" ] && [ -n "${CUSCO_NATIVE_LIB_DIR:-}" ] &&
+            [ -n "${CUSCO_LLAMA_LIB_DIR:-}" ] || cusco_fail "incomplete build report"
     fi
-    local report key value
-    echo "cusco: building in place with ./run-host.trn --build-only" >&2
-    report=$(cd -- "$cusco_root" && ./run-host.trn --build-only) ||
-        cusco_fail "host build failed"
-    while IFS='=' read -r key value; do
-        case $key in
-        CUSCO_NATIVE_LIB_DIR | CUSCO_LLAMA_LIB_DIR | CUSCO_SERVICE_BIN) export "$key=$value" ;;
-        '') ;;
-        *) cusco_fail "unexpected build report line: $key=$value" ;;
-        esac
-    done <<<"$report"
-    [ -n "${CUSCO_SERVICE_BIN:-}" ] && [ -n "${CUSCO_NATIVE_LIB_DIR:-}" ] &&
-        [ -n "${CUSCO_LLAMA_LIB_DIR:-}" ] || cusco_fail "incomplete build report"
-    export LD_LIBRARY_PATH=$CUSCO_LLAMA_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+    local libraries=$CUSCO_NATIVE_LIB_DIR:$CUSCO_LLAMA_LIB_DIR
+    case ${LD_LIBRARY_PATH:-} in
+        "$libraries" | "$libraries":*) ;;
+        *) export LD_LIBRARY_PATH=$libraries${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} ;;
+    esac
+}
+
+# Only reuse externally supplied paths if the caller explicitly identifies
+# them as CPU build outputs.
+cusco_host_cpu_build() {
+    if [ "${CUSCO_GGML_CUDA:-}" != OFF ]; then
+        unset CUSCO_SERVICE_BIN CUSCO_NATIVE_LIB_DIR CUSCO_LLAMA_LIB_DIR
+    fi
+    unset CUSCO_REQUESTED_HOST_GPU CUSCO_SELECTED_GPU_PCI_IDS
+    export CUSCO_GGML_CUDA=OFF CUDA_VISIBLE_DEVICES=
+    cusco_host_build
+}
+
+# Judge reports independently of the result directory: an existing report can
+# be unwritable even when its directory (and adjacent reports) is writable.
+cusco_preflight_outputs() {
+    local output parent
+    for output; do
+        parent=$(dirname -- "$output")
+        if ! mkdir -p -- "$parent" 2>/dev/null || [ ! -w "$parent" ] || [ ! -x "$parent" ] ||
+            [ -L "$output" ] ||
+            { [ -e "$output" ] && { [ ! -f "$output" ] || [ ! -w "$output" ]; }; }; then
+            cusco_fail "cannot write report to $output (use a writable report path or CUSCO_RESULT_DIR)"
+        fi
+    done
 }
 
 # Create or refresh a uv-managed virtual environment from a requirements file
@@ -71,15 +99,39 @@ cusco_model_cache() {
         ln -s -- "$(cd -- "$cusco_model_store" && pwd)" "$cache/models"
 }
 
-# Restrict CUDA to the requested GPU, numbered as nvidia-smi numbers them.
+# Resolve nvidia-smi indices to GPU UUIDs before filtering CUDA. The
+# corresponding PCI addresses are the expected native allocation inventory.
 cusco_select_gpu() {
-    if [ -n "${CUSCO_GPU_DEVICE_ID:-}" ]; then
-        export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$CUSCO_GPU_DEVICE_ID
-        export CUSCO_REQUESTED_HOST_GPU=$CUSCO_GPU_DEVICE_ID
+    local requested=${CUSCO_GPU_DEVICE_ID:-} inventory row index uuid pci
+    local uuids= pci_ids=
+    local uuid_pattern='GPU-[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}'
+    local pci_pattern='[[:xdigit:]]{4,8}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7]'
+    local -A seen_indices=() seen_uuids=() seen_pci=()
+    if [ -z "$requested" ] && [ "${1:-}" != required ]; then
+        unset CUSCO_REQUESTED_HOST_GPU CUSCO_SELECTED_GPU_PCI_IDS
+        return 0
     fi
-}
-
-# Hide every GPU so model-free checks run CPU-only, as on a GPU-less machine.
-cusco_hide_gpus() {
-    export CUDA_VISIBLE_DEVICES=
+    requested=${requested:-0}
+    [[ "$requested" == all || "$requested" =~ ^(0|[1-9][0-9]*)$ ]] ||
+        cusco_fail "CUSCO_GPU_DEVICE_ID must be an nvidia-smi index or all"
+    inventory=$(nvidia-smi --query-gpu=index,uuid,pci.bus_id --format=csv,noheader,nounits) ||
+        cusco_fail "cannot query the NVIDIA GPU inventory"
+    while IFS= read -r row; do
+        row=${row//[[:space:]]/}
+        if [[ ! "$row" =~ ^(0|[1-9][0-9]*),(${uuid_pattern}),(${pci_pattern})$ ]]; then
+            cusco_fail "invalid NVIDIA GPU inventory row: $row"
+        fi
+        index=${BASH_REMATCH[1]} uuid=${BASH_REMATCH[2]} pci=${BASH_REMATCH[4],,}
+        if [[ ${seen_indices[$index]+x} || ${seen_uuids[$uuid]+x} || ${seen_pci[$pci]+x} ]]; then
+            cusco_fail "duplicate NVIDIA GPU inventory row: $row"
+        fi
+        seen_indices[$index]=1 seen_uuids[$uuid]=1 seen_pci[$pci]=1
+        if [[ "$requested" == all || "$requested" == "$index" ]]; then
+            uuids=${uuids:+$uuids,}$uuid
+            pci_ids=${pci_ids:+$pci_ids,}$pci
+        fi
+    done <<< "$inventory"
+    [ -n "$uuids" ] || cusco_fail "requested NVIDIA GPU $requested is unavailable"
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$uuids
+    export CUSCO_REQUESTED_HOST_GPU=$requested CUSCO_SELECTED_GPU_PCI_IDS=$pci_ids
 }

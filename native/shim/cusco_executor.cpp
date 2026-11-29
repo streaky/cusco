@@ -11,7 +11,6 @@
 #include <cstring>
 #include <memory>
 #include <new>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -48,26 +47,6 @@ static ggml_backend_dev_t find_accelerator(const char * id) {
         }
     }
     return match;
-}
-
-static uint64_t free_device_bytes(ggml_backend_dev_t device) {
-    size_t free = 0;
-    size_t total = 0;
-    ggml_backend_dev_memory(device, &free, &total);
-    return free;
-}
-
-static uint64_t free_accelerator_bytes() {
-    uint64_t available = 0;
-    const size_t count = ggml_backend_dev_count();
-    for (size_t index = 0; index < count; ++index) {
-        ggml_backend_dev_t device = ggml_backend_dev_get(index);
-        if (!is_gpu(device)) {
-            continue;
-        }
-        available += free_device_bytes(device);
-    }
-    return available;
 }
 
 static bool native_debug_enabled = false;
@@ -166,7 +145,17 @@ void cusco_executor_set_debug_logging(int32_t enabled) {
 
 uint64_t cusco_executor_free_accelerator_bytes(void) {
     llama_backend_init();
-    return free_accelerator_bytes();
+    uint64_t available = 0;
+    const size_t count = ggml_backend_dev_count();
+    for (size_t index = 0; index < count; ++index) {
+        auto device = ggml_backend_dev_get(index);
+        if (is_gpu(device)) {
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(device, &free, &total);
+            available += free;
+        }
+    }
+    return available;
 }
 
 void cusco_executor_visit_accelerator_memory(
@@ -293,29 +282,10 @@ static cusco_status open_executor(
             devices[0] = selected;
         }
     }
-    const auto free_bytes = [&]() -> std::optional<uint64_t> {
-        if (!device_id) {
-            return free_accelerator_bytes();
-        }
-        if (!devices[0]) {
-            return 0;
-        }
-        size_t free = 0;
-        size_t total = 0;
-        ggml_backend_dev_memory(devices[0], &free, &total);
-        if (total == 0) {
-            return std::nullopt;
-        }
-        return free;
-    };
-    const auto accelerator_bytes_before = free_bytes();
-    if (!accelerator_bytes_before) {
-        return CUSCO_BACKEND;
-    }
     auto model_params = llama_model_default_params();
     model_params.n_gpu_layers = gpu_layers;
     model_params.check_tensors = true;
-    if (device_id) {
+    if (device_id || gpu_layers == 0) {
         // The context uses the model's device list for backend initialization,
         // scheduling and buffers. Do not use the backend registry ordinal.
         model_params.devices = devices;
@@ -338,32 +308,27 @@ static cusco_status open_executor(
     if (!context) {
         return CUSCO_BACKEND;
     }
-    const auto accelerator_bytes_after = free_bytes();
-    if (!accelerator_bytes_after) {
-        return CUSCO_BACKEND;
-    }
-    uint64_t selected_buffer_bytes = 0;
-    if (device_id) {
-        bool weights_on_device = false;
-        for (const auto & [buft, bytes] : llama_get_memory_breakdown(context.get())) {
-            // CUDA's shared CPU-pinned buffer type names device zero even
-            // when used with another GPU. It does not reside in GPU memory.
-            if (bytes.total() == 0 || ggml_backend_buft_is_host(buft)) {
-                continue;
-            }
-            const auto device = ggml_backend_buft_get_device(buft);
-            if (!is_gpu(device)) {
-                continue;
-            }
-            if (device != devices[0]) {
-                return CUSCO_BACKEND;
-            }
-            selected_buffer_bytes += bytes.total();
-            weights_on_device |= bytes.model != 0;
+    // Attribute only buffers owned by this executor. An ambient VRAM delta
+    // includes other opens and backend-global allocations not freed on unload.
+    uint64_t owned_device_bytes = 0;
+    bool weights_on_device = false;
+    for (const auto & [buft, bytes] : llama_get_memory_breakdown(context.get())) {
+        // CUDA's shared CPU-pinned buffer type is not GPU-resident.
+        if (bytes.total() == 0 || ggml_backend_buft_is_host(buft)) {
+            continue;
         }
-        if (devices[0] && !weights_on_device) {
+        const auto device = ggml_backend_buft_get_device(buft);
+        if (!is_gpu(device)) {
+            continue;
+        }
+        if ((device_id || gpu_layers == 0) && device != devices[0]) {
             return CUSCO_BACKEND;
         }
+        owned_device_bytes += bytes.total();
+        weights_on_device |= bytes.model != 0;
+    }
+    if (devices[0] && !weights_on_device) {
+        return CUSCO_BACKEND;
     }
 
     std::unique_ptr<cusco_executor> executor(new (std::nothrow) cusco_executor{});
@@ -385,13 +350,7 @@ static cusco_status open_executor(
     executor->gpu_layers = device_id && gpu_layers < 0
         ? llama_model_n_layer(model.get())
         : gpu_layers;
-    // The live delta also captures backend allocations outside llama's buffer
-    // accounting. Never undercount owned buffers if unrelated users free VRAM.
-    executor->measured_device_bytes = std::max(
-        selected_buffer_bytes,
-        *accelerator_bytes_before > *accelerator_bytes_after
-            ? *accelerator_bytes_before - *accelerator_bytes_after
-            : 0);
+    executor->measured_device_bytes = owned_device_bytes;
     executor->mapping_epoch = 1;
     executor->completion_fence = 0;
     llama_set_abort_callback(context.get(), abort_decode, executor.get());

@@ -164,6 +164,42 @@ fn run(command: Command) -> Result<()> {
 
 fn resolve_model(model: &Path, expected_sha256: Option<&str>) -> Result<RegistryModelRecord> {
     let model_ref = model.to_str().context("model reference is not UTF-8")?;
+    let pinned_uri = std::env::var_os("CUSCO_PINNED_MODEL_URI");
+    let pinned_sha256 = std::env::var_os("CUSCO_PINNED_MODEL_SHA256");
+    let expected_sha256 = match (&pinned_uri, &pinned_sha256) {
+        (None, None) => expected_sha256,
+        (Some(uri), Some(sha256)) => {
+            ensure!(
+                uri.as_os_str() == model.as_os_str() && model_ref.starts_with("hf://"),
+                "proof model does not match CUSCO_PINNED_MODEL_URI"
+            );
+            ensure!(
+                model_ref
+                    .rsplit_once('@')
+                    .and_then(|(_, suffix)| suffix.split_once('/'))
+                    .is_some_and(|(revision, _)| {
+                        revision.len() == 40
+                            && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }),
+                "pinned model URI must include the exact resolved revision"
+            );
+            let sha256 = sha256
+                .to_str()
+                .context("pinned model digest is not UTF-8")?;
+            ensure!(
+                sha256.len() == 64 && sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "pinned model digest is not SHA-256"
+            );
+            ensure!(
+                expected_sha256.is_none_or(|expected| expected.eq_ignore_ascii_case(sha256)),
+                "--sha256 conflicts with the pinned model digest"
+            );
+            Some(sha256)
+        }
+        _ => anyhow::bail!(
+            "CUSCO_PINNED_MODEL_URI and CUSCO_PINNED_MODEL_SHA256 must be set together"
+        ),
+    };
     if model_ref == "mock://deterministic" {
         return Ok(RegistryModelRecord {
             identity: "mock".into(),
@@ -176,7 +212,12 @@ fn resolve_model(model: &Path, expected_sha256: Option<&str>) -> Result<Registry
         let cache = std::env::var_os("CUSCO_MODEL_CACHE")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/models/cache"));
-        return fetch_hf(model_ref, &cache, expected_sha256).map_err(Into::into);
+        let record = fetch_hf(model_ref, &cache, expected_sha256)?;
+        ensure!(
+            pinned_uri.is_none() || record.identity == model_ref,
+            "pinned model URI must include the exact resolved revision"
+        );
+        return Ok(record);
     }
     register_local(model, GEMMA_URI, expected_sha256).map_err(Into::into)
 }
@@ -256,7 +297,7 @@ fn scheduler_proof(
     device_bytes: usize,
     host_bytes: usize,
 ) -> Result<()> {
-    use cusco_server::{MappedEngine, WorkloadScheduler};
+    use cusco_server::{InferenceEngine, MappedEngine, WorkloadScheduler};
 
     let proof_started = Instant::now();
     let model_path = resolve_model(&model, None)?.path;
@@ -434,10 +475,17 @@ fn scheduler_proof(
         .expect("gates object")
         .values()
         .all(|value| value == &Value::Bool(true));
+    let gpu = gpu_allocation_proof(
+        gpu_layers != 0,
+        engine
+            .accelerator_allocations()
+            .map_err(|error| anyhow::anyhow!("sample scheduler GPU allocations: {error:?}"))?,
+    )?;
     let artifact = json!({
         "schema_version": 1,
         "passed": passed,
         "workload": workload,
+        "gpu": gpu,
         "provenance": {
             "model_path": model_path,
             "model_bytes": model_size,
@@ -721,8 +769,10 @@ fn representation_proof(
         .iter()
         .map(|row| row["publication_ns"].as_u64().unwrap() as u128)
         .collect();
+    let gpu = gpu_allocation_proof(gpu_layers != 0, executor.accelerator_allocations()?)?;
     let artifact = json!({
         "schema_version": 1,
+        "gpu": gpu,
         "test_set": {
             "version": workload.version,
             "name": workload.name,
@@ -830,9 +880,11 @@ fn mapped_proof(
         results.push(json!({"mapping": mapping.identity(), "next_token": decoded.token}));
     }
     let metrics = executor.mapping_metrics();
+    let gpu = gpu_allocation_proof(gpu_layers != 0, executor.accelerator_allocations()?)?;
     let artifact = json!({
         "model": record.identity,
         "resolved_path": record.path,
+        "gpu": gpu,
         "branches": results,
         "metrics": metrics,
         "comparison": {
@@ -969,7 +1021,8 @@ fn proof(options: ProofOptions) -> Result<()> {
         failed_promotion_preserved,
         "failed promotion changed the active binding"
     );
-    let artifact = json!({"model":record,"architecture":architecture,"capabilities":capabilities,"contexts":comparisons,"host_round_trip":true,"cancellation_preserved_binding":cancellation_preserved,"failed_promotion_preserved_binding":failed_promotion_preserved,"elapsed_ms":started.elapsed().as_millis()});
+    let gpu = gpu_allocation_proof(gpu_layers != 0, executor.accelerator_allocations()?)?;
+    let artifact = json!({"model":record,"architecture":architecture,"capabilities":capabilities,"contexts":comparisons,"host_round_trip":true,"cancellation_preserved_binding":cancellation_preserved,"failed_promotion_preserved_binding":failed_promotion_preserved,"gpu":gpu,"elapsed_ms":started.elapsed().as_millis()});
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?
     }
@@ -977,10 +1030,141 @@ fn proof(options: ProofOptions) -> Result<()> {
     println!("{}", output.display());
     Ok(())
 }
+
+fn gpu_allocation_proof(
+    gpu_required: bool,
+    allocations: Vec<cusco_executor::AcceleratorAllocation>,
+) -> Result<Value> {
+    let selected = match std::env::var("CUSCO_SELECTED_GPU_PCI_IDS") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error).context("read selected host GPU PCI IDs"),
+    };
+    validate_gpu_allocations(
+        gpu_required || std::env::var_os("CUSCO_REQUESTED_HOST_GPU").is_some(),
+        selected.as_deref(),
+        &allocations,
+    )?;
+    let rows: Vec<_> = allocations
+        .iter()
+        .map(|row| {
+            json!({
+                "device_id": row.device_id,
+                "weights_bytes": row.weights_bytes,
+                "context_bytes": row.context_bytes,
+                "compute_bytes": row.compute_bytes,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "selected_pci_ids": selected.as_deref().map(|ids| ids.split(',').collect::<Vec<_>>()),
+        "allocations": rows,
+    }))
+}
+
+// nvidia-smi and CUDA use different widths for PCI domains. A virtual GPU
+// contributes evidence for the physical device on which its buffers reside.
+fn physical_pci_id(value: &str) -> Option<(u32, u8, u8, u8)> {
+    let (domain, tail) = value.split_once(':')?;
+    let (bus, tail) = tail.split_once(':')?;
+    let (device, function) = tail.split_once('.')?;
+    let function = match function.split_once("-v") {
+        Some((function, share)) => {
+            share.parse::<u32>().ok()?;
+            function
+        }
+        None => function,
+    };
+    if !(4..=8).contains(&domain.len())
+        || bus.len() != 2
+        || device.len() != 2
+        || function.len() != 1
+        || ![domain, bus, device, function]
+            .into_iter()
+            .all(|part| part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let function = u8::from_str_radix(function, 16).ok()?;
+    if function > 7 {
+        return None;
+    }
+    Some((
+        u32::from_str_radix(domain, 16).ok()?,
+        u8::from_str_radix(bus, 16).ok()?,
+        u8::from_str_radix(device, 16).ok()?,
+        function,
+    ))
+}
+
+fn validate_gpu_allocations(
+    gpu_required: bool,
+    selected: Option<&str>,
+    allocations: &[cusco_executor::AcceleratorAllocation],
+) -> Result<()> {
+    let Some(selected) = selected else {
+        ensure!(
+            !gpu_required,
+            "GPU proof requires a selected host GPU inventory"
+        );
+        return Ok(());
+    };
+    let mut required = std::collections::BTreeMap::new();
+    for id in selected.split(',') {
+        let pci =
+            physical_pci_id(id).with_context(|| format!("invalid selected GPU PCI ID: {id:?}"))?;
+        ensure!(
+            required.insert(pci, (id, false)).is_none(),
+            "duplicate selected GPU PCI ID: {id}"
+        );
+    }
+    for row in allocations {
+        let (_, has_weights) = physical_pci_id(&row.device_id)
+            .and_then(|pci| required.get_mut(&pci))
+            .with_context(|| format!("executor allocated on unselected GPU {}", row.device_id))?;
+        *has_weights |= row.weights_bytes > 0;
+    }
+    for (id, has_weights) in required.into_values() {
+        ensure!(
+            has_weights,
+            "selected GPU {id} has no executor-owned model weights after decode"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn gpu_proof_requires_weights_on_every_selected_card_and_no_others() {
+        let row = |id: &str, weights_bytes| cusco_executor::AcceleratorAllocation {
+            device_id: id.into(),
+            weights_bytes,
+            context_bytes: 32,
+            compute_bytes: 16,
+        };
+        let first = row("0000:AB:00.0-v0", 64);
+        let second = row("0000:02:00.0", 128);
+        let selected = Some("00000000:ab:00.0,00000000:02:00.0");
+        assert!(validate_gpu_allocations(false, None, &[]).is_ok());
+        assert!(validate_gpu_allocations(true, None, &[]).is_err());
+        assert!(validate_gpu_allocations(true, Some(""), &[]).is_err());
+        assert!(validate_gpu_allocations(true, selected, &[]).is_err());
+        assert!(validate_gpu_allocations(true, selected, std::slice::from_ref(&first)).is_err());
+        assert!(
+            validate_gpu_allocations(true, selected, &[first.clone(), row("0000:02:00.0", 0)])
+                .is_err()
+        );
+        assert!(
+            validate_gpu_allocations(true, Some("0000:ab:00.0"), &[first.clone(), second.clone()])
+                .is_err()
+        );
+        assert!(validate_gpu_allocations(true, selected, &[first, second]).is_ok());
+    }
+
     #[test]
     fn serve_is_not_a_cli_command() {
         assert!(Args::try_parse_from(["cusco", "serve"]).is_err());

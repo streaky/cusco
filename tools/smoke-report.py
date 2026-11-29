@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import os
+import re
 import statistics
 import sys
 import time
@@ -349,6 +350,44 @@ def call(method, path, payload=None):
     except json.JSONDecodeError:
         body = raw.decode("utf-8", "replace")
     return status, content_type, body, elapsed
+
+
+def validate_gpu_memory(selected, body):
+    def pci_id(value):
+        match = re.fullmatch(
+            r"([0-9a-f]{4,8}):([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])(?:-v[0-9]+)?",
+            value.lower(),
+        )
+        if match is None:
+            raise ValueError(f"invalid GPU PCI ID: {value!r}")
+        return int(match[1], 16), match[2]
+
+    ids = selected.split(",")
+    expected = {pci_id(value): value for value in ids}
+    if len(expected) != len(ids):
+        raise ValueError("duplicate selected GPU PCI ID")
+    if not isinstance(body, dict) or body.get("allocation_unavailable_reason") is not None:
+        raise ValueError("server GPU allocation telemetry unavailable")
+    devices = body.get("devices")
+    if not isinstance(devices, list):
+        raise ValueError("server GPU device inventory unavailable")
+    weighted = set()
+    for row in devices:
+        device = row.get("device") if isinstance(row, dict) else None
+        if not isinstance(device, str):
+            raise ValueError("server GPU device ID unavailable")
+        key = pci_id(device)
+        if key not in expected:
+            raise ValueError(f"server exposed unselected GPU {device}")
+        weights = row.get("model_bytes")
+        if type(weights) is not int or weights < 0:
+            raise ValueError(f"server GPU {device} model allocation unavailable")
+        if weights > 0:
+            weighted.add(key)
+    missing = [device for key, device in expected.items() if key not in weighted]
+    if missing:
+        raise ValueError(f"no server model weights allocated on selected GPUs: {', '.join(missing)}")
+
 
 def stream_call(request):
     started = time.perf_counter_ns()
@@ -1147,6 +1186,32 @@ def run():
                 "stable_ids": ids,
             }
         )
+    gpu = None
+    selected = os.environ.get("CUSCO_SELECTED_GPU_PCI_IDS")
+    if selected is not None or "CUSCO_REQUESTED_HOST_GPU" in os.environ:
+        path = "/cusco/v1/analytics/gpu-memory"
+        status, _, body, elapsed_ms = call("GET", path)
+        try:
+            if status != 200:
+                raise ValueError(f"GPU memory endpoint returned HTTP {status}")
+            if selected is None:
+                raise ValueError("GPU smoke requires a selected host GPU inventory")
+            validate_gpu_memory(selected, body)
+            passed, error = True, None
+        except ValueError as exc:
+            passed, error = False, str(exc)
+        stats["passed" if passed else "failed"] += 1
+        stats["requests"] += 1
+        latencies.append(elapsed_ms)
+        results.append({
+            "name": "selected_gpu_allocation", "method": "GET", "path": path,
+            "status": status, "latency_ms": round(elapsed_ms, 3),
+            "passed": passed, "error": error,
+        })
+        gpu = {
+            "selected_pci_ids": selected.split(",") if selected is not None else None,
+            "observed": body,
+        }
     for created_id in created_context_ids:
         call("DELETE", f"/cusco/v1/contexts/{created_id}")
     call("DELETE", "/cusco/v1/api/delete", {"model": MODEL})
@@ -1176,6 +1241,7 @@ def run():
         "schema_version": 1,
         "deterministic": True,
         "base_url": BASE,
+        "gpu": gpu,
         "scenarios": results,
         "stats": stats,
         "semantic_evidence": semantic_evidence,
