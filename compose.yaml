@@ -1,11 +1,8 @@
 services:
   server:
-    build:
-      context: ../..
-      dockerfile: projects/cusco/Dockerfile
-      target: production
-      args:
-        CUSCO_CUDA_ARCHITECTURES: "${CUSCO_CUDA_ARCHITECTURES:-61;70}"
+    # Build with tools/build-image.sh; Compose never builds or pulls it.
+    image: "${CUSCO_IMAGE:-cusco-server:latest}"
+    pull_policy: never
     command:
       - /usr/local/bin/cusco-service
       - --config
