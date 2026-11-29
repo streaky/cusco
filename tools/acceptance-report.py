@@ -126,6 +126,59 @@ def advisory_evidence():
 
 
 
+def planned_gates(mode, manifest):
+    """Labels of every gate the mode runs, in order, for reporting skipped ones."""
+    if mode == "model-free":
+        return [item["contract"] for item in manifest["model_free"]]
+    return [item["name"] for item in manifest["real_model"]] + ["api-smoke"]
+
+
+def summary(report, manifest, output):
+    """Render the report for a person; the JSON file remains the evidence."""
+    gates = report["gates"]
+    planned = planned_gates(report["mode"], manifest)
+    label_width = max(len(label) for label in planned)
+    lines = ["", f"Cusco acceptance ({report['mode']}): {'PASSED' if report['passed'] else 'FAILED'}"]
+    for gate in gates:
+        label = gate.get("contract") if report["mode"] == "model-free" else gate["name"]
+        notes = [f"{gate.get('duration_ms', 0) / 1000:.1f}s"]
+        if "executed_tests" in gate:
+            notes.append(f"{gate['executed_tests']} tests")
+        if gate.get("exit_code"):
+            notes.append(f"exit {gate['exit_code']}")
+        if gate.get("artifact_assertion") is False:
+            notes.append("artifact reports failure")
+        for key in ("error", "artifact_error"):
+            if gate.get(key):
+                notes.append(gate[key])
+        lines.append(f"  {'PASS' if gate['passed'] else 'FAIL'}  {label:<{label_width}}  {', '.join(notes)}")
+    for label in planned[len(gates):]:
+        lines.append(f"  SKIP  {label:<{label_width}}  not run after the earlier failure")
+    source = report["provenance"]
+    revision = (source.get("source_revision") or "unknown")[:12]
+    lines.append(f"Source: {revision}{' (uncommitted changes)' if source.get('source_dirty') else ''}")
+    if report["mode"] == "real-model":
+        model = source.get("model", {})
+        lines.append(f"Model: {model.get('identity', manifest['model'])}")
+        requested = source.get("requested_host_gpu")
+        gpu = "all visible devices"
+        if requested:
+            gpu = f"index {requested}"
+            # nvidia-smi lists every device in index order: "uuid, name, capability, driver".
+            listed = (source.get("gpu") or "").splitlines()
+            if requested.isdigit() and int(requested) < len(listed):
+                gpu += f" ({listed[int(requested)].split(', ')[1]})"
+        lines.append(f"GPU: {gpu}")
+        lens = report["advisory_evidence"]["oai_lens"]
+        counts = lens.get("probe_counts") or {}
+        advisory = lens["classification"]
+        if counts:
+            advisory += f", {counts.get('passed', 0)}/{counts.get('total', 0)} probes passed"
+        lines.append(f"Advisory oai-lens evidence (separate run): {advisory}")
+    lines.append(f"Report: {output}")
+    return "\n".join(lines)
+
+
 def write_report(mode, manifest, gates, model=None):
     report = {
         "schema_version": 1,
@@ -141,8 +194,9 @@ def write_report(mode, manifest, gates, model=None):
     output = RESULTS / f"acceptance-{mode}-report.json"
     output.write_text(json.dumps(report, indent=2) + "\n")
     if mode == "real-model":
-        shutil.copyfile(output, RESULTS / "acceptance-report.json")
-    print(json.dumps(report, indent=2))
+        output = RESULTS / "acceptance-report.json"
+        shutil.copyfile(RESULTS / f"acceptance-{mode}-report.json", output)
+    print(summary(report, manifest, output))
     return 0 if report["passed"] else 1
 
 

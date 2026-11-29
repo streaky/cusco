@@ -94,6 +94,35 @@ class AcceptanceReportTests(unittest.TestCase):
         self.assertEqual(calls, [["python3", "server/tests/test_protocol_service.py"]])
         self.assertTrue(rows[0]["passed"])
 
+    def test_summary_names_the_failure_skipped_gates_gpu_and_report(self):
+        manifest = {
+            "model": "hf://org/model/file.gguf",
+            "real_model": [{"name": "executor"}, {"name": "mapped"}],
+        }
+        report = {
+            "mode": "real-model",
+            "passed": False,
+            "gates": [
+                {"name": "executor", "passed": True, "duration_ms": 1500, "exit_code": 0},
+                {"name": "mapped", "passed": False, "duration_ms": 250, "exit_code": 0,
+                 "artifact_assertion": False},
+            ],
+            "provenance": {
+                "source_revision": "0123456789abcdef", "source_dirty": True,
+                "requested_host_gpu": "1",
+                "gpu": "GPU-a, Tesla PG500-216, 7.0, 580\nGPU-b, NVIDIA GeForce GTX 1080 Ti, 6.1, 580",
+            },
+            "advisory_evidence": {"oai_lens": {"classification": "not_run"}},
+        }
+        lines = REPORT.summary(report, manifest, "results/acceptance-report.json").splitlines()
+        self.assertIn("Cusco acceptance (real-model): FAILED", lines)
+        self.assertRegex("\n".join(lines), r"PASS  executor .*1\.5s")
+        self.assertRegex("\n".join(lines), r"FAIL  mapped .*artifact reports failure")
+        self.assertRegex("\n".join(lines), r"SKIP  api-smoke .*not run")
+        self.assertIn("Source: 0123456789ab (uncommitted changes)", lines)
+        self.assertIn("GPU: index 1 (NVIDIA GeForce GTX 1080 Ti)", lines)
+        self.assertIn("Report: results/acceptance-report.json", lines)
+
 
 if __name__ == "__main__":
     unittest.main()
