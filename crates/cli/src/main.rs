@@ -49,7 +49,7 @@ enum Command {
         prefix: String,
         #[arg(long, default_value = "Unrelated replacement context")]
         replacement: String,
-        #[arg(long, default_value = "/results/executor-proof.json")]
+        #[arg(long, default_value = "results/executor-proof.json")]
         output: PathBuf,
     },
     MappedProof {
@@ -63,15 +63,15 @@ enum Command {
             default_value = "Mapped execution proves reference-only branch switching"
         )]
         prefix: String,
-        #[arg(long, default_value = "/results/mapped-proof.json")]
+        #[arg(long, default_value = "results/mapped-proof.json")]
         output: PathBuf,
     },
     /// Measure representation publication scaling and exact continuation.
     RepresentationProof {
         model: PathBuf,
-        #[arg(long, default_value = "/work/config/representation-workload.json")]
+        #[arg(long, default_value = "config/representation-workload.json")]
         workload: PathBuf,
-        #[arg(long, default_value = "/results/representation-proof.json")]
+        #[arg(long, default_value = "results/representation-proof.json")]
         output: PathBuf,
         #[arg(long, default_value_t = 4096)]
         context: u32,
@@ -81,9 +81,9 @@ enum Command {
     /// Run the versioned real-model scheduler acceptance workload.
     SchedulerProof {
         model: PathBuf,
-        #[arg(long, default_value = "/work/config/scheduler-workload.json")]
+        #[arg(long, default_value = "config/scheduler-workload.json")]
         workload: PathBuf,
-        #[arg(long, default_value = "/results/scheduler-proof.json")]
+        #[arg(long, default_value = "results/scheduler-proof.json")]
         output: PathBuf,
         #[arg(long, default_value_t = 4096)]
         context: u32,

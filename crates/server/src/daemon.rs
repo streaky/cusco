@@ -186,18 +186,9 @@ mod tests {
     fn configured_file() -> (std::path::PathBuf, String) {
         let root = std::env::temp_dir().join(format!("cusco-daemon-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
-        let mut config = include_str!("../../../config/test.yaml").to_owned();
-        for (from, to) in [
-            ("/data/db/catalog.sqlite", root.join("db/catalog.sqlite")),
-            ("/data/models", root.join("models")),
-            ("/data/spill", root.join("spill")),
-            ("/data/user-models", root.join("user-models")),
-            ("/data/user.yaml", root.join("user.yaml")),
-        ] {
-            config = config.replace(from, &to.display().to_string());
-        }
+        // The test configuration's relative storage paths resolve beside it.
         let path = root.join("config.yaml");
-        fs::write(&path, config).unwrap();
+        fs::write(&path, include_str!("../../../config/test.yaml")).unwrap();
         (root, path.display().to_string())
     }
 

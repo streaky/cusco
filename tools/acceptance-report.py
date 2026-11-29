@@ -7,19 +7,24 @@ import os
 import platform
 import re
 import shutil
-import urllib.request
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-RESULTS = Path(os.environ.get("CUSCO_RESULT_DIR", "/results"))
+RESULTS = Path(os.environ.get("CUSCO_RESULT_DIR", ROOT / "results")).resolve()
 MANIFEST = Path(os.environ.get("CUSCO_ACCEPTANCE_MANIFEST", ROOT / "config/acceptance.json"))
 
 
-def digest(path):
+def checkout_path(path):
+    """Resolve manifest-relative paths against the checkout, not the caller's cwd."""
     path = Path(path)
+    return path if path.is_absolute() else ROOT / path
+
+
+def digest(path):
+    path = checkout_path(path)
     value = hashlib.sha256()
     with path.open("rb") as source:
         for block in iter(lambda: source.read(1024 * 1024), b""):
@@ -53,7 +58,7 @@ def run_gate(name, command, contract=None, artifact=None, workload=None, env=Non
         row["workload"] = digest(workload)
     if artifact and result.returncode == 0:
         try:
-            body = json.loads(Path(artifact).read_text())
+            body = json.loads(checkout_path(artifact).read_text())
             asserted = body.get("passed", body.get("stats", {}).get("failed", 0) == 0)
             row["artifact"] = digest(artifact)
             row["artifact_assertion"] = bool(asserted)
@@ -172,72 +177,31 @@ def model_free(manifest):
             break
     return write_report("model-free", manifest, gates)
 def api_smoke_gate(semantic_workload):
-    for directory in (Path("/data/db"), Path("/data/spill"), Path("/data/user-models"), Path("/data/models")):
-        directory.mkdir(parents=True, exist_ok=True)
-    Path("/data/user.yaml").write_text("models: []\n")
-    env = os.environ.copy()
-    env["CUSCO_BEARER_TOKEN"] = "smoke-report-token"
-    server = subprocess.Popen(
-        ["cusco-service", "--config", "/work/config/test.yaml"],
-        cwd=ROOT,
+    # tools/host-test.sh builds in place, starts the service on a fresh test data
+    # directory, installs the canonical model through the API, then runs the client.
+    env = os.environ | {
+        "CUSCO_RESULT_DIR": str(RESULTS),
+        "CUSCO_SMOKE_OUTPUT": str(RESULTS / "smoke-report.json"),
+        "CUSCO_SEMANTIC_WORKLOAD": str(checkout_path(semantic_workload)),
+    }
+    script = digest(ROOT / "tools/smoke-report.py")
+    row = run_gate(
+        "api-smoke",
+        ["tools/host-test.sh", "python3", "tools/smoke-report.py"],
+        "real-model API, streaming, continuation, compaction, and semantic fidelity",
+        str(RESULTS / "smoke-report.json"),
+        workload=semantic_workload,
         env=env,
     )
-    try:
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            if server.poll() is not None:
-                return {
-                    "name": "api-smoke",
-                    "contract": "real-model API, streaming, continuation, and compaction",
-                    "command": ["python3", "tools/smoke-report.py"],
-                    "duration_ms": 0,
-                    "exit_code": server.returncode,
-                    "passed": False,
-                    "error": "server exited before readiness",
-                }
-            try:
-                request = urllib.request.Request(
-                    "http://127.0.0.1:8080/cusco/v1/status",
-                    headers={"Authorization": "Bearer smoke-report-token"},
-                )
-                with urllib.request.urlopen(request, timeout=2):
-                    break
-            except OSError:
-                time.sleep(1)
-        else:
-            raise RuntimeError("server readiness timed out")
-        smoke_env = env | {
-            "CUSCO_SMOKE_BASE_URL": "http://127.0.0.1:8080",
-            "CUSCO_SMOKE_OUTPUT": str(RESULTS / "smoke-report.json"),
-            "CUSCO_SMOKE_TOKEN": "smoke-report-token",
-            "CUSCO_SEMANTIC_WORKLOAD": semantic_workload,
-        }
-        script = digest(ROOT / "tools/smoke-report.py")
-        row = run_gate(
-            "api-smoke",
-            ["python3", "tools/smoke-report.py"],
-            "real-model API, streaming, continuation, compaction, and semantic fidelity",
-            str(RESULTS / "smoke-report.json"),
-            workload=semantic_workload,
-            env=smoke_env,
-        )
-        return row | {"script": script}
-    finally:
-        server.terminate()
-        try:
-            server.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            server.kill()
-            server.wait()
-
-
+    return row | {"script": script}
 
 
 def real_model(manifest, model):
     gates = []
     for item in manifest["real_model"]:
-        command = [part.format(model=model) for part in item["command"]]
-        gates.append(run_gate(item["name"], command, artifact=item["artifact"], workload=item.get("workload")))
+        command = [part.format(model=model, results=RESULTS) for part in item["command"]]
+        artifact = item["artifact"].format(results=RESULTS)
+        gates.append(run_gate(item["name"], command, artifact=artifact, workload=item.get("workload")))
         if not gates[-1]["passed"]:
             break
     if len(gates) == len(manifest["real_model"]):

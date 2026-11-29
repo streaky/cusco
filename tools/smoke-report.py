@@ -8,9 +8,11 @@ import time
 import urllib.error
 import urllib.request
 from openai import APIStatusError, OpenAI
-BASE = os.environ.get("CUSCO_SMOKE_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
-TOKEN = os.environ.get("CUSCO_SMOKE_TOKEN", "smoke-report-token")
-OUT = Path(os.environ.get("CUSCO_SMOKE_OUTPUT", "/results/smoke-report.json"))
+ROOT = Path(__file__).resolve().parents[1]
+# Defaults match a service started by tools/host-test.sh, which also sets these.
+BASE = os.environ.get("CUSCO_SMOKE_BASE_URL", "http://127.0.0.1:18080").rstrip("/")
+TOKEN = os.environ.get("CUSCO_SMOKE_TOKEN", "host-test-token")
+OUT = Path(os.environ.get("CUSCO_SMOKE_OUTPUT", ROOT / "results/smoke-report.json"))
 MODEL = os.environ.get(
     "CUSCO_SMOKE_MODEL",
     "hf://unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-Q3_K_M.gguf",
@@ -18,7 +20,7 @@ MODEL = os.environ.get(
 SEMANTIC_WORKLOAD = Path(
     os.environ.get(
         "CUSCO_SEMANTIC_WORKLOAD",
-        "/work/config/semantic-compaction-workload.json",
+        ROOT / "config/semantic-compaction-workload.json",
     )
 )
 OPENAI = OpenAI(

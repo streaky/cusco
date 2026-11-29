@@ -18,6 +18,8 @@ results/
 docs/dump/
 data/
 data-dev/
+# Persistent model files shared by tools/host-test.sh runs.
+test-models/
 
 # Project-local external test tools
 .tools/
