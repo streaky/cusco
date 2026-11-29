@@ -1,7 +1,7 @@
 use crate::{
     ContextSlotOccupancy, DeviceResidency, EngineOutput, EngineRequest, Error, ExecutionSession,
     InferenceEngine, PrefillMetrics, QuantumKind, QuantumObservation, SessionStep,
-    TelemetryUnavailable,
+    TelemetryUnavailable, residency::CacheResidency,
 };
 use cusco_context_store::{
     AdapterEpoch, ComponentMask, ContextStore, EvaluatedPrefixId, LogicalContextId, ModelEpoch,
@@ -133,6 +133,7 @@ pub struct MappedEngine {
     profile: ExecutionProfile,
     model_path: String,
     context_capacity: usize,
+    cache_residency: Arc<CacheResidency>,
     state: Arc<Mutex<MappedState>>,
 }
 
@@ -198,6 +199,7 @@ impl MappedEngine {
             spill_capacity,
             publication_interval_tokens,
             None,
+            Arc::new(CacheResidency::default()),
         )
     }
 
@@ -213,6 +215,7 @@ impl MappedEngine {
         spill_capacity: usize,
         publication_interval_tokens: usize,
         device_id: Option<&str>,
+        cache_residency: Arc<CacheResidency>,
     ) -> Result<Arc<Self>, Error> {
         if let Some(path) = &spill_dir {
             reset_spill_directory(path)?;
@@ -236,19 +239,22 @@ impl MappedEngine {
             ));
         }
         let root = executor.active_representation().map_err(state_error)?;
+        let mut physical = PhysicalManager::new(Capacity {
+            device_bytes,
+            host_bytes,
+        });
+        physical.set_device_residency_publisher(cache_residency.publisher());
 
         Ok(Arc::new(Self {
             profile,
             context_capacity: n_ctx as usize,
             model_path,
+            cache_residency,
             state: Arc::new(Mutex::new(MappedState {
                 executor,
                 root,
                 logical: ContextStore::default(),
-                physical: PhysicalManager::new(Capacity {
-                    device_bytes,
-                    host_bytes,
-                }),
+                physical,
                 resident: HashMap::new(),
                 spill_dir,
                 spill_capacity,
@@ -766,22 +772,18 @@ impl InferenceEngine for MappedEngine {
     }
 
     fn device_residency(&self) -> Result<DeviceResidency, TelemetryUnavailable> {
+        Ok(self.cache_residency.snapshot())
+    }
+
+    fn context_slots(&self) -> Result<Option<ContextSlotOccupancy>, TelemetryUnavailable> {
         let state = self.state.try_lock().ok_or(TelemetryUnavailable::Busy)?;
-        let metrics = state.physical.metrics();
-        Ok(DeviceResidency {
-            protected_bytes: metrics.device_protected as u64,
-            warm_bytes: metrics.device_warm as u64,
-            growth_reserved_bytes: metrics.device_growth_reserved as u64,
-            transition_reserved_bytes: metrics.device_transition_reserved as u64,
-            detached_reserved_bytes: metrics.device_detached_transfer_reserved as u64,
-            context_slots: state
-                .executor
-                .context_slots()
-                .map(|slots| ContextSlotOccupancy {
-                    used: u64::from(slots.used),
-                    total: u64::from(slots.total),
-                }),
-        })
+        Ok(state
+            .executor
+            .context_slots()
+            .map(|slots| ContextSlotOccupancy {
+                used: u64::from(slots.used),
+                total: u64::from(slots.total),
+            }))
     }
 }
 
@@ -1116,8 +1118,27 @@ mod tests {
     }
 
     #[test]
-    fn mock_mapped_telemetry_maps_all_manager_bytes_without_native_slots() {
-        let engine = MappedEngine::open("mock://deterministic", 128, 0, 100, 100).unwrap();
+    fn mapped_residency_stays_consistent_while_busy_and_drops_unloaded_contributions() {
+        let totals = Arc::new(CacheResidency::default());
+        let open = || {
+            MappedEngine::open_at_epoch_with_spill_on_device(
+                "mock://deterministic",
+                128,
+                0,
+                100,
+                100,
+                ModelEpoch(1),
+                None,
+                0,
+                DEFAULT_PUBLICATION_INTERVAL_TOKENS,
+                None,
+                Arc::clone(&totals),
+            )
+            .unwrap()
+        };
+        let engine = open();
+        let unloaded = open();
+        unloaded.state.lock().physical.reserve_growth(13).unwrap();
         let mut state = engine.state.lock();
         let physical = &mut state.physical;
         let mut prepare = |id, bytes, tier| {
@@ -1159,21 +1180,39 @@ mod tests {
             engine.accelerator_allocations(),
             Err(TelemetryUnavailable::Busy)
         );
-        assert_eq!(engine.device_residency(), Err(TelemetryUnavailable::Busy));
-        drop(state);
+        assert_eq!(engine.context_slots(), Err(TelemetryUnavailable::Busy));
+        let expected = DeviceResidency {
+            active_bytes: 2,
+            protected_bytes: 2,
+            warm_bytes: 7,
+            growth_reserved_bytes: 24,
+            transition_reserved_bytes: 3,
+            detached_reserved_bytes: 5,
+            context_slots: None,
+        };
+        assert_eq!(engine.device_residency(), Ok(expected));
+        state.physical.unbind(LogicalContextId(1)).unwrap();
+        let released = DeviceResidency {
+            active_bytes: 0,
+            protected_bytes: 0,
+            warm_bytes: 9,
+            ..expected
+        };
+        assert_eq!(engine.device_residency(), Ok(released));
 
-        assert!(engine.accelerator_allocations().unwrap().is_empty());
+        drop(unloaded);
         assert_eq!(
             engine.device_residency(),
             Ok(DeviceResidency {
-                protected_bytes: 2,
-                warm_bytes: 7,
                 growth_reserved_bytes: 11,
-                transition_reserved_bytes: 3,
-                detached_reserved_bytes: 5,
-                context_slots: None,
+                ..released
             }),
         );
+        drop(state);
+        assert!(engine.accelerator_allocations().unwrap().is_empty());
+        assert_eq!(engine.context_slots(), Ok(None));
+        drop(engine);
+        assert_eq!(totals.snapshot(), DeviceResidency::default());
     }
 
     fn test_request(

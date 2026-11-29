@@ -73,7 +73,7 @@
       <h2 id="residency-title">Cache residency</h2>
       <p id="residency-unavailable">Cache residency data is unavailable.</p>
       <div id="residency-details" hidden>
-        <p>Aggregate accounting by Cusco’s cache manager, not a device memory measurement. Protected state can’t be evicted right now; warm state can. Reservations commit headroom for growth, transitions, or transfers still finishing after a transition was aborted.</p>
+        <p>Cusco counts each device-resident cache representation once, even when requests share it. Active bindings are part of protected cache; warm cache can be evicted. These are cache accounting totals, not additional GPU allocations.</p>
         <div id="residency-metrics"></div>
         <h3>Context occupancy</h3>
         <p>Logical positions in active native sequences, not physical KV slots or per-GPU memory. Serialized cache state is not counted.</p>
@@ -272,7 +272,7 @@
         return card;
       }
 
-      function renderResidency(residency, reason) {
+      function renderResidency(residency, reason, slotsReason) {
         const available = residency != null;
         const unavailable = byId('residency-unavailable');
         unavailable.hidden = available;
@@ -280,8 +280,9 @@
         byId('residency-details').hidden = !available;
         if (available) {
           byId('residency-metrics').replaceChildren(memoryMetrics([
-            ['Protected', residency.protected_bytes],
-            ['Warm', residency.warm_bytes],
+            ['Protected cache', residency.protected_bytes],
+            ['Of which active', residency.active_bytes],
+            ['Warm cache', residency.warm_bytes],
             ['Growth reserved', residency.growth_reserved_bytes],
             ['Transition reserved', residency.transition_reserved_bytes],
             ['Detached reserved', residency.detached_reserved_bytes],
@@ -289,7 +290,7 @@
           const slots = residency.context_slots;
           const occupancy = byId('context-occupancy');
           if (!slots || !validCount(slots.used) || !validCount(slots.total) || slots.used > slots.total) {
-            occupancy.textContent = 'Logical context occupancy is unavailable.';
+            occupancy.textContent = unavailableCopy('Logical context occupancy', slotsReason);
           } else {
             occupancy.textContent = `${count.format(slots.used)} of ${count.format(slots.total)} logical context positions used.`;
             if (slots.total > 0) {
@@ -384,10 +385,10 @@
         if (token) headers.Authorization = `Bearer ${token}`;
         const unauthorized = await Promise.all([
           loadSection('/cusco/v1/analytics/gpu-memory', gpuStatus, 'GPU memory', headers, ({
-            devices, residency, allocation_unavailable_reason, residency_unavailable_reason,
+            devices, residency, allocation_unavailable_reason, residency_unavailable_reason, context_slots_unavailable_reason,
           }) => {
             gpuResults.replaceChildren(...devices.map(device => deviceCard(device, allocation_unavailable_reason)));
-            renderResidency(residency, residency_unavailable_reason);
+            renderResidency(residency, residency_unavailable_reason, context_slots_unavailable_reason);
             return devices.length ? 'GPU memory loaded.' : 'No GPU memory data is available. The daemon may be running without GPU devices.';
           }),
           loadSection('/cusco/v1/analytics/cache', cacheStatus, 'cache analytics', headers, ({ models }) => {

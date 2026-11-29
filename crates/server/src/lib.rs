@@ -681,8 +681,13 @@ pub trait InferenceEngine: Send + Sync {
         Err(TelemetryUnavailable::Unsupported)
     }
 
-    /// Samples physical-manager accounting without waiting for an inference quantum.
+    /// Reads published physical-manager bytes without sampling the executor.
     fn device_residency(&self) -> Result<DeviceResidency, TelemetryUnavailable> {
+        Err(TelemetryUnavailable::Unsupported)
+    }
+
+    /// Samples native context position extent and capacity separately from cache bytes.
+    fn context_slots(&self) -> Result<Option<ContextSlotOccupancy>, TelemetryUnavailable> {
         Err(TelemetryUnavailable::Unsupported)
     }
 

@@ -124,6 +124,31 @@ pub struct Metrics {
     pub reference_switches: u64,
 }
 
+/// Logical device residency, distinct from allocator or driver memory usage.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DeviceResidencyBytes {
+    pub device_active: usize,
+    pub device_protected: usize,
+    pub device_warm: usize,
+    pub device_growth_reserved: usize,
+    pub device_transition_reserved: usize,
+    pub device_detached_transfer_reserved: usize,
+}
+
+struct ResidencyPublisher {
+    publish: Box<dyn FnMut(DeviceResidencyBytes) + Send>,
+    last: DeviceResidencyBytes,
+}
+
+impl std::fmt::Debug for ResidencyPublisher {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResidencyPublisher")
+            .field("last", &self.last)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum TraceEvent {
     Registered {
@@ -237,6 +262,7 @@ pub struct PhysicalManager {
     growth: HashMap<GrowthReservationId, GrowthReservation>,
     block_tables: HashMap<LogicalContextId, DeviceBlockTable>,
     metrics: Metrics,
+    residency_publisher: Option<ResidencyPublisher>,
     events: Vec<TraceEvent>,
 }
 
@@ -257,8 +283,99 @@ impl PhysicalManager {
                 host_total: capacity.host_bytes,
                 ..Metrics::default()
             },
+            residency_publisher: None,
             events: Vec::new(),
         }
+    }
+
+    /// Publish the current residency immediately, then only changed snapshots.
+    pub fn set_device_residency_publisher(
+        &mut self,
+        mut publish: Box<dyn FnMut(DeviceResidencyBytes) + Send>,
+    ) {
+        #[cfg(debug_assertions)]
+        self.assert_capacity_metrics();
+        drop(self.residency_publisher.take());
+        let last = Self::device_residency_bytes(&self.metrics);
+        publish(last);
+        self.residency_publisher = Some(ResidencyPublisher { publish, last });
+    }
+
+    fn device_residency_bytes(metrics: &Metrics) -> DeviceResidencyBytes {
+        DeviceResidencyBytes {
+            device_active: metrics.device_active,
+            device_protected: metrics.device_protected,
+            device_warm: metrics.device_warm,
+            device_growth_reserved: metrics.device_growth_reserved,
+            device_transition_reserved: metrics.device_transition_reserved,
+            device_detached_transfer_reserved: metrics.device_detached_transfer_reserved,
+        }
+    }
+
+    fn publish_residency_change(&mut self) {
+        // Check even without a publisher or a changed device snapshot (e.g. host-only changes).
+        #[cfg(debug_assertions)]
+        self.assert_capacity_metrics();
+
+        let Some(publisher) = &mut self.residency_publisher else {
+            return;
+        };
+        let current = Self::device_residency_bytes(&self.metrics);
+        if publisher.last != current {
+            publisher.last = current;
+            (publisher.publish)(current);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_capacity_metrics(&self) {
+        // Derive the expected totals without using the incremental classification or deltas.
+        let mut expected = DeviceResidencyBytes::default();
+        let mut host_used = 0;
+        for rep in self.representations.values() {
+            if rep.host {
+                host_used += rep.bytes;
+            }
+            if rep.device {
+                let refs = rep.references;
+                if refs.active != 0 {
+                    expected.device_active += rep.bytes;
+                }
+                if refs.active != 0 || refs.reservations != 0 || refs.transfers != 0 {
+                    expected.device_protected += rep.bytes;
+                } else {
+                    expected.device_warm += rep.bytes;
+                }
+            }
+        }
+        expected.device_growth_reserved = self.growth.values().map(|entry| entry.bytes).sum();
+        expected.device_transition_reserved = self
+            .transitions
+            .values()
+            .map(|entry| entry.reserved_bytes)
+            .sum();
+        expected.device_detached_transfer_reserved = self
+            .transfers
+            .values()
+            .filter(|entry| entry.detached && !entry.completed)
+            .map(|entry| entry.bytes)
+            .sum();
+
+        debug_assert_eq!(Self::device_residency_bytes(&self.metrics), expected);
+        debug_assert_eq!(self.metrics.host_used, host_used, "host_used");
+        debug_assert_eq!(self.metrics.device_total, self.capacity.device_bytes);
+        debug_assert_eq!(self.metrics.host_total, self.capacity.host_bytes);
+    }
+
+    fn update_representation(
+        &mut self,
+        id: PhysicalRepresentationId,
+        update: impl FnOnce(&mut PhysicalRepresentation),
+    ) {
+        let rep = self.representations.get_mut(&id).unwrap();
+        let before = CapacityClass::of(rep);
+        update(rep);
+        before.update(CapacityClass::of(rep), rep.bytes, &mut self.metrics);
     }
 
     fn id(&mut self) -> u64 {
@@ -315,13 +432,18 @@ impl PhysicalManager {
             Tier::Host => representation.host = true,
             Tier::Storage => representation.storage = true,
         }
+        CapacityClass::default().update(
+            CapacityClass::of(&representation),
+            bytes,
+            &mut self.metrics,
+        );
         self.representations.insert(id, representation);
         self.events.push(TraceEvent::Registered {
             representation: id,
             tier,
             bytes,
         });
-        self.refresh_capacity_metrics();
+        self.publish_residency_change();
         Ok(id)
     }
 
@@ -442,20 +564,7 @@ impl PhysicalManager {
         self.block_tables.get(&context)
     }
     pub fn unbind(&mut self, context: LogicalContextId) -> Result<(), Error> {
-        let binding = self
-            .bindings
-            .remove(&context)
-            .ok_or(Error::BindingNotFound)?;
-        self.block_tables.remove(&context);
-        for representation in binding.representations {
-            self.representations
-                .get_mut(&representation)
-                .unwrap()
-                .references
-                .active -= 1;
-        }
-        self.refresh_capacity_metrics();
-        Ok(())
+        self.release_binding(context)
     }
 
     pub fn release_logical_reference(&mut self, id: PhysicalRepresentationId) -> Result<(), Error> {
@@ -465,9 +574,14 @@ impl PhysicalManager {
             .ok_or(Error::RepresentationNotFound)?;
         representation.references.logical = representation.references.logical.saturating_sub(1);
         if representation.references.logical == 0 && !representation.references.protected() {
+            CapacityClass::of(representation).update(
+                CapacityClass::default(),
+                representation.bytes,
+                &mut self.metrics,
+            );
             self.representations.remove(&id);
         }
-        self.refresh_capacity_metrics();
+        self.publish_residency_change();
         Ok(())
     }
 
@@ -475,15 +589,18 @@ impl PhysicalManager {
         self.ensure_device_capacity(bytes)?;
         let id = GrowthReservationId(self.id());
         self.growth.insert(id, GrowthReservation { bytes });
-        self.refresh_capacity_metrics();
+        self.metrics.device_growth_reserved += bytes;
+        self.publish_residency_change();
         Ok(id)
     }
 
     pub fn release_growth(&mut self, id: GrowthReservationId) -> Result<(), Error> {
-        self.growth
+        let reservation = self
+            .growth
             .remove(&id)
             .ok_or(Error::GrowthReservationNotFound)?;
-        self.refresh_capacity_metrics();
+        self.metrics.device_growth_reserved -= reservation.bytes;
+        self.publish_residency_change();
         Ok(())
     }
 
@@ -534,19 +651,15 @@ impl PhysicalManager {
             let needs_transfer = !self.representations[representation].device
                 && (self.representations[representation].host
                     || self.representations[representation].storage);
-            self.representations
-                .get_mut(representation)
-                .unwrap()
-                .references
-                .reservations += 1;
+            self.update_representation(*representation, |rep| {
+                rep.references.reservations += 1;
+                if needs_transfer {
+                    rep.references.transfers += 1;
+                }
+            });
             if needs_transfer {
                 let bytes = self.representations[representation].bytes;
                 let transfer = TransferId(self.id());
-                self.representations
-                    .get_mut(representation)
-                    .unwrap()
-                    .references
-                    .transfers += 1;
                 self.transfers.insert(
                     transfer,
                     Transfer {
@@ -572,13 +685,14 @@ impl PhysicalManager {
                 class,
             },
         );
+        self.metrics.device_transition_reserved += missing_bytes;
         self.metrics.prepared += 1;
         self.events.push(TraceEvent::Prepared {
             transition: transition_id,
             class,
             reserved_bytes: missing_bytes,
         });
-        self.refresh_capacity_metrics();
+        self.publish_residency_change();
         Ok((transition_id, class, transfer_ids))
     }
     pub fn transition_class(&self, id: PreparedTransitionId) -> Option<TransitionClass> {
@@ -597,10 +711,7 @@ impl PhysicalManager {
             let needs_device = !self.representations[&representation].device;
             if needs_device {
                 self.ensure_device_space(bytes)?;
-                self.representations
-                    .get_mut(&representation)
-                    .unwrap()
-                    .device = true;
+                self.update_representation(representation, |rep| rep.device = true);
                 self.metrics.promotions += 1;
                 self.events.push(TraceEvent::Promoted {
                     representation,
@@ -613,20 +724,17 @@ impl PhysicalManager {
         transfer.completed = true;
         transfer.success = success;
         let detached = transfer.detached;
-        self.representations
-            .get_mut(&representation)
-            .unwrap()
-            .references
-            .transfers -= 1;
+        self.update_representation(representation, |rep| rep.references.transfers -= 1);
         self.events.push(TraceEvent::TransferCompleted {
             transfer: id,
             bytes,
             success,
         });
-        self.refresh_capacity_metrics();
         if detached {
+            self.metrics.device_detached_transfer_reserved -= bytes;
             self.transfers.remove(&id);
         }
+        self.publish_residency_change();
         Ok(())
     }
 
@@ -647,13 +755,10 @@ impl PhysicalManager {
         if !self.representations[&representation].device {
             let bytes = self.representations[&representation].bytes;
             self.ensure_device_space(bytes)?;
-            self.representations
-                .get_mut(&representation)
-                .unwrap()
-                .device = true;
+            self.update_representation(representation, |rep| rep.device = true);
             self.metrics.recomputed += 1;
         }
-        self.refresh_capacity_metrics();
+        self.publish_residency_change();
         Ok(())
     }
 
@@ -692,17 +797,15 @@ impl PhysicalManager {
         }
         if let Some(old) = self.bindings.remove(&transition.context) {
             for representation in old.representations {
-                self.representations
-                    .get_mut(&representation)
-                    .unwrap()
-                    .references
-                    .active -= 1;
+                self.update_representation(representation, |rep| rep.references.active -= 1);
             }
         }
+        let clock = self.clock;
         for representation in &transition.representations {
-            let rep = self.representations.get_mut(representation).unwrap();
-            rep.references.active += 1;
-            rep.last_used = self.clock;
+            self.update_representation(*representation, |rep| {
+                rep.references.active += 1;
+                rep.last_used = clock;
+            });
         }
         let binding = ActiveBindingId(self.id());
         self.bindings.insert(
@@ -721,7 +824,7 @@ impl PhysicalManager {
             transition: id,
             binding,
         });
-        self.refresh_capacity_metrics();
+        self.publish_residency_change();
         Ok(binding)
     }
 
@@ -732,18 +835,14 @@ impl PhysicalManager {
             .ok_or(Error::BindingNotFound)?;
         self.block_tables.remove(&context);
         for representation in binding.representations {
-            self.representations
-                .get_mut(&representation)
-                .expect("binding references a live representation")
-                .references
-                .active -= 1;
+            self.update_representation(representation, |rep| rep.references.active -= 1);
         }
-        self.refresh_capacity_metrics();
+        self.publish_residency_change();
         Ok(())
     }
 
     pub fn abort_transition(&mut self, id: PreparedTransitionId) -> Result<(), Error> {
-        let mut transition = self
+        let transition = self
             .transitions
             .remove(&id)
             .ok_or(Error::TransitionNotFound)?;
@@ -751,24 +850,22 @@ impl PhysicalManager {
             if self.transfers[transfer].completed {
                 self.transfers.remove(transfer);
             } else {
-                self.transfers.get_mut(transfer).unwrap().detached = true;
+                let transfer = self.transfers.get_mut(transfer).unwrap();
+                transfer.detached = true;
+                self.metrics.device_detached_transfer_reserved += transfer.bytes;
             }
         }
-        transition.transfers.clear();
         self.release_transition_refs(&transition);
         self.metrics.aborted += 1;
         self.events.push(TraceEvent::Aborted { transition: id });
-        self.refresh_capacity_metrics();
+        self.publish_residency_change();
         Ok(())
     }
 
     fn release_transition_refs(&mut self, transition: &PreparedTransition) {
+        self.metrics.device_transition_reserved -= transition.reserved_bytes;
         for representation in &transition.representations {
-            self.representations
-                .get_mut(representation)
-                .unwrap()
-                .references
-                .reservations -= 1;
+            self.update_representation(*representation, |rep| rep.references.reservations -= 1);
         }
     }
 
@@ -784,17 +881,19 @@ impl PhysicalManager {
         if !representation.host {
             self.ensure_host_capacity(bytes)?;
         }
-        let representation = self.representations.get_mut(&id).unwrap();
-        representation.host = true;
-        if representation.device {
-            representation.device = false;
+        let was_device = representation.device;
+        self.update_representation(id, |rep| {
+            rep.host = true;
+            rep.device = false;
+        });
+        if was_device {
             self.metrics.demotions += 1;
             self.events.push(TraceEvent::Demoted {
                 representation: id,
                 bytes,
             });
         }
-        self.refresh_capacity_metrics();
+        self.publish_residency_change();
         Ok(())
     }
 
@@ -807,22 +906,30 @@ impl PhysicalManager {
             return Err(Error::Protected);
         }
         let bytes = representation.bytes;
-        let representation = self.representations.get_mut(&id).unwrap();
-        representation.storage = true;
-        representation.host = false;
-        if representation.device {
-            representation.device = false;
+        let was_device = representation.device;
+        self.update_representation(id, |rep| {
+            rep.storage = true;
+            rep.host = false;
+            rep.device = false;
+        });
+        if was_device {
             self.metrics.demotions += 1;
             self.events.push(TraceEvent::Demoted {
                 representation: id,
                 bytes,
             });
         }
-        self.refresh_capacity_metrics();
+        self.publish_residency_change();
         Ok(())
     }
 
     pub fn evict(&mut self, id: PhysicalRepresentationId, tier: Tier) -> Result<(), Error> {
+        self.evict_inner(id, tier)?;
+        self.publish_residency_change();
+        Ok(())
+    }
+
+    fn evict_inner(&mut self, id: PhysicalRepresentationId, tier: Tier) -> Result<(), Error> {
         let representation = self
             .representations
             .get(&id)
@@ -831,20 +938,25 @@ impl PhysicalManager {
             return Err(Error::Protected);
         }
         let bytes = representation.bytes;
-        let representation = self.representations.get_mut(&id).unwrap();
-        match tier {
-            Tier::Device if representation.device => representation.device = false,
-            Tier::Host if representation.host => representation.host = false,
-            Tier::Storage if representation.storage => representation.storage = false,
-            _ => return Ok(()),
+        let present = match tier {
+            Tier::Device => representation.device,
+            Tier::Host => representation.host,
+            Tier::Storage => representation.storage,
+        };
+        if !present {
+            return Ok(());
         }
+        self.update_representation(id, |rep| match tier {
+            Tier::Device => rep.device = false,
+            Tier::Host => rep.host = false,
+            Tier::Storage => rep.storage = false,
+        });
         self.metrics.evictions += 1;
         self.events.push(TraceEvent::Evicted {
             representation: id,
             tier,
             bytes,
         });
-        self.refresh_capacity_metrics();
         Ok(())
     }
 
@@ -891,7 +1003,8 @@ impl PhysicalManager {
 
     fn ensure_host_capacity(&self, additional: usize) -> Result<(), Error> {
         if self
-            .host_used()
+            .metrics
+            .host_used
             .checked_add(additional)
             .is_some_and(|used| used <= self.capacity.host_bytes)
         {
@@ -902,20 +1015,12 @@ impl PhysicalManager {
     }
 
     fn ensure_device_capacity(&mut self, additional_guarded: usize) -> Result<(), Error> {
-        let active = self.active_device_bytes();
-        let reservations: usize = self
-            .growth
-            .values()
-            .map(|reservation| reservation.bytes)
-            .sum::<usize>()
-            + self
-                .transitions
-                .values()
-                .map(|transition| transition.reserved_bytes)
-                .sum::<usize>()
-            + self.detached_transfer_reserved_bytes();
-        let required = active
-            .checked_add(reservations)
+        let required = self
+            .metrics
+            .device_active
+            .checked_add(self.metrics.device_growth_reserved)
+            .and_then(|value| value.checked_add(self.metrics.device_transition_reserved))
+            .and_then(|value| value.checked_add(self.metrics.device_detached_transfer_reserved))
             .and_then(|value| value.checked_add(additional_guarded))
             .ok_or(Error::DeviceCapacity)?;
         if required > self.capacity.device_bytes {
@@ -925,8 +1030,7 @@ impl PhysicalManager {
     }
 
     fn ensure_device_space(&mut self, additional: usize) -> Result<(), Error> {
-        while self
-            .device_used()
+        while (self.metrics.device_protected + self.metrics.device_warm)
             .checked_add(additional)
             .is_none_or(|used| used > self.capacity.device_bytes)
         {
@@ -943,72 +1047,54 @@ impl PhysicalManager {
                         representation.id.0,
                     )
                 })
-                .map(|representation| representation.id)
-                .ok_or(Error::DeviceCapacity)?;
-            self.evict(candidate, Tier::Device)?;
+                .map(|representation| representation.id);
+            let Some(candidate) = candidate else {
+                // Capacity pressure may already have evicted other warm entries.
+                self.publish_residency_change();
+                return Err(Error::DeviceCapacity);
+            };
+            self.evict_inner(candidate, Tier::Device)?;
         }
         Ok(())
     }
+}
 
-    fn device_used(&self) -> usize {
-        self.representations
-            .values()
-            .filter(|representation| representation.device)
-            .map(|representation| representation.bytes)
-            .sum()
+#[derive(Default)]
+struct CapacityClass {
+    active: bool,
+    protected: bool,
+    warm: bool,
+    host: bool,
+}
+
+impl CapacityClass {
+    fn of(rep: &PhysicalRepresentation) -> Self {
+        let protected = rep.references.protected();
+        Self {
+            active: rep.device && rep.references.active != 0,
+            protected: rep.device && protected,
+            warm: rep.device && !protected,
+            host: rep.host,
+        }
     }
 
-    fn active_device_bytes(&self) -> usize {
-        self.representations
-            .values()
-            .filter(|representation| representation.device && representation.references.active != 0)
-            .map(|representation| representation.bytes)
-            .sum()
-    }
-
-    fn detached_transfer_reserved_bytes(&self) -> usize {
-        self.transfers
-            .values()
-            .filter(|transfer| transfer.detached && !transfer.completed)
-            .map(|transfer| transfer.bytes)
-            .sum()
-    }
-
-    fn host_used(&self) -> usize {
-        self.representations
-            .values()
-            .filter(|representation| representation.host)
-            .map(|representation| representation.bytes)
-            .sum()
-    }
-
-    fn refresh_capacity_metrics(&mut self) {
-        let (mut active, mut protected, mut warm) = (0, 0, 0);
-        for representation in self.representations.values().filter(|rep| rep.device) {
-            if representation.references.active != 0 {
-                active += representation.bytes;
-            }
-            if representation.references.protected() {
-                protected += representation.bytes;
-            } else {
-                warm += representation.bytes;
+    fn update(self, after: Self, bytes: usize, metrics: &mut Metrics) {
+        fn update_bytes(total: &mut usize, before: bool, after: bool, bytes: usize) {
+            match (before, after) {
+                (false, true) => *total += bytes,
+                (true, false) => *total -= bytes,
+                _ => {}
             }
         }
-        self.metrics.device_active = active;
-        self.metrics.device_protected = protected;
-        self.metrics.device_warm = warm;
-        self.metrics.device_growth_reserved = self
-            .growth
-            .values()
-            .map(|reservation| reservation.bytes)
-            .sum();
-        self.metrics.device_transition_reserved = self
-            .transitions
-            .values()
-            .map(|transition| transition.reserved_bytes)
-            .sum();
-        self.metrics.device_detached_transfer_reserved = self.detached_transfer_reserved_bytes();
-        self.metrics.host_used = self.host_used();
+        update_bytes(&mut metrics.device_active, self.active, after.active, bytes);
+        update_bytes(
+            &mut metrics.device_protected,
+            self.protected,
+            after.protected,
+            bytes,
+        );
+        update_bytes(&mut metrics.device_warm, self.warm, after.warm, bytes);
+        update_bytes(&mut metrics.host_used, self.host, after.host, bytes);
     }
 }
 
@@ -1046,6 +1132,143 @@ mod tests {
                 .unwrap()
         })
         .collect()
+    }
+
+    #[test]
+    fn residency_publisher_reports_completed_mutations_as_single_snapshots() {
+        use std::sync::{Arc, Mutex};
+
+        let mut manager = PhysicalManager::new(Capacity {
+            device_bytes: 8,
+            host_bytes: 8,
+        });
+        let map = mapping(1);
+        manager
+            .register(map, Component::GlobalKv, 1, 6, Tier::Device, 1)
+            .unwrap();
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&snapshots);
+        manager.set_device_residency_publisher(Box::new(move |bytes| {
+            recorded.lock().unwrap().push(bytes);
+        }));
+        let growth = manager.reserve_growth(4).unwrap();
+        manager.release_growth(growth).unwrap();
+
+        let rep = manager
+            .register(map, Component::GlobalKv, 1, 4, Tier::Host, 1)
+            .unwrap();
+        let prepare = |manager: &mut PhysicalManager| {
+            manager
+                .prepare_transition(
+                    context(1),
+                    1,
+                    map,
+                    1,
+                    ComponentMask::GLOBAL_KV,
+                    &[rep],
+                    false,
+                )
+                .unwrap()
+        };
+        let (transition, _, transfers) = prepare(&mut manager);
+        manager.abort_transition(transition).unwrap();
+        manager.complete_transfer(transfers[0], true).unwrap();
+        let (transition, _, _) = prepare(&mut manager);
+        manager.commit_transition(transition, 1).unwrap();
+        manager.unbind(context(1)).unwrap();
+        manager.release_logical_reference(rep).unwrap();
+        assert_eq!(manager.metrics().host_used, 0);
+
+        let empty = DeviceResidencyBytes::default();
+        let warm = DeviceResidencyBytes {
+            device_warm: 4,
+            ..empty
+        };
+        let protected = DeviceResidencyBytes {
+            device_protected: 4,
+            ..empty
+        };
+        assert_eq!(
+            *snapshots.lock().unwrap(),
+            [
+                DeviceResidencyBytes {
+                    device_warm: 6,
+                    ..empty
+                },
+                DeviceResidencyBytes {
+                    device_growth_reserved: 4,
+                    ..empty
+                },
+                empty,
+                DeviceResidencyBytes {
+                    device_transition_reserved: 4,
+                    ..empty
+                },
+                DeviceResidencyBytes {
+                    device_detached_transfer_reserved: 4,
+                    ..empty
+                },
+                warm,
+                protected,
+                DeviceResidencyBytes {
+                    device_active: 4,
+                    ..protected
+                },
+                warm,
+                empty,
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_growth_publishes_partial_evictions_without_reserving_bytes() {
+        use std::sync::{Arc, Mutex};
+
+        let mut manager = PhysicalManager::new(Capacity {
+            device_bytes: 8,
+            host_bytes: 0,
+        });
+        let map = mapping(1);
+        let protected = manager
+            .register(map, Component::GlobalKv, 1, 6, Tier::Device, 1)
+            .unwrap();
+        let warm = manager
+            .register(mapping(2), Component::GlobalKv, 1, 2, Tier::Device, 1)
+            .unwrap();
+        manager
+            .prepare_transition(
+                context(1),
+                1,
+                map,
+                1,
+                ComponentMask::GLOBAL_KV,
+                &[protected],
+                false,
+            )
+            .unwrap();
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&snapshots);
+        manager.set_device_residency_publisher(Box::new(move |bytes| {
+            recorded.lock().unwrap().push(bytes);
+        }));
+
+        assert_eq!(manager.reserve_growth(4), Err(Error::DeviceCapacity));
+        assert!(!manager.representation(warm).unwrap().device);
+        assert!(manager.representation(protected).unwrap().device);
+        let after = DeviceResidencyBytes {
+            device_protected: 6,
+            ..DeviceResidencyBytes::default()
+        };
+        assert_eq!(
+            *snapshots.lock().unwrap(),
+            [
+                DeviceResidencyBytes {
+                    device_warm: 2,
+                    ..after
+                },
+                after,
+            ]
+        );
     }
 
     #[test]

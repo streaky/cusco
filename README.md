@@ -71,23 +71,31 @@ buffers, compute buffers, other used memory, and free memory. When the
 breakdown is unavailable, the chart shows only device-wide used and free.
 
 **Cache residency** is separate. It shows how much represented state Cusco
-must protect and how much warm state it can evict, plus capacity reserved
-for growth and transfers across resident models. These are manager-accounted
-bytes, not extra VRAM to add to a GPU's bar. Eviction can make space inside a
+must protect (including the subset with active bindings) and how much warm
+state it can evict, plus capacity reserved for growth and transfers. A shared
+representation counts once. Totals follow the lifetime of the cache itself:
+a model being loaded contributes as soon as it owns cache, and a removed
+model still contributes while a draining session holds it. These are
+manager-accounted bytes, not extra VRAM to add to a GPU's bar. Eviction can make space inside a
 context buffer without returning that buffer to the driver.
 Context occupancy shows the active mappings' logical token positions against
 their context capacity. It is not a count of physical KV cells or a per-GPU
 byte measurement. A saved branch is not a second live context buffer.
 
-The daemon does not wait for busy model or residency locks to gather these
-samples. If either complete sample is temporarily unavailable, the dashboard
-prompts you to refresh. The GPU memory API keeps unavailable measurements
-`null` and reports `allocation_unavailable_reason` and
-`residency_unavailable_reason` separately: `busy` for lock contention,
-`unsupported` for an engine without the measurement, `unavailable` if the
-sample could not be obtained for another reason (for example, a native
-query failed), and `null` on success. No GPU devices is a valid empty result.
-Device-wide usage remains independent of these samples.
+The cache manager updates its byte totals when state changes. Refresh reads
+those totals even while a model is running; it does not have to inspect the
+model to find out which bytes are protected or warm. Native context occupancy
+is a separate measurement: `residency.context_slots` can be `null` while the
+cache byte totals are available. Check `context_slots_unavailable_reason`:
+`busy` means retry on refresh, `unsupported` means the engine cannot report
+occupancy, and `unavailable` means no complete sample was obtained. A successful
+occupancy sample has a `null` reason, even when zero positions are in use.
+
+Device-wide memory is still sampled on request. Native allocation and occupancy
+samples cover the models currently in the residency registry, not every live cache.
+An unavailable allocation breakdown is not zero usage. The GPU memory API
+reports `allocation_unavailable_reason` and `residency_unavailable_reason`
+separately; an engine without cache accounting reports `unsupported`.
 
 Cache counters cover completed generations since this daemon started, grouped by model and
 revision. **Token reuse** is total cached input tokens divided by total input

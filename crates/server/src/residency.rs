@@ -11,6 +11,7 @@ use crate::{
 };
 use cusco_context_store::ModelEpoch;
 use cusco_executor::{ABI_VERSION, AcceleratorMemory, OperatingPoint};
+use cusco_physical_manager::DeviceResidencyBytes;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use placement::{Placement, Reservation, physical_pci_id};
 use serde::Serialize;
@@ -70,14 +71,82 @@ pub struct ResidencyMetrics {
 }
 
 /// Manager-accounted device residency and reservations, not backend allocations.
+///
+/// Daemon totals follow the lifetime of the underlying cache, not the model inventory.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct DeviceResidency {
+    pub active_bytes: u64,
     pub protected_bytes: u64,
     pub warm_bytes: u64,
     pub growth_reserved_bytes: u64,
     pub transition_reserved_bytes: u64,
     pub detached_reserved_bytes: u64,
     pub context_slots: Option<ContextSlotOccupancy>,
+}
+
+/// Daemon-wide sum of the live physical managers' last published snapshots.
+/// A manager contributes from its first publication through its final drop:
+/// this includes loads before admission and caches still held after entry removal.
+/// Allocation and slot telemetry instead samples the current resident entries.
+#[derive(Default)]
+pub(crate) struct CacheResidency(Mutex<[u128; 6]>);
+
+impl CacheResidency {
+    pub(crate) fn snapshot(&self) -> DeviceResidency {
+        let [active, protected, warm, growth, transition, detached] = self
+            .0
+            .lock()
+            .map(|bytes| bytes.min(u128::from(u64::MAX)) as u64);
+        DeviceResidency {
+            active_bytes: active,
+            protected_bytes: protected,
+            warm_bytes: warm,
+            growth_reserved_bytes: growth,
+            transition_reserved_bytes: transition,
+            detached_reserved_bytes: detached,
+            context_slots: None,
+        }
+    }
+
+    pub(crate) fn publisher(self: &Arc<Self>) -> Box<dyn FnMut(DeviceResidencyBytes) + Send> {
+        let mut contribution = CacheContribution {
+            totals: Arc::clone(self),
+            previous: [0; 6],
+        };
+        Box::new(move |bytes| {
+            contribution.replace([
+                bytes.device_active as u128,
+                bytes.device_protected as u128,
+                bytes.device_warm as u128,
+                bytes.device_growth_reserved as u128,
+                bytes.device_transition_reserved as u128,
+                bytes.device_detached_transfer_reserved as u128,
+            ]);
+        })
+    }
+}
+
+struct CacheContribution {
+    totals: Arc<CacheResidency>,
+    previous: [u128; 6],
+}
+
+impl CacheContribution {
+    fn replace(&mut self, next: [u128; 6]) {
+        if self.previous != next {
+            let mut totals = self.totals.0.lock();
+            for ((total, previous), next) in totals.iter_mut().zip(self.previous).zip(next) {
+                *total = *total - previous + next;
+            }
+            self.previous = next;
+        }
+    }
+}
+
+impl Drop for CacheContribution {
+    fn drop(&mut self) {
+        self.replace([0; 6]);
+    }
 }
 
 /// Logical context position extent and capacity, not physical KV cell usage.
@@ -130,6 +199,7 @@ trait ModelLoader: Send + Sync {
 
 struct NativeLoader {
     spill_dir: PathBuf,
+    cache_residency: Arc<CacheResidency>,
 }
 
 impl NativeLoader {
@@ -154,6 +224,7 @@ impl NativeLoader {
                 .map_err(|_| Error::State("context reserve exceeds address space".into()))?,
             config.publication_interval_tokens,
             device_id,
+            Arc::clone(&self.cache_residency),
         )?;
         let mut point = engine.operating_point();
         point.model_bytes = model.size_bytes;
@@ -269,6 +340,7 @@ pub struct ResidentEngine {
     config: ResidencyConfig,
     policy: Option<GpuPolicy>,
     state: Arc<Mutex<ResidencyState>>,
+    cache_residency: Arc<CacheResidency>,
     /// Signalled whenever a policy load of some model epoch finishes.
     load_finished: Condvar,
     loader: Arc<dyn ModelLoader>,
@@ -294,26 +366,36 @@ impl ResidentEngine {
     ) -> Result<Arc<Self>, Error> {
         let spill_dir = spill_dir.as_ref().to_owned();
         fs::create_dir_all(&spill_dir).map_err(super::state_err)?;
+        Self::new(config, policy, |cache_residency| {
+            Arc::new(NativeLoader {
+                spill_dir,
+                cache_residency,
+            })
+        })
+    }
+
+    fn new(
+        config: ResidencyConfig,
+        policy: Option<GpuPolicy>,
+        make_loader: impl FnOnce(Arc<CacheResidency>) -> Arc<dyn ModelLoader>,
+    ) -> Result<Arc<Self>, Error> {
+        let config = config.validate()?;
+        let cache_residency = Arc::new(CacheResidency::default());
+        let loader = make_loader(Arc::clone(&cache_residency));
         Ok(Arc::new(Self {
-            config: config.validate()?,
+            config,
             policy,
             state: Arc::new(Mutex::new(ResidencyState::default())),
             load_finished: Condvar::new(),
-            loader: Arc::new(NativeLoader { spill_dir }),
+            loader,
+            cache_residency,
             catalog: Mutex::new(None),
         }))
     }
 
     #[cfg(test)]
     fn with_loader(config: ResidencyConfig, loader: Arc<dyn ModelLoader>) -> Arc<Self> {
-        Arc::new(Self {
-            config: config.validate().unwrap(),
-            policy: None,
-            state: Arc::new(Mutex::new(ResidencyState::default())),
-            load_finished: Condvar::new(),
-            loader,
-            catalog: Mutex::new(None),
-        })
+        Self::new(config, None, |_| loader).unwrap()
     }
 
     fn telemetry_entries(&self) -> Result<Vec<Arc<ResidentModel>>, TelemetryUnavailable> {
@@ -1063,35 +1145,21 @@ impl InferenceEngine for ResidentEngine {
     }
 
     fn device_residency(&self) -> Result<DeviceResidency, TelemetryUnavailable> {
+        Ok(self.cache_residency.snapshot())
+    }
+
+    fn context_slots(&self) -> Result<Option<ContextSlotOccupancy>, TelemetryUnavailable> {
         let entries = self.telemetry_entries()?;
-        let mut aggregate = DeviceResidency {
-            context_slots: (!entries.is_empty()).then_some(ContextSlotOccupancy::default()),
-            ..DeviceResidency::default()
-        };
+        let mut aggregate = (!entries.is_empty()).then_some(ContextSlotOccupancy::default());
         for entry in entries {
-            let sample = entry.engine.device_residency()?;
-            aggregate.protected_bytes = aggregate
-                .protected_bytes
-                .saturating_add(sample.protected_bytes);
-            aggregate.warm_bytes = aggregate.warm_bytes.saturating_add(sample.warm_bytes);
-            aggregate.growth_reserved_bytes = aggregate
-                .growth_reserved_bytes
-                .saturating_add(sample.growth_reserved_bytes);
-            aggregate.transition_reserved_bytes = aggregate
-                .transition_reserved_bytes
-                .saturating_add(sample.transition_reserved_bytes);
-            aggregate.detached_reserved_bytes = aggregate
-                .detached_reserved_bytes
-                .saturating_add(sample.detached_reserved_bytes);
+            let slots = entry.engine.context_slots()?;
             // A missing executor sample makes occupancy unavailable, not zero.
-            aggregate.context_slots =
-                aggregate
-                    .context_slots
-                    .zip(sample.context_slots)
-                    .map(|(sum, slots)| ContextSlotOccupancy {
-                        used: sum.used.saturating_add(slots.used),
-                        total: sum.total.saturating_add(slots.total),
-                    });
+            aggregate = aggregate
+                .zip(slots)
+                .map(|(sum, slots)| ContextSlotOccupancy {
+                    used: sum.used.saturating_add(slots.used),
+                    total: sum.total.saturating_add(slots.total),
+                });
         }
         Ok(aggregate)
     }
@@ -1294,16 +1362,80 @@ mod tests {
         assert!(engine.accelerator_allocations().unwrap().is_empty());
     }
 
+    struct PublishingLoader(Arc<CacheResidency>);
+
+    struct PublishingEngine {
+        // Like the mapped physical manager, the cache owner keeps the publisher alive.
+        _publisher: Mutex<Box<dyn FnMut(DeviceResidencyBytes) + Send>>,
+    }
+
+    impl InferenceEngine for PublishingEngine {
+        fn start_session(
+            &self,
+            request: EngineRequest,
+        ) -> Result<Box<dyn ExecutionSession>, Error> {
+            DeterministicEngine.start_session(request)
+        }
+    }
+
+    impl ModelLoader for PublishingLoader {
+        fn load(
+            &self,
+            model: &ModelRecord,
+            _config: ResidencyConfig,
+        ) -> Result<(Arc<dyn InferenceEngine>, OperatingPoint), Error> {
+            let mut publisher = self.0.publisher();
+            let bytes = usize::try_from(model.epoch).unwrap();
+            publisher(DeviceResidencyBytes {
+                device_active: bytes,
+                device_protected: bytes * 2,
+                device_warm: bytes * 4,
+                device_growth_reserved: bytes * 8,
+                device_transition_reserved: bytes * 16,
+                device_detached_transfer_reserved: bytes * 32,
+            });
+            Ok((
+                Arc::new(PublishingEngine {
+                    _publisher: Mutex::new(publisher),
+                }),
+                point(model.size_bytes),
+            ))
+        }
+    }
+
     #[test]
-    fn device_residency_distinguishes_empty_residency_from_contention() {
-        let engine = ResidentEngine::with_loader(
-            config(1_000),
-            Arc::new(FreeMemoryLoader { free_bytes: 800 }),
-        );
+    fn published_residency_follows_cache_lifetime_without_locking_entries() {
+        let engine = ResidentEngine::new(config(1_000), None, |totals| {
+            Arc::new(PublishingLoader(totals))
+        })
+        .unwrap();
+        let first = model("first", "one", 2, 10);
+        let second = model("second", "two", 5, 10);
+        let sample = |bytes| DeviceResidency {
+            active_bytes: bytes,
+            protected_bytes: bytes * 2,
+            warm_bytes: bytes * 4,
+            growth_reserved_bytes: bytes * 8,
+            transition_reserved_bytes: bytes * 16,
+            detached_reserved_bytes: bytes * 32,
+            context_slots: None,
+        };
+
         assert_eq!(engine.device_residency(), Ok(DeviceResidency::default()));
+        let retained = engine.load(&first, None).unwrap();
+        engine.prepare_model(&second).unwrap();
         let guard = engine.state.lock();
-        assert_eq!(engine.device_residency(), Err(TelemetryUnavailable::Busy));
+        assert_eq!(engine.device_residency(), Ok(sample(7)));
+        assert_eq!(engine.context_slots(), Err(TelemetryUnavailable::Busy));
         drop(guard);
+
+        engine.retire_model(&second.id, second.epoch);
+        assert_eq!(engine.device_residency(), Ok(sample(2)));
+        engine.retire_model(&first.id, first.epoch);
+        // A caller can still hold an entry after it stops appearing in the inventory.
+        assert!(engine.status().is_empty());
+        assert_eq!(engine.device_residency(), Ok(sample(2)));
+        drop(retained);
         assert_eq!(engine.device_residency(), Ok(DeviceResidency::default()));
     }
 
@@ -1333,21 +1465,15 @@ mod tests {
             }])
         }
 
-        fn device_residency(&self) -> Result<DeviceResidency, TelemetryUnavailable> {
+        fn context_slots(&self) -> Result<Option<ContextSlotOccupancy>, TelemetryUnavailable> {
             let _guard = self.busy.try_lock().ok_or(TelemetryUnavailable::Busy)?;
-            Ok(DeviceResidency {
-                protected_bytes: self.bytes,
-                warm_bytes: self.bytes * 2,
-                growth_reserved_bytes: self.bytes * 3,
-                transition_reserved_bytes: self.bytes * 4,
-                detached_reserved_bytes: self.bytes * 5,
-                context_slots: self.occupancy.load(Ordering::Acquire).then_some(
-                    ContextSlotOccupancy {
-                        used: self.bytes,
-                        total: self.bytes * 10,
-                    },
-                ),
-            })
+            Ok(self
+                .occupancy
+                .load(Ordering::Acquire)
+                .then_some(ContextSlotOccupancy {
+                    used: self.bytes,
+                    total: self.bytes * 10,
+                }))
         }
     }
 
@@ -1412,34 +1538,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("same-gpu", 2, 4, 6), ("same-gpu", 5, 10, 15)],
         );
-        let summed = DeviceResidency {
-            protected_bytes: 7,
-            warm_bytes: 14,
-            growth_reserved_bytes: 21,
-            transition_reserved_bytes: 28,
-            detached_reserved_bytes: 35,
-            context_slots: Some(ContextSlotOccupancy { used: 7, total: 70 }),
-        };
-        assert_eq!(engine.device_residency(), Ok(summed));
-        fixtures[1].occupancy.store(false, Ordering::Release);
         assert_eq!(
-            engine.device_residency(),
-            Ok(DeviceResidency {
-                context_slots: None,
-                ..summed
-            }),
+            engine.context_slots(),
+            Ok(Some(ContextSlotOccupancy { used: 7, total: 70 })),
         );
+        fixtures[1].occupancy.store(false, Ordering::Release);
+        assert_eq!(engine.context_slots(), Ok(None));
 
         let busy = fixtures[1].busy.lock();
         assert_eq!(
             engine.accelerator_allocations(),
             Err(TelemetryUnavailable::Busy)
         );
-        assert_eq!(engine.device_residency(), Err(TelemetryUnavailable::Busy));
+        assert_eq!(engine.context_slots(), Err(TelemetryUnavailable::Busy));
         drop(busy);
         drop(draining);
         assert_eq!(engine.accelerator_allocations().unwrap().len(), 1);
-        assert_eq!(engine.device_residency().unwrap().protected_bytes, 2);
+        assert_eq!(
+            engine.context_slots(),
+            Ok(Some(ContextSlotOccupancy { used: 2, total: 20 })),
+        );
     }
 
     #[test]
