@@ -36,7 +36,7 @@ pub(super) struct Reservation {
 
 /// Physical PCI address of a backend device ID, without CUDA's `-vN`
 /// virtual-device suffix. Other backend IDs are not PCI addresses.
-pub(super) fn physical_pci_id(device_id: &str) -> Option<&str> {
+pub(crate) fn physical_pci_id(device_id: &str) -> Option<&str> {
     let pci = match device_id.split_once("-v") {
         Some((pci, index))
             if !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()) =>

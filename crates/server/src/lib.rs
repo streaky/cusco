@@ -674,6 +674,11 @@ pub trait InferenceEngine: Send + Sync {
         None
     }
 
+    #[doc(hidden)]
+    fn sizing_snapshot(&self) -> Result<management::SizingSnapshot, TelemetryUnavailable> {
+        Err(TelemetryUnavailable::Unsupported)
+    }
+
     /// Samples actual accelerator allocations without waiting for an inference quantum.
     fn accelerator_allocations(
         &self,
@@ -1922,12 +1927,7 @@ mod tests {
 
         assert_eq!(
             server.effective_stop_sequences(&request).unwrap(),
-            vec![
-                "custom",
-                "<end_of_turn>",
-                "</end_of_turn>",
-                "</start_of_turn>",
-            ]
+            vec!["custom", "<turn|>", "<eos>", "<|tool_response>"]
         );
         fs::remove_dir_all(directory).unwrap();
     }
@@ -2236,17 +2236,13 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(
-            prompt.contains(
-                "You must call the `lookup` function.<end_of_turn>\n<start_of_turn>model\n"
-            )
-        );
+        assert!(prompt.contains("You must call the `lookup` function.<turn|>\n<|turn>model\n"));
         assert!(!prompt.ends_with("function."));
     }
     #[test]
     fn responses_tool_result_instructions_prevent_duplicate_calls() {
-        let mut prompt = "<start_of_turn>user\nTool result for call_1: blue<end_of_turn>\n\
-             <start_of_turn>model\n"
+        let mut prompt = "<|turn>user\nTool result for call_1: blue<turn|>\n\
+             <|turn>model\n"
             .to_string();
         append_tool_instructions(
             "gemma4",
@@ -2264,11 +2260,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(
-            prompt.contains(
-                "Use it to answer the user; do not repeat a completed call.<end_of_turn>"
-            )
-        );
+        assert!(prompt.contains("Use it to answer the user; do not repeat a completed call.<turn|>"));
     }
 
     #[test]
@@ -3032,9 +3024,9 @@ mod tests {
         let (server, directory) = setup();
         let source = server
             .import_context(vec![
-                "<start_of_turn>system".into(),
+                "<|turn>system".into(),
                 "policy".into(),
-                "<start_of_turn>user".into(),
+                "<|turn>user".into(),
                 "older question".into(),
             ])
             .unwrap();
@@ -3071,9 +3063,9 @@ mod tests {
         let (server, directory) = setup();
         let source = server
             .import_context(vec![
-                "<start_of_turn>system".into(),
+                "<|turn>system".into(),
                 "policy".into(),
-                "<start_of_turn>user".into(),
+                "<|turn>user".into(),
                 "older question".into(),
             ])
             .unwrap();
@@ -3114,13 +3106,13 @@ mod tests {
             .unwrap();
         let source = server
             .import_context(vec![
-                "<start_of_turn>system".into(),
+                "<|turn>system".into(),
                 "policy".into(),
-                "<start_of_turn>user".into(),
+                "<|turn>user".into(),
                 "older question".into(),
-                "<start_of_turn>assistant".into(),
+                "<|turn>model".into(),
                 "older answer".into(),
-                "<start_of_turn>user".into(),
+                "<|turn>user".into(),
                 "discard me".into(),
             ])
             .unwrap();
@@ -3162,13 +3154,13 @@ mod tests {
             .unwrap();
         let source = server
             .import_context(vec![
-                "<start_of_turn>system".into(),
+                "<|turn>system".into(),
                 "policy".into(),
-                "<start_of_turn>user".into(),
+                "<|turn>user".into(),
                 "older question".into(),
-                "<start_of_turn>assistant".into(),
+                "<|turn>model".into(),
                 "older answer".into(),
-                "<start_of_turn>user".into(),
+                "<|turn>user".into(),
                 "discard me".into(),
             ])
             .unwrap();

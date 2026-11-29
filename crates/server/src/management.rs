@@ -9,6 +9,9 @@ use serde::Serialize;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 
+mod sizing;
+pub use sizing::{SizingAdvice, SizingSnapshot};
+
 fn outcome<T>(result: Result<T, Error>) -> DomainOutcome<T> {
     match result {
         Ok(value) => DomainOutcome {
@@ -164,6 +167,9 @@ impl Management {
             })
             .collect();
         CacheAnalytics { models }
+    }
+    pub fn sizing(&self) -> SizingAdvice {
+        sizing::sample(self.server.engine.as_ref())
     }
     pub fn model(&self, name: &str) -> DomainOutcome<ModelRecord> {
         outcome(self.server.model(name))

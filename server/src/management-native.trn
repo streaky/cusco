@@ -135,3 +135,9 @@ function management-gpu-memory-document document-value throws throwable; backend
         let raw = terrane_document_support::serialize_document(&backend.gpu_memory());
         DocumentResult::terrane_construct(raw.failed, raw.message.clone(), raw.path.clone(), raw.expected.clone(), raw)
     return require-domain-document; result
+
+function management-sizing-document document-value throws throwable; backend ref native-management
+    result document-result = rust
+        let raw = terrane_document_support::serialize_document(&backend.sizing());
+        DocumentResult::terrane_construct(raw.failed, raw.message.clone(), raw.path.clone(), raw.expected.clone(), raw)
+    return require-domain-document; result

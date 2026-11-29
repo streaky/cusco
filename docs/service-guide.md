@@ -164,7 +164,7 @@ reporting, or artifact failure is a blocking harness failure.
 
 Interpret advisory failures by supported contract, not just their total. File
 uploads/search, shell/container tools, encrypted reasoning replay,
-`parallel_tool_calls` and `prompt_cache_key` are not accepted capabilities.
+`parallel_tool_calls` and `prompt_cache_retention` are not accepted capabilities.
 Requests containing unsupported fields fail before inference; a failed cache
 probe with such a field does not measure cache behavior. Vision projection is
 unavailable at the native executor boundary. Deterministic fixture output is
@@ -173,6 +173,19 @@ Function parameter declarations are checked as Draft 2020-12 JSON Schemas;
 valid declarations are not restricted to the structured-generation grammar
 subset. Reclassify real-model probe output separately before claiming broader
 compatibility, without relaxing the pinned expectations.
+
+For Gemma 4 text conversations, Cusco renders system and user turns separately
+and opens a `model` turn for generation. It uses the `<|turn>` and `<turn|>`
+delimiters from the supported GGUF's chat template; the tokenizer supplies BOS.
+This is a family-specific renderer, not an interpreter for arbitrary GGUF templates.
+
+Chat Completions and Responses accept `prompt_cache_key` as an optional string
+(`null` is equivalent to omission). Responses echo the key in the response,
+including streamed response objects and retrieval of stored responses. The key
+is a routing hint: Cusco has one worker and one local cache, so there is nowhere
+else to route the request. Reuse depends on matching token prefixes, not on
+matching keys. Providing or changing a key does not change inference or
+guarantee a cache hit.
 
 ## Run the representation measurement proof
 
@@ -382,6 +395,14 @@ For model-free protocol regressions against the same Terrane controllers, run
 a feature-gated deterministic Rust engine; it is not the production engine.
 The driver stages the fixture with the production controller sources under
 `server/.trn/protocol-fixture`; it does not maintain a second route implementation.
+To run just the cache-key and unsupported-field regressions:
+
+```sh
+python3 server/tests/test_protocol_service.py -v -k prompt_cache_key -k unknown_fields
+```
+
+Pass an existing fixture executable as the first argument to skip rebuilding.
+
 Small temporary copies are acceptable when they keep Terrane straightforward.
 Typed Serde and canonical socket-address formatting still need native bridges.
 The anonymous-listener policy uses the projected address's loopback predicate.

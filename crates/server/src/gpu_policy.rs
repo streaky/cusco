@@ -313,7 +313,7 @@ fn matches_pattern(pattern: &str, value: &str) -> bool {
     true
 }
 
-fn parse_pci_id(value: &str) -> Option<(u32, u8, u8, u8)> {
+pub(crate) fn parse_pci_id(value: &str) -> Option<(u32, u8, u8, u8)> {
     let (domain, remainder) = value.split_once(':')?;
     let (bus, remainder) = remainder.split_once(':')?;
     let (device, function) = remainder.split_once('.')?;

@@ -488,6 +488,13 @@ class ProtocolServiceTests(unittest.TestCase):
         self.assertEqual(self.request("GET", route, authenticated=False)[0], 401)
         gpu = "/cusco/v1/analytics/gpu-memory"
         self.assertEqual(self.request("GET", gpu, authenticated=False)[0], 401)
+        sizing = "/cusco/v1/analytics/sizing"
+        self.assertEqual(self.request("GET", sizing, authenticated=False)[0], 401)
+        status, headers, report = self.json_request("GET", sizing)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("cache-control"), "no-store")
+        self.assertEqual(report["models"], [])
+        self.assertFalse(any(item["yaml"] for item in report["recommendations"]))
         gpu_status, headers, snapshot = self.json_request("GET", gpu)
         self.assertEqual(gpu_status, 200)
         self.assertEqual(headers.get("cache-control"), "no-store")
@@ -581,7 +588,7 @@ class ProtocolServiceTests(unittest.TestCase):
         self.start()
         from openai import BadRequestError
         client = self.openai()
-        for name in ("prompt_cache_key", "parallel_tool_calls"):
+        for name in ("parallel_tool_calls", "prompt_cache_retention"):
             with self.subTest(field=name), self.assertRaises(BadRequestError) as caught:
                 client.responses.create(
                     model="m", input="hello", extra_body={name: True},
@@ -593,6 +600,72 @@ class ProtocolServiceTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(failure["error"]["code"], "invalid_request")
         self.assertIn("expected an object", failure["error"]["message"])
+
+    def test_prompt_cache_key_validation(self):
+        self.start()
+        for path, body in (
+            ("/openai/v1/chat/completions", {
+                "model": "m", "messages": [{"role": "user", "content": "hello"}],
+                "max_completion_tokens": 1,
+            }),
+            ("/openai/v1/responses", {
+                "model": "m", "input": "hello", "max_output_tokens": 1,
+            }),
+        ):
+            for key in (True, 7, [], {}):
+                with self.subTest(path=path, key=key):
+                    status, _, payload = self.json_request(
+                        "POST", path, {**body, "prompt_cache_key": key},
+                    )
+                    self.assertEqual(status, 400, payload)
+                    self.assertEqual(payload["error"]["code"], "invalid_request")
+                    self.assertIn("prompt_cache_key", payload["error"]["message"])
+                    self.assertNotIn("unknown field", payload["error"]["message"])
+            status, _, payload = self.json_request(
+                "POST", path, {**body, "prompt_cache_key": None},
+            )
+            self.assertEqual(status, 200, payload)
+
+    def test_prompt_cache_key_chat_sdk_usage(self):
+        self.start()
+        client = self.openai()
+        request = {
+            "model": "m", "messages": [{"role": "user", "content": "one two three"}],
+            "max_completion_tokens": 2,
+        }
+        baseline = client.chat.completions.create(**request)
+        keyed = client.chat.completions.create(**request, prompt_cache_key="chat-route")
+        self.assertEqual(keyed.choices[0].message.content, baseline.choices[0].message.content)
+        self.assertGreater(keyed.usage.total_tokens, 0)
+        self.assertEqual(keyed.usage.prompt_tokens, baseline.usage.prompt_tokens)
+        self.assertEqual(keyed.usage.prompt_tokens_details.cached_tokens, 0)
+
+        chunks = list(client.chat.completions.create(
+            **request, prompt_cache_key="other-chat-route", stream=True,
+            stream_options={"include_usage": True},
+        ))
+        self.assertEqual(
+            "".join(choice.delta.content or "" for chunk in chunks
+                    for choice in chunk.choices if choice.delta),
+            keyed.choices[0].message.content,
+        )
+        self.assertEqual(chunks[-1].usage.total_tokens, keyed.usage.total_tokens)
+        self.assertEqual(chunks[-1].usage.prompt_tokens_details.cached_tokens, 0)
+
+    def test_prompt_cache_key_responses_echo(self):
+        self.start()
+        client = self.openai()
+        request = {"model": "m", "input": "short answer", "max_output_tokens": 16}
+        self.assertIsNone(client.responses.create(**request).prompt_cache_key)
+        key = "responses-route"
+        response = client.responses.create(**request, prompt_cache_key=key, store=True)
+        self.assertEqual(response.prompt_cache_key, key)
+        self.assertEqual(client.responses.retrieve(response.id).prompt_cache_key, key)
+        with client.responses.stream(**request, prompt_cache_key=key) as stream:
+            for event in stream:
+                if event.type in ("response.created", "response.completed"):
+                    self.assertEqual(event.response.prompt_cache_key, key)
+            self.assertEqual(stream.get_final_response().prompt_cache_key, key)
 
     def test_completion_chat_defaults_validation_and_service_tier(self):
         self.start()

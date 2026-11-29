@@ -1,5 +1,9 @@
 use crate::Error;
 
+const GEMMA_TURN_START: &str = "<|turn>";
+const GEMMA_TURN_END: &str = "<turn|>\n";
+const GEMMA_GENERATION_PROMPT: &str = "<|turn>model\n";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Message {
     pub role: String,
@@ -24,8 +28,18 @@ pub(crate) fn append_rendered(
     }
     match family {
         "gemma4" => {
-            const GENERATION_PROMPT: &str = "<start_of_turn>model\n";
-            remove_generation_prompt(prompt, GENERATION_PROMPT, "Gemma")?;
+            remove_generation_prompt(prompt, GEMMA_GENERATION_PROMPT, "Gemma")?;
+            let continuation = if let Some(content) =
+                continuation.strip_prefix(GEMMA_GENERATION_PROMPT)
+                && prompt
+                    .rsplit_once(GEMMA_TURN_START)
+                    .is_some_and(|(_, turn)| turn.starts_with("model\n"))
+            {
+                // The fixture omits the opening marker for consecutive assistant messages.
+                content
+            } else {
+                continuation
+            };
             prompt.push_str(continuation);
             Ok(())
         }
@@ -46,11 +60,10 @@ pub(crate) fn append_assistant_content(
 ) -> Result<(), Error> {
     match family {
         "gemma4" => {
-            const GENERATION_PROMPT: &str = "<start_of_turn>model\n";
-            require_generation_prompt(prompt, GENERATION_PROMPT, "Gemma")?;
-            prompt.push_str(content);
-            prompt.push_str("<end_of_turn>\n");
-            prompt.push_str(GENERATION_PROMPT);
+            require_generation_prompt(prompt, GEMMA_GENERATION_PROMPT, "Gemma")?;
+            push_gemma_assistant_content(prompt, content);
+            prompt.push_str(GEMMA_TURN_END);
+            prompt.push_str(GEMMA_GENERATION_PROMPT);
             Ok(())
         }
         "qwen35moe" => {
@@ -70,12 +83,15 @@ pub(crate) fn insert_generation_instructions(
     prompt: &mut String,
     instructions: &str,
 ) -> Result<(), Error> {
-    let suffix = match family {
-        "gemma4" => "<end_of_turn>\n<start_of_turn>model\n",
-        "qwen35moe" => "<|im_end|>\n<|im_start|>assistant\n",
+    let position = match family {
+        "gemma4" => prompt
+            .strip_suffix(GEMMA_GENERATION_PROMPT)
+            .and_then(|history| history.strip_suffix(GEMMA_TURN_END))
+            .map(str::len),
+        "qwen35moe" => prompt.rfind("<|im_end|>\n<|im_start|>assistant\n"),
         _ => return Err(unsupported_template(family)),
     };
-    let Some(position) = prompt.rfind(suffix) else {
+    let Some(position) = position else {
         return Err(Error::State(format!(
             "rendered conversation for model family {family} lacks its generation suffix"
         )));
@@ -85,7 +101,7 @@ pub(crate) fn insert_generation_instructions(
 }
 pub(crate) fn terminal_markers(family: &str) -> &'static [&'static str] {
     match family {
-        "gemma4" => &["<end_of_turn>", "</end_of_turn>", "</start_of_turn>"],
+        "gemma4" => &["<turn|>", "<eos>", "<|tool_response>"],
         "qwen35moe" => &["<|im_end|>", "<|endoftext|>"],
         _ => &[],
     }
@@ -121,54 +137,60 @@ fn remove_generation_prompt(
     Ok(())
 }
 
-fn gemma4(mut messages: Vec<Message>) -> Result<String, Error> {
+fn gemma4(messages: Vec<Message>) -> Result<String, Error> {
     if messages.is_empty() {
         return Err(Error::BadRequest("messages must not be empty".into()));
     }
 
-    let system = if messages
-        .first()
-        .is_some_and(|message| message.role == "system")
-    {
-        Some(messages.remove(0).content)
-    } else {
-        None
-    };
-    if messages.iter().any(|message| message.role == "system") {
-        return Err(Error::BadRequest(
-            "system messages are accepted only in the first position".into(),
-        ));
-    }
-    if messages.is_empty() || messages[0].role != "user" {
-        return Err(Error::BadRequest(
-            "Gemma chat must begin with a user message".into(),
-        ));
-    }
-    if let Some(system) = system {
-        messages[0].content = format!("{system}\n\n{}", messages[0].content);
-    }
-
+    // GGUF's Jinja emits bos_token, but the native tokenizer already adds it.
     let mut prompt = String::new();
+    let mut previous_was_assistant = false;
     for (index, message) in messages.into_iter().enumerate() {
-        let expected = if index % 2 == 0 { "user" } else { "assistant" };
-        if message.role != expected {
-            return Err(Error::BadRequest(format!(
-                "Gemma chat messages must alternate user and assistant roles; expected {expected}"
-            )));
-        }
-        let template_role = if message.role == "assistant" {
-            "model"
-        } else {
-            "user"
+        let assistant = message.role == "assistant";
+        let role = match message.role.as_str() {
+            "assistant" => "model",
+            "system" | "user" => message.role.as_str(),
+            "developer" if index == 0 => "system",
+            "developer" => "developer",
+            _ => {
+                return Err(Error::BadRequest(format!(
+                    "unsupported Gemma chat message role {}",
+                    message.role
+                )));
+            }
         };
-        prompt.push_str("<start_of_turn>");
-        prompt.push_str(template_role);
-        prompt.push('\n');
-        prompt.push_str(&message.content);
-        prompt.push_str("<end_of_turn>\n");
+        if !(assistant && previous_was_assistant) {
+            prompt.push_str(GEMMA_TURN_START);
+            prompt.push_str(role);
+            prompt.push('\n');
+        }
+        if assistant {
+            push_gemma_assistant_content(&mut prompt, &message.content);
+        } else {
+            prompt.push_str(message.content.trim());
+        }
+        prompt.push_str(GEMMA_TURN_END);
+        previous_was_assistant = assistant;
     }
-    prompt.push_str("<start_of_turn>model\n");
+    prompt.push_str(GEMMA_GENERATION_PROMPT);
     Ok(prompt)
+}
+
+fn push_gemma_assistant_content(prompt: &mut String, content: &str) {
+    let start = prompt.len();
+    // Match the fixture's strip_thinking: for each part delimited by a
+    // channel close, keep only what precedes the first channel opening.
+    for part in content.split("<channel|>") {
+        let visible = part
+            .split_once("<|channel>")
+            .map_or(part, |(visible, _)| visible);
+        prompt.push_str(if prompt.len() == start {
+            visible.trim_start()
+        } else {
+            visible
+        });
+    }
+    prompt.truncate(start + prompt[start..].trim_end().len());
 }
 
 fn qwen35moe(messages: Vec<Message>) -> Result<String, Error> {
@@ -207,15 +229,15 @@ mod tests {
             vec![
                 Message {
                     role: "system".into(),
-                    content: "Be concise.".into(),
+                    content: "\n Be concise. \t".into(),
                 },
                 Message {
                     role: "user".into(),
-                    content: "Hello".into(),
+                    content: " Hello \n".into(),
                 },
                 Message {
                     role: "assistant".into(),
-                    content: "Hi".into(),
+                    content: " <|channel>thought\nhidden<channel|>\n Hi  ".into(),
                 },
                 Message {
                     role: "user".into(),
@@ -226,9 +248,66 @@ mod tests {
         .unwrap();
         assert_eq!(
             prompt,
-            "<start_of_turn>user\nBe concise.\n\nHello<end_of_turn>\n<start_of_turn>model\nHi<end_of_turn>\n<start_of_turn>user\nAgain<end_of_turn>\n<start_of_turn>model\n"
+            "<|turn>system\nBe concise.<turn|>\n<|turn>user\nHello<turn|>\n<|turn>model\nHi<turn|>\n<|turn>user\nAgain<turn|>\n<|turn>model\n"
         );
-        assert_eq!(prompt.matches("<start_of_turn>model\n").count(), 2);
+        assert!(!prompt.contains("<bos>"));
+    }
+
+    #[test]
+    fn gemma_continuations_match_the_text_template() {
+        let message = |role: &str, content: &str| Message {
+            role: role.into(),
+            content: content.into(),
+        };
+        let user = message("user", "Hello");
+        let first = message(
+            "assistant",
+            " before <|channel>thought\nhidden<channel|> between <|channel>thought\nalso hidden<channel|> after ",
+        );
+        let second = message("assistant", " next<|channel>thought\nunfinished ");
+        let follow_up = message("user", "Again");
+        let expected = "<|turn>user\nHello<turn|>\n<|turn>model\nbefore  between  after<turn|>\nnext<turn|>\n<|turn>user\nAgain<turn|>\n<|turn>model\n";
+        assert_eq!(
+            apply_chat_template(
+                "gemma4",
+                vec![
+                    user.clone(),
+                    first.clone(),
+                    second.clone(),
+                    follow_up.clone(),
+                ],
+            )
+            .unwrap(),
+            expected
+        );
+
+        let mut prompt = apply_chat_template("gemma4", vec![user]).unwrap();
+        append_assistant_content("gemma4", &mut prompt, &first.content).unwrap();
+        let continuation = apply_chat_template("gemma4", vec![second, follow_up]).unwrap();
+        append_rendered("gemma4", &mut prompt, &continuation).unwrap();
+        assert_eq!(prompt, expected);
+        insert_generation_instructions("gemma4", &mut prompt, "\nUse tools.").unwrap();
+        assert!(prompt.ends_with("<|turn>user\nAgain\nUse tools.<turn|>\n<|turn>model\n"));
+        assert_eq!(
+            terminal_markers("gemma4"),
+            ["<turn|>", "<eos>", "<|tool_response>"]
+        );
+    }
+
+    #[test]
+    fn gemma_first_developer_message_renders_as_system() {
+        let prompt = apply_chat_template(
+            "gemma4",
+            vec![Message {
+                role: "developer".into(),
+                content: " Explain briefly. ".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            prompt,
+            "<|turn>system\nExplain briefly.<turn|>\n<|turn>model\n"
+        );
     }
 
     #[test]
@@ -270,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_alternating_and_tool_messages() {
+    fn rejects_unsupported_tool_messages() {
         let error = apply_chat_template(
             "gemma4",
             vec![Message {

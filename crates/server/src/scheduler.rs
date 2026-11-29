@@ -677,6 +677,10 @@ impl InferenceEngine for WorkloadScheduler {
         self.inner.demote_inactive()
     }
 
+    fn sizing_snapshot(&self) -> Result<crate::management::SizingSnapshot, TelemetryUnavailable> {
+        self.inner.sizing_snapshot()
+    }
+
     fn accelerator_allocations(
         &self,
     ) -> Result<Vec<cusco_executor::AcceleratorAllocation>, TelemetryUnavailable> {

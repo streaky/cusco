@@ -104,6 +104,8 @@ pub struct ResponseResource {
     pub status: String,
     pub store: bool,
     pub previous_response_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
     pub input: Vec<ResponseInputItem>,
     pub output: Vec<ResponseOutputItem>,
     #[serde(default)]
@@ -281,6 +283,7 @@ impl ResponseService {
             status: status.into(),
             store: params.store,
             previous_response_id: params.previous_response_id.map(str::to_owned),
+            prompt_cache_key: params.prompt_cache_key,
             input: params.input.to_vec(),
             tools: params.tools.to_vec(),
             tool_choice: params.tool_choice.clone(),
@@ -380,6 +383,7 @@ pub struct CompleteResponse<'a> {
     pub usage: &'a Usage,
     pub store: bool,
     pub previous_response_id: Option<&'a str>,
+    pub prompt_cache_key: Option<String>,
     pub tools: &'a [Value],
     pub tool_choice: &'a Value,
     pub lineage_revision: u64,

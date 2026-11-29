@@ -21,10 +21,15 @@ function generation-count int throws throwable; value ref document-value, name s
         throw service-error; 'state_error', 'invalid generation count ' + name
     return field.scalar.radix; 10
 
-function generation-usage document-value throws throwable; usage ref document-value
+function generation-usage document-value throws throwable; usage ref document-value, chat bool
     input = generation-count; usage, 'input_tokens'
     output = generation-count; usage, 'generated_tokens'
-    return generation-object; (list; 'prompt_tokens', 'completion_tokens', 'total_tokens'), (list; (wire-integer; ('' + input)).value, (wire-integer; ('' + output)).value, (wire-integer; ('' + (input + output))).value)
+    keys = list; 'prompt_tokens', 'completion_tokens', 'total_tokens'
+    values = list; (wire-field; usage, 'input_tokens'), (wire-field; usage, 'generated_tokens'), (wire-integer; ('' + (input + output))).value
+    if chat
+        keys.append; 'prompt_tokens_details'
+        values.append; (generation-object; (list; 'cached_tokens'), (list; (wire-field; usage, 'cached_tokens')))
+    return generation-object; keys, values
 
 function generation-cusco document-value throws throwable; usage ref document-value
     prefill = wire-field; usage, 'prefill'
@@ -100,7 +105,7 @@ function project-response document-value throws throwable; resource ref document
     if (wire-text; resource, 'finish_reason') == 'length'
         incomplete-details = generation-object; (list; 'reason'), (list; (wire-string; 'max_output_tokens'))
     keys = list; 'id', 'object', 'created_at', 'status', 'background', 'error', 'incomplete_details', 'instructions', 'max_output_tokens', 'metadata', 'model', 'output', 'parallel_tool_calls', 'previous_response_id', 'prompt_cache_key', 'reasoning', 'safety_identifier', 'service_tier', 'store', 'temperature', 'text', 'tool_choice', 'tools', 'top_logprobs', 'top_p', 'truncation', 'usage', 'finish_reason', 'cusco'
-    values = list; (wire-field; resource, 'id'), (wire-string; 'response'), (wire-field; resource, 'created_at'), (wire-field; resource, 'status'), (wire-bool; false), (wire-none;), incomplete-details, (wire-none;), (wire-none;), (wire-field; resource, 'metadata'), (wire-field; resource, 'model'), projected-output, (wire-bool; true), (wire-field; resource, 'previous_response_id'), (wire-none;), (wire-none;), (wire-none;), (wire-string; 'default'), (wire-field; resource, 'store'), (wire-integer; '1').value, text, (wire-field; resource, 'tool_choice'), (wire-field; resource, 'tools'), (wire-integer; '0').value, (wire-integer; '1').value, (wire-string; 'disabled'), usage, (wire-field; resource, 'finish_reason'), cusco
+    values = list; (wire-field; resource, 'id'), (wire-string; 'response'), (wire-field; resource, 'created_at'), (wire-field; resource, 'status'), (wire-bool; false), (wire-none;), incomplete-details, (wire-none;), (wire-none;), (wire-field; resource, 'metadata'), (wire-field; resource, 'model'), projected-output, (wire-bool; true), (wire-field; resource, 'previous_response_id'), (wire-field; resource, 'prompt_cache_key'), (wire-none;), (wire-none;), (wire-string; 'default'), (wire-field; resource, 'store'), (wire-integer; '1').value, text, (wire-field; resource, 'tool_choice'), (wire-field; resource, 'tools'), (wire-integer; '0').value, (wire-integer; '1').value, (wire-string; 'disabled'), usage, (wire-field; resource, 'finish_reason'), cusco
     return generation-object; keys, values
 
 function generation-completed document-value throws throwable; protocol string, id string, text string, finish ref document-value
@@ -115,10 +120,10 @@ function generation-completed document-value throws throwable; protocol string, 
     choice document-value
     if protocol == 'completion'
         choice = generation-object; (list; 'text', 'index', 'finish_reason'), (list; (wire-string; text), (wire-integer; '0').value, reason)
-        return generation-object; (list; 'id', 'object', 'choices', 'usage', 'cusco'), (list; (wire-string; id), (wire-string; 'text_completion'), (generation-array; (list; choice)), (generation-usage; usage), cusco)
+        return generation-object; (list; 'id', 'object', 'choices', 'usage', 'cusco'), (list; (wire-string; id), (wire-string; 'text_completion'), (generation-array; (list; choice)), (generation-usage; usage, false), cusco)
     message = generation-object; (list; 'role', 'content'), (list; (wire-string; 'assistant'), (wire-string; text))
     choice = generation-object; (list; 'message', 'index', 'finish_reason'), (list; message, (wire-integer; '0').value, reason)
-    return generation-object; (list; 'id', 'object', 'service_tier', 'choices', 'usage', 'cusco'), (list; (wire-string; id), (wire-string; 'chat.completion'), (wire-string; 'default'), (generation-array; (list; choice)), (generation-usage; usage), cusco)
+    return generation-object; (list; 'id', 'object', 'service_tier', 'choices', 'usage', 'cusco'), (list; (wire-string; id), (wire-string; 'chat.completion'), (wire-string; 'default'), (generation-array; (list; choice)), (generation-usage; usage, true), cusco)
 
 class generation-stream-state
     protocol string
@@ -214,7 +219,7 @@ class generation-stream-state
         if this.include-usage
             keys.append; 'usage'
             usage = wire-field; finish, 'usage'
-            values.append; (generation-usage; usage)
+            values.append; (generation-usage; usage, this.protocol == 'chat')
         return (generation-data; (generation-object; keys, values)) + "data: [DONE]\n\n"
 
     mutable function complete-response string; resource document-value

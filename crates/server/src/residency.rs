@@ -13,7 +13,8 @@ use cusco_context_store::ModelEpoch;
 use cusco_executor::{ABI_VERSION, AcceleratorMemory, OperatingPoint};
 use cusco_physical_manager::DeviceResidencyBytes;
 use parking_lot::{Condvar, Mutex, MutexGuard};
-use placement::{Placement, Reservation, physical_pci_id};
+use placement::{Placement, Reservation};
+pub(crate) use placement::physical_pci_id;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -1132,6 +1133,34 @@ impl InferenceEngine for ResidentEngine {
             &device.name,
             physical_pci_id(&device.device_id),
         ))
+    }
+
+    fn sizing_snapshot(&self) -> Result<crate::management::SizingSnapshot, TelemetryUnavailable> {
+        let state = self.state.try_lock().ok_or(TelemetryUnavailable::Busy)?;
+        let (host_accounted, _) = state.pooled_usage();
+        let quiescent = state.loading.is_empty()
+            && state.reservations.is_empty()
+            && state.entries.values().all(|entry| {
+                entry.active.load(Ordering::Acquire) == 0
+                    && entry.sessions.load(Ordering::Acquire) == 0
+                    && !entry.retiring.load(Ordering::Acquire)
+                    && !entry.spilling_context.load(Ordering::Acquire)
+            });
+        let allocations = if quiescent {
+            state.entries.values().try_fold(Vec::new(), |mut allocations, entry| {
+                allocations.extend(entry.engine.accelerator_allocations()?);
+                Ok(allocations)
+            })
+        } else {
+            Err(TelemetryUnavailable::Busy)
+        };
+        Ok(crate::management::SizingSnapshot {
+            config: self.config,
+            policy: self.policy.clone(),
+            models: state.entries.values().map(|entry| entry.status()).collect(),
+            host_accounted,
+            allocations,
+        })
     }
 
     fn accelerator_allocations(

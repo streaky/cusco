@@ -326,34 +326,30 @@ fn split_turns(tokens: &[String]) -> Vec<Vec<String>> {
 }
 
 fn is_role_boundary(token: &str) -> bool {
-    token.contains("<start_of_turn") || token == "</s>"
+    matches!(gemma_turn_role(token), Some("system" | "user" | "model")) || token == "</s>"
+}
+
+fn gemma_turn_role(token: &str) -> Option<&str> {
+    let role = token.strip_prefix("<|turn>")?;
+    Some(role.split_once('\n').map_or(role, |(role, _)| role))
+}
+
+fn is_policy_anchor(token: &str) -> bool {
+    gemma_turn_role(token) == Some("system")
+        || token.starts_with("<system")
+        || token.starts_with("<|system|>")
 }
 
 fn anchor_indices(tokens: &[String]) -> Vec<usize> {
     tokens
         .iter()
         .enumerate()
-        .filter_map(|(index, token)| {
-            if token.starts_with("<start_of_turn>system")
-                || token.starts_with("<start_of_turn>tool")
-                || token.starts_with("<system")
-                || token.starts_with("<|system|>")
-            {
-                Some(index)
-            } else {
-                None
-            }
-        })
+        .filter_map(|(index, token)| is_policy_anchor(token).then_some(index))
         .collect()
 }
 
 fn turn_has_policy_anchor(turn: &[(usize, String)]) -> bool {
-    turn.iter().any(|(_, token)| {
-        token.starts_with("<start_of_turn>system")
-            || token.starts_with("<start_of_turn>tool")
-            || token.starts_with("<system")
-            || token.starts_with("<|system|>")
-    })
+    turn.iter().any(|(_, token)| is_policy_anchor(token))
 }
 
 #[cfg(test)]
@@ -377,35 +373,42 @@ mod tests {
     #[test]
     fn window_tail_preserves_required_anchors() {
         let tokens: Vec<String> = vec![
-            "<start_of_turn>system".into(),
+            "<|turn>system".into(),
             "policy".into(),
-            "<start_of_turn>user".into(),
+            "<turn|>".into(),
+            "<|turn>user".into(),
             "hello".into(),
             "world".into(),
-            "<start_of_turn>assistant".into(),
+            "<turn|>".into(),
+            "<|turn>model".into(),
             "reply".into(),
             "chain".into(),
+            "<turn|>".into(),
         ];
         let proposal =
-            apply_window_tail_strategy(&tokens, 6, &[WINDOW_TAIL_STRATEGY_ID.into()]).unwrap();
+            apply_window_tail_strategy(&tokens, 7, &[WINDOW_TAIL_STRATEGY_ID.into()]).unwrap();
         let expected: Vec<String> = vec![
-            "<start_of_turn>system".into(),
+            "<|turn>system".into(),
             "policy".into(),
-            "<start_of_turn>assistant".into(),
+            "<turn|>".into(),
+            "<|turn>model".into(),
             "reply".into(),
             "chain".into(),
+            "<turn|>".into(),
         ];
         assert_eq!(proposal.resulting_tokens, expected);
         assert_eq!(proposal.result.retained_anchor_count, 1);
+        assert_eq!(proposal.result.source_message_count, 3);
+        assert_eq!(proposal.result.retained_message_count, 2);
     }
 
     #[test]
     fn window_tail_recognizes_all_system_anchor_formats() {
         let tokens: Vec<String> = vec![
             "<system>policy".into(),
-            "<start_of_turn>user".into(),
+            "<|turn>user".into(),
             "hello".into(),
-            "<start_of_turn>assistant".into(),
+            "<|turn>model".into(),
             "reply".into(),
             "<|system|>".into(),
             "post".into(),
@@ -417,7 +420,7 @@ mod tests {
             proposal.resulting_tokens,
             vec![
                 "<system>policy".to_string(),
-                "<start_of_turn>assistant".to_string(),
+                "<|turn>model".to_string(),
                 "reply".to_string(),
                 "<|system|>".to_string(),
                 "post".to_string(),
@@ -429,11 +432,11 @@ mod tests {
     #[test]
     fn strategy_output_is_idempotent_for_same_context() {
         let tokens = vec![
-            "<start_of_turn>system".into(),
+            "<|turn>system".into(),
             "rules".into(),
-            "<start_of_turn>user".into(),
+            "<|turn>user".into(),
             "hello".into(),
-            "<start_of_turn>assistant".into(),
+            "<|turn>model".into(),
             "ok".into(),
         ];
         let first =
@@ -478,17 +481,17 @@ mod tests {
     #[test]
     fn policy_anchor_exceeds_budget_without_being_dropped() {
         let tokens = vec![
-            "<start_of_turn>system".into(),
+            "<|turn>system".into(),
             "policy".into(),
-            "<start_of_turn>user".into(),
+            "<|turn>user".into(),
             "question".into(),
-            "<start_of_turn>assistant".into(),
+            "<|turn>model".into(),
             "answer".into(),
         ];
         let proposal = apply_window_tail_strategy(&tokens, 1, &[]).unwrap();
         assert_eq!(
             proposal.resulting_tokens,
-            vec!["<start_of_turn>system".to_string(), "policy".to_string()]
+            vec!["<|turn>system".to_string(), "policy".to_string()]
         );
         assert_eq!(
             proposal.result.compact_reason,
@@ -500,7 +503,7 @@ mod tests {
     #[test]
     fn window_tail_fallback_retains_whole_turn_when_budget_is_too_small() {
         let tokens: Vec<String> = vec![
-            "<start_of_turn>user".into(),
+            "<|turn>user".into(),
             "this".into(),
             "single".into(),
             "turn".into(),

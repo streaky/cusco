@@ -231,6 +231,8 @@ pub struct GenerationSemantics {
     pub continuation: Option<Continuation>,
     pub store: bool,
     pub previous_response_id: Option<String>,
+    /// Response metadata only; not part of prompt construction or cache lookup.
+    pub prompt_cache_key: Option<String>,
     pub input_items: Vec<crate::responses::ResponseInputItem>,
     pub record_output: bool,
     pub expose_reasoning: bool,
@@ -247,6 +249,7 @@ impl Default for GenerationSemantics {
             continuation: None,
             store: true,
             previous_response_id: None,
+            prompt_cache_key: None,
             input_items: Vec::new(),
             record_output: false,
             expose_reasoning: false,

@@ -70,6 +70,14 @@ Each horizontal bar spans one GPU's total memory: model weights, context
 buffers, compute buffers, other used memory, and free memory. When the
 breakdown is unavailable, the chart shows only device-wide used and free.
 
+Choose **Analyze sizing** for a read-only assessment of the currently loaded
+models and their memory budgets (`GET /cusco/v1/analytics/sizing`). A GPU's
+weight allocation is not the model's file size: other tensors may live on
+another device or on the host. Compare placement and the measured allocations
+before changing `gpu_layers`. Suggested configuration changes are for review,
+not applied by the dashboard. A higher capacity is a ceiling, not a request
+to allocate that many bytes or to turn all free VRAM into cache immediately.
+
 **Cache residency** is separate. It shows how much represented state Cusco
 must protect (including the subset with active bindings) and how much warm
 state it can evict, plus capacity reserved for growth and transfers. A shared
