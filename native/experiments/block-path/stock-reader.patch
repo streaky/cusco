@@ -1,0 +1,81 @@
+--- a/llama-kv-cache.cpp
++++ b/llama-kv-cache.cpp
+@@ -1246,7 +1246,13 @@
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+         const auto & cells = v_cells[sinfo.strm[s]];
+ 
+-        result = std::max(std::min(cells.size(), std::max(n_pad_cur, GGML_PAD(cells.used_max_p1(), n_pad_cur))), result);
++        // A mapped append is contiguous in logical positions, not physical rows.
++        // apply_ubatch has installed the last position before this call. The
++        // full-cache context for graph reservation still uses get_size().
++        const uint32_t used_end = experiment_path.pages
++            ? uint32_t(cells.pos_get(sinfo.idxs[s].back())) + 1
++            : cells.used_max_p1();
++        result = std::max(std::min(cells.size(), std::max(n_pad_cur, GGML_PAD(used_end, n_pad_cur))), result);
+     }
+ 
+     return result;
+@@ -1558,6 +1564,7 @@
+     const T mask_keep = llama_cast<T>(0.0f);
+     const T mask_drop = llama_cast<T>(-INFINITY);
+ 
++    const uint32_t path_end = experiment_path.pages ? uint32_t(ubatch->pos[ubatch->n_tokens - 1]) + 1 : 0;
+     uint32_t path_visible = 0;
+     uint32_t path_borrowed = 0;
+     // the min position in the batch for each sequence
+@@ -1632,13 +1639,22 @@
+                     }
+                 }
+ 
+-                if (cells.is_empty(j)) {
++                // j indexes the packed attention mask, including its masked
++                // padding. Only occupied logical positions have physical rows.
++                uint32_t row = j;
++                if (experiment_path.pages) {
++                    if (j >= path_end) {
++                        goto skip;
++                    }
++                    row = experiment_path.row(j);
++                }
++                if (cells.is_empty(row)) {
+                     goto skip;
+                 }
+ 
+-                p0 = cells.pos_get(j);
+-                // Mapped decoding uses physical path membership, not the row owner's ID.
+-                if (experiment_path.pages ? !experiment_path.contains(p0, j) : !cells.seq_has(j, seq_id)) {
++                p0 = cells.pos_get(row);
++                // Mapped decoding allows borrowed prefix cells on this path.
++                if (experiment_path.pages ? p0 != llama_pos(j) : !cells.seq_has(row, seq_id)) {
+                     goto skip;
+                 }
+ 
+@@ -1660,7 +1676,7 @@
+                     // M-RoPE causal mask
+                     if (is_2d) {
+                         if (p0 == p1) {
+-                            const auto & p0_ext = cells.ext_get(j);
++                            const auto & p0_ext = cells.ext_get(row);
+ 
+                             if (p0_ext.is_2d_gt(p1_x, p1_y)) {
+                                 goto skip;
+@@ -1678,7 +1694,7 @@
+ 
+                 if (experiment_path.pages && i == 0) {
+                     ++path_visible;
+-                    path_borrowed += !cells.seq_has(j, seq_id);
++                    path_borrowed += !cells.seq_has(row, seq_id);
+                 }
+ 
+                 if (alibi) {
+@@ -1745,6 +1761,10 @@
+     if (experiment_path.pages) {
+         GGML_ASSERT(causal_attn && experiment_path.capacity == get_size() &&
+                 ubatch->n_seqs_unq == 1 && ubatch->seq_id_unq[0] == experiment_path.seq);
++        // Graph reservation only builds views; real input setup snapshots this
++        // ubatch's mapping even when llama reuses the attention graph.
++        cusco_reader_bind(experiment_path.pages, experiment_path.count, experiment_path.page_size,
++                          ubatch->pos[0], ubatch->n_tokens);
+     }
+ 
+     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));

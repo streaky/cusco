@@ -1,5 +1,8 @@
 // Included only in the experiment's private copy of llama-kv-cache.cpp.
 #include "ggml-backend.h"
+#ifdef CUSCO_EXPERIMENT_PAGED_READER
+extern "C" void cusco_reader_bind(const unsigned *, unsigned, unsigned, int, int);
+#endif
 
 namespace {
 
@@ -31,8 +34,16 @@ bool experiment_gpu_tensor(const ggml_tensor * t) {
     if (!dev) {
         return false;
     }
-    const auto type = ggml_backend_dev_type(dev);
-    return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    // Backend devices live in the process registry. Their type is immutable,
+    // but querying a CUDA device's type calls cudaGetDeviceProperties.
+    static thread_local ggml_backend_dev_t last_device = nullptr;
+    static thread_local bool last_is_gpu = false;
+    if (dev != last_device) {
+        const auto type = ggml_backend_dev_type(dev);
+        last_is_gpu = type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        last_device = dev;
+    }
+    return last_is_gpu;
 }
 
 template<class Layers>
@@ -91,7 +102,11 @@ llama_kv_cache::slot_info experiment_find_slot(
         borrowed += !cells.seq_has(idx, seq);
     }
     // An existing row owned by the selected sequence must never be silently dropped.
+#ifdef CUSCO_EXPERIMENT_PAGED_READER
+    const auto used_end = cells.size(); // Same diagnostic work span across reader layouts.
+#else
     const auto used_end = cells.used_max_p1();
+#endif
     for (uint32_t idx = 0; idx < used_end; ++idx) {
         if (!cells.is_empty(idx) && cells.seq_has(idx, seq)) {
             const auto pos = cells.pos_get(idx);
@@ -143,4 +158,7 @@ llama_kv_cache::slot_info experiment_find_slot(
 // this thread's binding is replaced or cleared. A null pointer leaves stock placement.
 extern "C" LLAMA_API void cusco_experiment_path(const unsigned * pages, unsigned count, unsigned page_size) {
     experiment_path = {pages, count, page_size};
+#ifdef CUSCO_EXPERIMENT_PAGED_READER
+    if (!pages) cusco_reader_bind(nullptr, 0, 0, 0, 0);
+#endif
 }

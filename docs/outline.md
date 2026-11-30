@@ -1277,6 +1277,25 @@ versus stock scattered placement changed the top prediction at one of B's
 ordinary execution on the same layout, not layout-independent numerics,
 transfer bandwidth, or a throughput gain.
 
+**Placement cost.** Add `--benchmark` to the command above for a native
+single-GPU timing run. It uses 64-token pages, a 256-token prefill batch and
+one fixed KV capacity. Each trial builds A's trunk, appends A's private page,
+then times making B ready (including its own 64-token suffix) and decoding
+32 fixed tokens on B. Stock sharing uses llama.cpp sequence copy in unified KV;
+stock replay instead evaluates the trunk again with A still resident. Bound
+paths place consecutive logical pages every one, two or four physical pages.
+Timings include path checks and synchronization at phase boundaries, omit
+model loading, and exclude HTTP, sampling and snapshot restoration.
+
+On Tesla PG500 / Gemma 4 E2B Q3_K_M (three warmed rounds, medians), dense
+binding on a 4,096-token trunk took 1,057 ms versus 1,053 ms stock. At 4×
+spacing it took 1,671 ms. Decode was less sensitive: 9.39 ms/token dense and
+10.06 ms/token at 4×, versus 9.17 stock. B was ready in 52 ms dense versus
+1,512 ms replaying the trunk; stock sharing did it in 49 ms. These numbers
+favor packing the active path, not a claim that custom binding outperforms
+stock sharing. The workload is a single fork with synthetic inputs, not a
+measurement of allocator fragmentation under a real request mix.
+
 **Broader design considerations (not exercised by this probe):**
 
 Keep the first experiment small: one model, one card, one executing request,
