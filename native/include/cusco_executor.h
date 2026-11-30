@@ -73,7 +73,8 @@ typedef enum {
     CUSCO_INCOMPATIBLE = 5,
     CUSCO_ROLLBACK_FAILED = 6,
     CUSCO_BUFFER_TOO_SMALL = 7,
-    CUSCO_CONTEXT_LIMIT = 8
+    CUSCO_CONTEXT_LIMIT = 8,
+    CUSCO_RESIDENT_POOL_FULL = 9
 } cusco_status;
 
 /* On success, writes a uniquely owned executor to out. The caller must close it. */
@@ -170,8 +171,9 @@ void cusco_prepared_restore_free(cusco_prepared_restore *);
 cusco_status cusco_executor_commit_restore(cusco_executor *, cusco_prepared_restore * prepared);
 
 /* Published physical state is exposed only through opaque, reference-counted
- * handles. Handles are executor-owned and keep a stable diagnostic identity;
- * release is the only destruction operation. */
+ * handles. Keep the executor alive until all its representation and prepared
+ * mapping handles have been consumed or released. Releasing a handle may defer
+ * storage reclamation until the next executor operation. */
 typedef struct {
     uint64_t identity;
     uint32_t component_mask;
@@ -189,7 +191,9 @@ cusco_status cusco_representation_describe(
     const cusco_representation *, cusco_representation_descriptor * out);
 cusco_status cusco_executor_prepare_mapping_fork(
     cusco_executor *, const cusco_representation *, cusco_prepared_mapping ** out);
+/* Discard an uncommitted fork without changing the active representation. */
 void cusco_prepared_mapping_free(cusco_prepared_mapping *);
+/* Consumes the prepared mapping on success and on failure. */
 cusco_status cusco_executor_commit_mapping(
     cusco_executor *, cusco_prepared_mapping *, cusco_representation ** out);
 cusco_status cusco_executor_activate_mapping(
@@ -209,6 +213,25 @@ uint64_t cusco_executor_mapping_fork_bytes_copied(const cusco_executor *);
 uint64_t cusco_executor_mapping_export_bytes_copied(const cusco_executor *);
 uint64_t cusco_executor_mapping_import_bytes_copied(const cusco_executor *);
 uint64_t cusco_executor_mapping_bytes_copied(const cusco_executor *);
+
+typedef struct {
+    uint32_t page_size;      /* Token rows per physical page. */
+    uint32_t capacity_pages;
+    uint32_t used_pages;
+    uint32_t peak_pages;
+    uint32_t shared_pages;   /* Unique pages with more than one path reference. */
+    uint64_t cow_copies;
+    uint64_t cow_bytes;
+    uint64_t mapped_decodes; /* Successful native decode microbatches. */
+    uint64_t bytes_per_page;
+    uint32_t active_pages;
+} cusco_resident_kv_stats;
+/* Reclaims dropped inactive handles before reporting utilization. Returns 0
+ * for snapshot executors. Copy counts include completed device-side tail copies. */
+uint32_t cusco_executor_resident_kv_stats(cusco_executor *, cusco_resident_kv_stats *);
+/* Read utilization without reclaiming dropped handles. */
+uint32_t cusco_executor_resident_page_stats(const cusco_executor *, cusco_resident_kv_stats *);
+
 /* The pinned llama.cpp public API exposes no graph-recapture signal. These
  * calls make that absence explicit instead of reporting a fabricated zero. */
 uint32_t cusco_executor_graph_recaptures_supported(const cusco_executor *);

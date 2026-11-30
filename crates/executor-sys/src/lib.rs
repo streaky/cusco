@@ -76,6 +76,21 @@ pub struct DecodeResult {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ResidentKvStats {
+    pub page_size: u32,
+    pub capacity_pages: u32,
+    pub used_pages: u32,
+    pub peak_pages: u32,
+    pub shared_pages: u32,
+    pub cow_copies: u64,
+    pub cow_bytes: u64,
+    pub mapped_decodes: u64,
+    pub bytes_per_page: u64,
+    pub active_pages: u32,
+}
+
+#[repr(C)]
 pub struct RgbImage {
     pub width: u32,
     pub height: u32,
@@ -89,6 +104,7 @@ pub const INCOMPATIBLE: i32 = 5;
 pub const ROLLBACK_FAILED: i32 = 6;
 pub const BUFFER_TOO_SMALL: i32 = 7;
 pub const CONTEXT_LIMIT: i32 = 8;
+pub const RESIDENT_POOL_FULL: i32 = 9;
 
 pub type AcceleratorMemoryVisitor =
     unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u64, u64);
@@ -260,6 +276,14 @@ unsafe extern "C" {
         executor: *const CuscoExecutor,
     ) -> c_ulonglong;
     pub fn cusco_executor_mapping_bytes_copied(executor: *const CuscoExecutor) -> c_ulonglong;
+    pub fn cusco_executor_resident_kv_stats(
+        executor: *mut CuscoExecutor,
+        out: *mut ResidentKvStats,
+    ) -> c_uint;
+    pub fn cusco_executor_resident_page_stats(
+        executor: *const CuscoExecutor,
+        out: *mut ResidentKvStats,
+    ) -> c_uint;
     pub fn cusco_executor_graph_recaptures_supported(executor: *const CuscoExecutor) -> c_uint;
     pub fn cusco_executor_graph_recaptures(executor: *const CuscoExecutor) -> c_ulonglong;
     pub fn cusco_executor_cancel(executor: *mut CuscoExecutor);

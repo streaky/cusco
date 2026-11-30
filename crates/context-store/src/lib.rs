@@ -569,6 +569,30 @@ impl ContextStore {
             .rev()
             .find_map(|(_, ids)| self.valid_mapping_from_ids(context, ids)))
     }
+
+    /// Pin the selected parent until this context publishes a successor or closes.
+    pub fn acquire_longest_valid_prefix(
+        &mut self,
+        context_id: LogicalContextId,
+    ) -> Result<Option<Arc<EvaluatedPrefix>>, Error> {
+        let prefix = self.longest_valid_prefix(context_id)?;
+        if let Some(mapping) = &prefix {
+            let context = self.contexts.get_mut(&context_id).unwrap();
+            if context.evaluated != Some(mapping.id) {
+                let previous = context.evaluated.replace(mapping.id);
+                context.revision = context
+                    .revision
+                    .checked_add(1)
+                    .expect("logical context revision exhausted");
+                if let Some(id) = previous {
+                    self.adjust_context_refs(id, false);
+                }
+                self.adjust_context_refs(mapping.id, true);
+            }
+        }
+        Ok(prefix)
+    }
+
     /// Returns immutable mapping metadata without conferring residency ownership.
     pub fn mapping(&self, id: EvaluatedPrefixId) -> Option<Arc<EvaluatedPrefix>> {
         self.mappings.get(&id).map(|entry| entry.mapping.clone())

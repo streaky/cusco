@@ -347,6 +347,28 @@ archive's content so native-only edits trigger relinking.
 Set `CUSCO_GGML_CUDA=OFF` for an explicit CPU build without the CUDA toolkit,
 or `CUSCO_CUDA_ARCHITECTURES` to override the default `61;70` GPU architectures.
 
+**Resident KV branches (opt-in host build).** To use the page-backed text
+executor on the supported single Volta GPU / Gemma 4 E2B configuration, set
+`CUSCO_RESIDENT_KV_BRANCHES=1` when building **and** running the service. The
+launcher uses Python 3 to materialize a separate, pinned llama.cpp source tree
+under the build directory; it leaves the clean checkout and default libraries
+alone. Unset the variable to return to snapshots. This mode requires full GPU
+offload and a context size divisible by 256. It does not support vision or
+spilling branches to the host or disk.
+
+Each slot uses its configured KV context as a fixed pool of 64-token pages.
+Prefixes share resident pages. Appending to a shared partial page copies only
+its live rows; switching branches does not restore a sequence snapshot. The
+server rounds its publication interval **up** to a whole page in this mode.
+Under pressure it discards idle leaf checkpoints before retrying the append;
+live requests and the ancestors they need stay pinned.
+
+Run `bash tools/branch-verify.sh MODEL.gguf 512 268435456 5` on the selected
+GPU (`CUSCO_GPU_DEVICE_ID`) to compare fork correctness, resume latency, and
+warm capacity with snapshots and stock sequence sharing. The third argument
+is the **host archive** budget for the snapshot control; it is not extra GPU
+capacity for either resident mode.
+
 When `sccache` is on PATH, the launcher uses it for C, C++, CUDA, and Terrane's
 cacheable Rust compilations. It starts a host daemon on a Unix socket accessible
 to Terrane's isolated Cargo builds. Use this for trusted builds only: the

@@ -12,7 +12,7 @@ use cusco_executor::{
     Sampler,
 };
 use cusco_physical_manager::{
-    Capacity, Component, PhysicalManager, PhysicalRepresentationId, Tier,
+    Capacity, Component, DeviceResidencyBytes, PhysicalManager, PhysicalRepresentationId, Tier,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -32,6 +32,7 @@ const DEFAULT_PUBLICATION_INTERVAL_TOKENS: usize = 32;
 struct ExecutionProfile {
     publication_interval_tokens: usize,
     required_components: ComponentMask,
+    resident_pages: bool,
 }
 
 impl ExecutionProfile {
@@ -67,6 +68,7 @@ impl ExecutionProfile {
         Ok(Self {
             publication_interval_tokens,
             required_components,
+            resident_pages: false,
         })
     }
 
@@ -128,7 +130,72 @@ struct MappedState {
     _spill_owner: Option<Arc<PoolSpillDirectory>>,
     spill_capacity: usize,
     spill_bytes: usize,
+    page_residency: Option<Box<dyn FnMut(DeviceResidencyBytes) + Send>>,
     metrics: MappedMetrics,
+}
+
+impl MappedState {
+    fn publish_page_residency(&mut self) {
+        if let Some(publish) = &mut self.page_residency
+            && let Some(stats) = self.executor.resident_page_stats()
+        {
+            let bytes = stats.bytes_per_page as usize;
+            publish(DeviceResidencyBytes {
+                device_active: stats.active_pages as usize * bytes,
+                device_warm: (stats.used_pages - stats.active_pages) as usize * bytes,
+                ..DeviceResidencyBytes::default()
+            });
+        }
+    }
+
+    fn decode(&mut self, tokens: &[i32]) -> Result<Decode, Error> {
+        loop {
+            match self.executor.decode(tokens) {
+                Err(cusco_executor::Error::ResidentPoolFull) => {
+                    // Preflight wrote no rows. Live contexts and their ancestors
+                    // stay pinned; discard only an idle catalog leaf.
+                    let victim = self
+                        .resident
+                        .iter()
+                        .filter_map(|(id, mapping)| {
+                            let refs = self.logical.references(*id)?;
+                            if refs.contexts != 0 || refs.dependents != 0 {
+                                return None;
+                            }
+                            let recency = self
+                                .physical
+                                .representation(*mapping.representations.first()?)?
+                                .last_used;
+                            Some((recency, *id))
+                        })
+                        .min()
+                        .map(|(_, id)| id)
+                        .ok_or_else(|| {
+                            Error::State(
+                                "resident KV page pool is full; no idle branches can be released"
+                                    .into(),
+                            )
+                        })?;
+                    if self
+                        .physical
+                        .active_binding(EXECUTION_SLOT)
+                        .is_some_and(|(_, id)| id == victim)
+                    {
+                        self.physical
+                            .release_binding(EXECUTION_SLOT)
+                            .map_err(state_error)?;
+                    }
+                    self.logical.release_mapping(victim).map_err(state_error)?;
+                    let removed = self
+                        .resident
+                        .remove(&victim)
+                        .expect("selected resident mapping");
+                    release_representations(&mut self.physical, &removed.representations);
+                }
+                result => return result.map_err(state_error),
+            }
+        }
+    }
 }
 
 pub struct MappedEngine {
@@ -251,12 +318,23 @@ impl MappedEngine {
         cache_residency: Arc<CacheResidency>,
         spill_owner: Option<Arc<PoolSpillDirectory>>,
     ) -> Result<Self, Error> {
+        let pages = executor.resident_page_stats();
+        let spill_dir = spill_dir.filter(|_| pages.is_none());
         if let Some(path) = &spill_dir {
             reset_spill_directory(path)?;
         }
         let capabilities = executor.capabilities();
-        let profile =
+        let mut profile =
             ExecutionProfile::from_capabilities(&capabilities, publication_interval_tokens)?;
+        if let Some(stats) = &pages {
+            // Do not force a private tail copy just to publish a checkpoint.
+            profile.publication_interval_tokens = publication_interval_tokens
+                .checked_next_multiple_of(stats.page_size as usize)
+                .ok_or_else(|| {
+                    Error::State("resident page publication interval overflow".into())
+                })?;
+            profile.resident_pages = true;
+        }
         if capabilities.training_context_tokens == 0 {
             return Err(Error::State(
                 "executor did not report the model context capacity".into(),
@@ -267,7 +345,12 @@ impl MappedEngine {
             device_bytes,
             host_bytes,
         });
-        physical.set_device_residency_publisher(cache_residency.publisher());
+        let page_residency = if pages.is_some() {
+            Some(cache_residency.publisher())
+        } else {
+            physical.set_device_residency_publisher(cache_residency.publisher());
+            None
+        };
 
         Ok(Self {
             profile,
@@ -286,6 +369,7 @@ impl MappedEngine {
                 spill_bytes: 0,
                 model_epoch,
                 metrics: MappedMetrics::default(),
+                page_residency,
             })),
         })
     }
@@ -441,10 +525,12 @@ impl MappedSession {
         let logical_context = state.logical.create(sequence, model_epoch, ADAPTER_EPOCH);
         let activation = (|| -> Result<_, Error> {
             let prefix_lookup_started = Instant::now();
-            let prefix = state
-                .logical
-                .longest_valid_prefix(logical_context)
-                .map_err(state_error)?;
+            let prefix = if self.profile.resident_pages {
+                state.logical.acquire_longest_valid_prefix(logical_context)
+            } else {
+                state.logical.longest_valid_prefix(logical_context)
+            }
+            .map_err(state_error)?;
             self.prefill.prefix_lookup_ns = elapsed_ns(prefix_lookup_started);
             self.cached = prefix.as_ref().map_or(0, |mapping| mapping.represented_end);
             self.evaluated_tokens = self.tokens.len().saturating_sub(self.cached);
@@ -637,12 +723,7 @@ impl MappedSession {
                 .saturating_add(self.request.prefill_chunk_tokens),
         );
         let charged = end.saturating_sub(self.evaluated);
-        self.next = Some(
-            state
-                .executor
-                .decode(&self.tokens[self.evaluated..end])
-                .map_err(state_error)?,
-        );
+        self.next = Some(state.decode(&self.tokens[self.evaluated..end])?);
         self.request.control.check()?;
         state.metrics.decoded_tokens += charged as u64;
         self.evaluated = end;
@@ -721,9 +802,9 @@ impl MappedSession {
         if terminal_or_control || self.generated == self.request.max_tokens {
             self.stage = MappedStage::Publication;
         } else {
-            let result = state.executor.decode(&[sampled]);
+            let result = state.decode(&[sampled]);
             self.request.control.check()?;
-            self.next = Some(result.map_err(state_error)?);
+            self.next = Some(result?);
             state.metrics.decoded_tokens += 1;
             self.evaluated += 1;
             if let Some(context) = self.logical_context
@@ -821,7 +902,7 @@ impl MappedSession {
 
 impl ExecutionSession for MappedSession {
     fn step(&mut self) -> Result<SessionStep, Error> {
-        match self.stage {
+        let result = match self.stage {
             MappedStage::Preparation => self.prepare(),
             MappedStage::Prefill => self.prefill(),
             MappedStage::Decode => self.decode(),
@@ -829,7 +910,11 @@ impl ExecutionSession for MappedSession {
             MappedStage::Finished => Ok(SessionStep::Finished(
                 self.finished.clone().expect("finished output exists"),
             )),
+        };
+        if self.profile.resident_pages {
+            self.state.lock().publish_page_residency();
         }
+        result
     }
 
     fn finish(&mut self) -> Result<EngineOutput, Error> {
@@ -846,6 +931,7 @@ impl Drop for MappedSession {
             if let Some(context) = self.logical_context.take() {
                 let _ = state.logical.remove_context(context);
             }
+            state.publish_page_residency();
         }
     }
 }
@@ -1346,7 +1432,12 @@ fn publish_block(
                 component,
                 represented_end,
                 bytes_per_component,
-                Tier::Host,
+                // Handles into the preallocated page pool own no serialized bytes.
+                if profile.resident_pages {
+                    Tier::Device
+                } else {
+                    Tier::Host
+                },
                 represented_end as u64,
             ) {
                 Ok(id) => registered.push(id),
@@ -1840,6 +1931,38 @@ mod tests {
                 reused.cached_tokens
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires the resident CUDA build, opt-in and pinned external Gemma GGUF"]
+    fn resident_pool_reclaims_idle_prefixes_without_changing_continuations() {
+        let path =
+            std::env::var("CUSCO_TEST_MODEL").expect("CUSCO_TEST_MODEL must name the Gemma GGUF");
+        let engine = MappedEngine::open(&path, 512, 99, 1 << 40, 0).unwrap();
+        assert!(engine.profile.resident_pages);
+        let model = ModelRecord {
+            path: PathBuf::from(path),
+            ..model()
+        };
+        let run = |prior: &[i32]| {
+            engine
+                .generate_collected(test_request(&model, " continue", 3, prior))
+                .unwrap()
+        };
+        let a = vec![1000; 320];
+        let cold = run(&a);
+        let warm = run(&a);
+        assert!(warm.cached_tokens >= a.len());
+        assert_eq!(warm.successor_tokens, cold.successor_tokens);
+        let b = run(&vec![2000; 320]);
+        assert_eq!(b.cached_tokens, 0);
+        let resumed = run(&a);
+        assert!(resumed.cached_tokens < warm.cached_tokens);
+        assert_eq!(resumed.successor_tokens, cold.successor_tokens);
+        assert_eq!(engine.metrics().export_bytes_copied, 0);
+        assert_eq!(engine.metrics().import_bytes_copied, 0);
+        let stats = engine.state.lock().executor.resident_page_stats().unwrap();
+        assert!(stats.peak_pages <= stats.capacity_pages);
     }
 
     #[test]

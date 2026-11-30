@@ -18,12 +18,14 @@ pub enum Error {
     InvalidDeviceId,
     #[error("operation cancelled")]
     Cancelled,
-    #[error("incompatible checkpoint")]
+    #[error("incompatible executor configuration or state")]
     Incompatible,
     #[error("restore failed and the prior binding could not be recovered")]
     RollbackFailed,
-    #[error("image prompt and requested output exceed the context limit")]
+    #[error("input exceeds the context limit")]
     ContextLimit,
+    #[error("resident KV page pool is full")]
+    ResidentPoolFull,
     #[error("executor backend error {0}")]
     Backend(i32),
 }
@@ -35,6 +37,7 @@ fn status(code: i32) -> Result<(), Error> {
         sys::INCOMPATIBLE => Err(Error::Incompatible),
         sys::ROLLBACK_FAILED => Err(Error::RollbackFailed),
         sys::CONTEXT_LIMIT => Err(Error::ContextLimit),
+        sys::RESIDENT_POOL_FULL => Err(Error::ResidentPoolFull),
         n => Err(Error::Backend(n)),
     }
 }
@@ -224,6 +227,42 @@ pub struct MappingMetrics {
     pub graph_recaptures: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct ResidentKvStats {
+    pub page_size: u32,
+    pub capacity_pages: u32,
+    /// Unique allocated pages, including pages awaiting reclamation.
+    pub used_pages: u32,
+    pub peak_pages: u32,
+    pub shared_pages: u32,
+    pub cow_copies: u64,
+    /// Bytes copied between device pages, counting occupied K/V rows only.
+    pub cow_bytes: u64,
+    pub mapped_decodes: u64,
+    /// Physical bytes per page across both global and sliding-window K/V.
+    pub bytes_per_page: u64,
+    /// Pages in the active path, including any also referenced by other paths.
+    /// `used_pages - active_pages` counts pages held solely by other paths.
+    pub active_pages: u32,
+}
+
+impl From<sys::ResidentKvStats> for ResidentKvStats {
+    fn from(stats: sys::ResidentKvStats) -> Self {
+        Self {
+            page_size: stats.page_size,
+            capacity_pages: stats.capacity_pages,
+            used_pages: stats.used_pages,
+            peak_pages: stats.peak_pages,
+            shared_pages: stats.shared_pages,
+            cow_copies: stats.cow_copies,
+            cow_bytes: stats.cow_bytes,
+            mapped_decodes: stats.mapped_decodes,
+            bytes_per_page: stats.bytes_per_page,
+            active_pages: stats.active_pages,
+        }
+    }
+}
+
 #[derive(Debug)]
 /// Uniquely owns one native execution slot. The slot is mutated only through `&mut self`.
 struct ExecutorLifetime {
@@ -282,8 +321,8 @@ pub struct PreparedRestore {
 
 #[derive(Debug)]
 pub struct PreparedMapping {
-    raw: NonNull<sys::CuscoPreparedMapping>,
-    _lifetime: Arc<ExecutorLifetime>,
+    raw: Option<NonNull<sys::CuscoPreparedMapping>>,
+    lifetime: Arc<ExecutorLifetime>,
 }
 
 /// A request-owned native sampler. Sampling requires the executor that created it.
@@ -581,17 +620,19 @@ impl Executor {
         source: &RepresentationHandle,
     ) -> Result<PreparedMapping, Error> {
         Ok(PreparedMapping {
-            raw: ffi::prepare_mapping_fork(self.raw, source.raw)?,
-            _lifetime: self.lifetime.clone(),
+            raw: Some(ffi::prepare_mapping_fork(self.raw, source.raw)?),
+            lifetime: self.lifetime.clone(),
         })
     }
 
     pub fn commit_mapping(
         &mut self,
-        prepared: PreparedMapping,
+        mut prepared: PreparedMapping,
     ) -> Result<RepresentationHandle, Error> {
-        let prepared = std::mem::ManuallyDrop::new(prepared);
-        let raw = ffi::commit_mapping(self.raw, prepared.raw)?;
+        if !Arc::ptr_eq(&self.lifetime, &prepared.lifetime) {
+            return Err(Error::Backend(sys::INVALID));
+        }
+        let raw = ffi::commit_mapping(self.raw, prepared.raw.take().expect("owned mapping"))?;
         Ok(RepresentationHandle {
             identity: ffi::representation_identity(raw),
             raw,
@@ -607,6 +648,9 @@ impl Executor {
         &self,
         representation: &RepresentationHandle,
     ) -> Result<RepresentationDescriptor, Error> {
+        if !Arc::ptr_eq(&self.lifetime, &representation._lifetime) {
+            return Err(Error::Backend(sys::INVALID));
+        }
         ffi::describe_representation(representation.raw)
     }
 
@@ -628,6 +672,16 @@ impl Executor {
 
     pub fn mapping_metrics(&self) -> MappingMetrics {
         ffi::mapping_metrics(self.raw)
+    }
+
+    /// Returns physical page utilization, including pages pending reclamation.
+    pub fn resident_page_stats(&self) -> Option<ResidentKvStats> {
+        ffi::resident_page_stats(self.raw)
+    }
+
+    /// Reclaim dropped inactive paths, then measure current physical utilization.
+    pub fn resident_kv_stats(&mut self) -> Option<ResidentKvStats> {
+        ffi::resident_kv_stats(self.raw)
     }
 
     /// Proof hook: clear the slot and decode unrelated state.
@@ -660,7 +714,9 @@ impl Drop for PreparedRestore {
 }
 impl Drop for PreparedMapping {
     fn drop(&mut self) {
-        ffi::free_prepared_mapping(self.raw)
+        if let Some(raw) = self.raw.take() {
+            ffi::free_prepared_mapping(raw);
+        }
     }
 }
 impl Drop for Sampler {
@@ -1119,6 +1175,24 @@ mod ffi {
         }
     }
 
+    pub(super) fn resident_page_stats(
+        executor: NonNull<sys::CuscoExecutor>,
+    ) -> Option<super::ResidentKvStats> {
+        let mut stats = sys::ResidentKvStats::default();
+        // SAFETY: the executor is live and the metric call only reads it.
+        (unsafe { sys::cusco_executor_resident_page_stats(executor.as_ptr(), &mut stats) } != 0)
+            .then(|| stats.into())
+    }
+
+    pub(super) fn resident_kv_stats(
+        executor: NonNull<sys::CuscoExecutor>,
+    ) -> Option<super::ResidentKvStats> {
+        let mut stats = sys::ResidentKvStats::default();
+        // SAFETY: the caller exclusively borrows the live executor.
+        (unsafe { sys::cusco_executor_resident_kv_stats(executor.as_ptr(), &mut stats) } != 0)
+            .then(|| stats.into())
+    }
+
     pub(super) fn free_prepared_mapping(raw: NonNull<sys::CuscoPreparedMapping>) {
         // SAFETY: raw is uniquely owned and released exactly once.
         unsafe { sys::cusco_prepared_mapping_free(raw.as_ptr()) }
@@ -1182,6 +1256,7 @@ mod tests {
         assert_eq!(status(5), Err(Error::Incompatible));
         assert_eq!(status(6), Err(Error::RollbackFailed));
         assert_eq!(status(8), Err(Error::ContextLimit));
+        assert_eq!(status(9), Err(Error::ResidentPoolFull));
         assert_eq!(status(3), Err(Error::Backend(3)));
     }
 
