@@ -170,12 +170,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         cusco_paged_attention(ctx, dst);
         return;
     }
-#endif'''),
-          ('bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {',
-           '''bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
-    if (dst->src[5] && ggml_cuda_info().devices[device].cc != GGML_CUDA_CC_VOLTA) {
-        return false;
-    }'''))
+#endif'''))
     patch(f'{CUDA}/ggml-cuda.cu',
           ('static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {',
            '''#include "cusco-paging-backend.inc"

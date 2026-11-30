@@ -94,7 +94,6 @@ void cusco_paged_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const auto * mask = dst->src[3];
     const auto * table = dst->src[5];
     const auto d = q->ne[0];
-    GGML_ASSERT(ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA);
     GGML_ASSERT(d == 256 || d == 512);
     GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
     GGML_ASSERT(k->ne[0] == d && v->ne[0] == d && k->ne[1] == v->ne[1]);
