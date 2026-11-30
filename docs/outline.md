@@ -1245,56 +1245,10 @@ ordered binding** to llama.cpp. The engine sees the complete context, executes
 against those blocks in place, and writes only to the private tail. It does
 not walk the host tree per token or concatenate the blocks into a new arena.
 
-**Isolated GPU path experiment.** After `./run-host.trn --build-only` with
-CUDA enabled, run from the Cusco checkout:
-
-```sh
-CUDA_VISIBLE_DEVICES=0 python3 native/experiments/block-path/run.py /path/to/gemma-4-E2B-it-Q3_K_M.gguf
-```
-
-The runner patches one pinned llama.cpp translation unit in a temporary
-directory and relinks a private library against the existing host build.
-It does not modify the daemon, vendor checkout, or installed libraries.
-The two paths `[6, 2, 8]` and `[6, 2, 4]` address eight-token groups of
-physical KV cells. Only A owns the trunk by sequence ID; B must see it
-through the supplied path. The test alternates private-tail writes and
-compares full-vocabulary logits to two ordinary independent decodes.
-This tests placement and visibility, **not** an optimized paged-attention
-kernel: the stock attention graph sees a masked span of the existing KV
-tensors, not just the selected pages. Eight is a test parameter, not a
-recommended page size. Host eviction is optional later work, not a pass
-condition for GPU-resident branching.
-
-On the Tesla PG500 with Gemma 4 E2B Q3_K_M (`b10273`, F16 KV), both the
-full-attention and sliding-window masks exposed 16 trunk rows to B without
-adding B to their sequence membership. Across 48 branch/position comparisons,
-all 262,144 logits per row matched the independent same-layout reference
-exactly. That control uses the **stock** allocator and mask: an unrelated
-sequence occupies the cache, then releases the desired rows before each
-ordinary decode. Physical order matters to this comparison: stock contiguous
-versus stock scattered placement changed the top prediction at one of B's
-24 positions. The experiment establishes correct path selection relative to
-ordinary execution on the same layout, not layout-independent numerics,
-transfer bandwidth, or a throughput gain.
-
-**Placement cost.** Add `--benchmark` to the command above for a native
-single-GPU timing run. It uses 64-token pages, a 256-token prefill batch and
-one fixed KV capacity. Each trial builds A's trunk, appends A's private page,
-then times making B ready (including its own 64-token suffix) and decoding
-32 fixed tokens on B. Stock sharing uses llama.cpp sequence copy in unified KV;
-stock replay instead evaluates the trunk again with A still resident. Bound
-paths place consecutive logical pages every one, two or four physical pages.
-Timings include path checks and synchronization at phase boundaries, omit
-model loading, and exclude HTTP, sampling and snapshot restoration.
-
-On Tesla PG500 / Gemma 4 E2B Q3_K_M (three warmed rounds, medians), dense
-binding on a 4,096-token trunk took 1,057 ms versus 1,053 ms stock. At 4×
-spacing it took 1,671 ms. Decode was less sensitive: 9.39 ms/token dense and
-10.06 ms/token at 4×, versus 9.17 stock. B was ready in 52 ms dense versus
-1,512 ms replaying the trunk; stock sharing did it in 49 ms. These numbers
-favor packing the active path, not a claim that custom binding outperforms
-stock sharing. The workload is a single fork with synthetic inputs, not a
-measurement of allocator fragmentation under a real request mix.
+The [GPU KV block-path experiment](../native/experiments/block-path/README.md)
+demonstrates shared physical trunks and compares masked-span, direct paged,
+and page-aware stock attention. See the experiment for the reproducible
+commands, correctness controls, measured placement costs, and limits.
 
 **Broader design considerations (not exercised by this probe):**
 
