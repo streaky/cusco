@@ -81,13 +81,19 @@ pub struct MeasuredExecutionProfileRecord {
     pub last_used_at: i64,
 }
 
-const PUBLISH_MODEL_SQL: &str = "INSERT INTO models(id,revision,path,sha256,family,size_bytes,block_count,epoch,aliases_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,path=excluded.path,sha256=excluded.sha256,family=excluded.family,size_bytes=excluded.size_bytes,block_count=excluded.block_count,epoch=excluded.epoch,aliases_json=excluded.aliases_json";
+const PUBLISH_MODEL_SQL: &str = "INSERT INTO models(id,revision,path,sha256,family,size_bytes,block_count,epoch,aliases_json,projector_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,path=excluded.path,sha256=excluded.sha256,family=excluded.family,size_bytes=excluded.size_bytes,block_count=excluded.block_count,epoch=excluded.epoch,aliases_json=excluded.aliases_json,projector_json=excluded.projector_json";
 
 fn publish_model(connection: &Connection, model: &ModelRecord) -> Result<(), CatalogError> {
     if model.epoch == 0 {
         return Err(CatalogError::Data("model epoch must be nonzero".into()));
     }
     let aliases = serde_json::to_string(&model.aliases)
+        .map_err(|error| CatalogError::Data(error.to_string()))?;
+    let projector = model
+        .projector
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
         .map_err(|error| CatalogError::Data(error.to_string()))?;
     let size = i64::try_from(model.size_bytes)
         .map_err(|_| CatalogError::Data("model size exceeds SQLite integer".into()))?;
@@ -105,7 +111,8 @@ fn publish_model(connection: &Connection, model: &ModelRecord) -> Result<(), Cat
             size,
             block_count,
             epoch,
-            aliases
+            aliases,
+            projector
         ],
     )?;
     Ok(())
@@ -119,6 +126,8 @@ fn migrations() -> Migrations<'static> {
             .down("DROP TABLE model_execution_profiles;"),
         M::up("ALTER TABLE models ADD COLUMN block_count INTEGER NOT NULL DEFAULT 0 CHECK(block_count >= 0);")
             .down("ALTER TABLE models DROP COLUMN block_count;"),
+        M::up("ALTER TABLE models ADD COLUMN projector_json TEXT;")
+            .down("ALTER TABLE models DROP COLUMN projector_json;"),
     ])
 }
 
@@ -140,17 +149,29 @@ impl ModelCatalog {
 
     pub fn models(&self) -> Result<Vec<ModelRecord>, CatalogError> {
         let connection = self.connection.lock();
-        let mut query = connection.prepare("SELECT id, revision, path, sha256, aliases_json, family, size_bytes, block_count, epoch FROM models ORDER BY id")?;
+        let mut query = connection.prepare("SELECT id, revision, path, sha256, aliases_json, family, size_bytes, block_count, epoch, projector_json FROM models ORDER BY id")?;
         let rows = query.query_map([], |row| {
             let aliases: String = row.get(4)?;
             let size: i64 = row.get(6)?;
             let block_count: i64 = row.get(7)?;
             let epoch: i64 = row.get(8)?;
+            let projector: Option<String> = row.get(9)?;
             Ok(ModelRecord {
                 id: row.get(0)?,
                 revision: row.get(1)?,
                 path: PathBuf::from(row.get::<_, String>(2)?),
                 sha256: row.get(3)?,
+                projector: projector
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            9,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?,
                 aliases: serde_json::from_str(&aliases).map_err(|error| {
                     rusqlite::Error::FromSqlConversionFailure(
                         4,
@@ -397,6 +418,13 @@ mod tests {
             size_bytes: 7,
             block_count: 7,
             epoch: 1,
+            projector: Some(crate::ProjectorRecord {
+                identity: "hf://org/repo@revision/mmproj.gguf".into(),
+                path: "/projector.gguf".into(),
+                sha256: "projector-digest".into(),
+                size: 3,
+                reason: "manifest_fallback".into(),
+            }),
         };
         catalog.publish(&model).unwrap();
         catalog.begin_operation("op", "m", "pull").unwrap();
@@ -409,6 +437,27 @@ mod tests {
         );
         let _ = fs::remove_file(path);
     }
+
+    #[test]
+    fn catalog_migrates_existing_rows_without_projectors() {
+        let path = std::env::temp_dir().join(format!("cusco-catalog-{}.sqlite", Uuid::new_v4()));
+        let mut connection = Connection::open(&path).unwrap();
+        migrations().to_version(&mut connection, 3).unwrap();
+        connection
+            .execute(
+                "INSERT INTO models(id, revision, path, sha256, family, size_bytes, block_count, epoch, aliases_json) VALUES ('legacy', 'r', '/legacy.gguf', 'digest', 'gemma4', 10, 2, 1, '[\"latest\"]')",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let catalog = ModelCatalog::open(&path).unwrap();
+        let legacy = catalog.model("latest").unwrap().unwrap();
+        assert_eq!(legacy.id, "legacy");
+        assert_eq!(legacy.projector, None);
+        drop(catalog);
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn measured_execution_profiles_are_keyed_versioned_and_provenance_checked() {
         let (path, catalog) = database();
@@ -490,6 +539,7 @@ mod tests {
             size_bytes: 7,
             block_count: 7,
             epoch: 1,
+            projector: None,
         };
         assert!(matches!(
             catalog.publish_and_finish_operation(&model, "absent"),
@@ -518,6 +568,7 @@ mod tests {
             size_bytes: 7,
             block_count: 7,
             epoch: 0,
+            projector: None,
         };
         assert!(matches!(
             catalog.publish(&model),

@@ -137,6 +137,7 @@ pub(crate) async fn execute_hosted_web_search(
     server: &Server,
     model: &ModelRecord,
     prompt: &str,
+    images: &crate::vision::RetainedImages,
     tools: &[NativeToolDefinition],
     choice: &NativeToolChoice,
     context: HostedSearchContext<'_>,
@@ -189,6 +190,7 @@ pub(crate) async fn execute_hosted_web_search(
     let cancellation = std::sync::Arc::new(tokio::sync::Notify::new());
     let signal = cancellation.clone();
     let _registration = control.register_abort(std::sync::Arc::new(move || signal.notify_one()));
+    let images = images.clone();
     let task = tokio::task::spawn_blocking(move || {
         let admission = selection_server.try_admit(&selection_id, selection_control.clone())?;
         crate::native::start_active_deadline(
@@ -215,6 +217,7 @@ pub(crate) async fn execute_hosted_web_search(
                     ..SchedulingMetadata::default()
                 },
             },
+            images,
         );
         drop(admission);
         result
@@ -630,6 +633,7 @@ mod tests {
             size_bytes: 1,
             block_count: 1,
             epoch: 1,
+            projector: None,
         };
         let control = Arc::new(crate::RequestControl::new());
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
@@ -644,6 +648,7 @@ mod tests {
                 &server,
                 &model,
                 "prompt",
+                &Default::default(),
                 &[],
                 &NativeToolChoice::Auto,
                 context,
@@ -666,6 +671,7 @@ mod tests {
                 &server,
                 &model,
                 "prompt",
+                &Default::default(),
                 std::slice::from_ref(&web_search),
                 &NativeToolChoice::None,
                 context,
@@ -678,6 +684,7 @@ mod tests {
             &server,
             &model,
             "prompt",
+            &Default::default(),
             std::slice::from_ref(&web_search),
             &NativeToolChoice::Auto,
             context,
@@ -692,6 +699,7 @@ mod tests {
                 &server,
                 &model,
                 "prompt",
+                &Default::default(),
                 &[web_search],
                 &NativeToolChoice::Auto,
                 context,

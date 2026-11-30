@@ -18,6 +18,7 @@
 #   CUSCO_TEST_MODEL_STORE    persistent model file store (default ./test-models)
 #   CUSCO_TEST_MODEL_URI      model to install (default: the canonical Gemma URI)
 #   CUSCO_TEST_TOKEN          bearer token for the service (default host-test-token)
+#   CUSCO_TEST_CONTEXT_TOKENS override context_tokens in the disposable config
 #   CUSCO_TEST_START_TIMEOUT  seconds to wait for startup (default 300)
 #   CUSCO_RESULT_DIR          where clients write results (default ./results)
 #   CUSCO_GPU_DEVICE_ID       nvidia-smi index of the only GPU to expose
@@ -38,6 +39,10 @@ if [[ -v CUSCO_PINNED_MODEL_URI || -v CUSCO_PINNED_MODEL_SHA256 ]]; then
     [[ $pinned_model =~ ^hf://[^@]+@[0-9a-f]{40}/.+$ && $pinned_sha256 =~ ^[0-9a-f]{64}$ ]] ||
         cusco_fail "CUSCO_PINNED_MODEL_URI and CUSCO_PINNED_MODEL_SHA256 must be a pinned HF URI and its SHA-256"
     model=$pinned_model
+fi
+context_tokens=${CUSCO_TEST_CONTEXT_TOKENS-}
+if [[ -v CUSCO_TEST_CONTEXT_TOKENS && ! $context_tokens =~ ^[1-9][0-9]*$ ]]; then
+    cusco_fail "CUSCO_TEST_CONTEXT_TOKENS must be a positive integer"
 fi
 start_timeout=${CUSCO_TEST_START_TIMEOUT:-300}
 results=${CUSCO_RESULT_DIR:-$root/results}
@@ -103,7 +108,16 @@ if [ -e "$data" ] || [ -L "$data" ]; then
 fi
 mkdir -p -- "$data/db" "$data/spill" "$data/user-models"
 touch -- "$data/$marker"
-cp -- "$root/config/test.yaml" "$data/config.yaml"
+if [ -n "$context_tokens" ]; then
+    awk -v tokens="$context_tokens" '
+        /^  context_tokens: / { $0 = "  context_tokens: " tokens; replaced++ }
+        { print }
+        END { if (replaced != 1) exit 1 }
+    ' "$root/config/test.yaml" >"$data/config.yaml" ||
+        cusco_fail "config/test.yaml must contain one context_tokens setting"
+else
+    cp -- "$root/config/test.yaml" "$data/config.yaml"
+fi
 printf 'models: []\n' >"$data/user.yaml"
 cusco_model_cache "$data/models"
 log="$data/service.log"

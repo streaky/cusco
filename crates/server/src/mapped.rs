@@ -8,7 +8,8 @@ use cusco_context_store::{
     PersistentTokenSequence,
 };
 use cusco_executor::{
-    Capabilities, Decode, Executor, MappingState, OperatingPoint, RepresentationHandle, Sampler,
+    Capabilities, Decode, Executor, MappingState, OperatingPoint, RepresentationHandle, RgbImage,
+    Sampler,
 };
 use cusco_physical_manager::{
     Capacity, Component, PhysicalManager, PhysicalRepresentationId, Tier,
@@ -124,6 +125,7 @@ struct MappedState {
     model_epoch: ModelEpoch,
     resident: HashMap<EvaluatedPrefixId, ResidentMapping>,
     spill_dir: Option<PathBuf>,
+    _spill_owner: Option<Arc<PoolSpillDirectory>>,
     spill_capacity: usize,
     spill_bytes: usize,
     metrics: MappedMetrics,
@@ -131,7 +133,7 @@ struct MappedState {
 
 pub struct MappedEngine {
     profile: ExecutionProfile,
-    model_path: String,
+    model_path: Arc<str>,
     context_capacity: usize,
     cache_residency: Arc<CacheResidency>,
     state: Arc<Mutex<MappedState>>,
@@ -217,19 +219,41 @@ impl MappedEngine {
         device_id: Option<&str>,
         cache_residency: Arc<CacheResidency>,
     ) -> Result<Arc<Self>, Error> {
+        let (executor, model_path) =
+            open_executor(model_path.as_ref(), n_ctx, gpu_layers, device_id)?;
+        Self::from_executor(
+            executor,
+            model_path,
+            n_ctx,
+            device_bytes,
+            host_bytes,
+            model_epoch,
+            spill_dir,
+            spill_capacity,
+            publication_interval_tokens,
+            cache_residency,
+            None,
+        )
+        .map(Arc::new)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_executor(
+        mut executor: Executor,
+        model_path: Arc<str>,
+        n_ctx: u32,
+        device_bytes: usize,
+        host_bytes: usize,
+        model_epoch: ModelEpoch,
+        spill_dir: Option<PathBuf>,
+        spill_capacity: usize,
+        publication_interval_tokens: usize,
+        cache_residency: Arc<CacheResidency>,
+        spill_owner: Option<Arc<PoolSpillDirectory>>,
+    ) -> Result<Self, Error> {
         if let Some(path) = &spill_dir {
             reset_spill_directory(path)?;
         }
-        let model_path = model_path
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| Error::State("model path is not UTF-8".into()))?
-            .to_owned();
-        let mut executor = match device_id {
-            Some(id) => Executor::open_on_device(&model_path, n_ctx, gpu_layers, id)
-                .map_err(|error| Error::State(format!("executor on GPU {id}: {error}")))?,
-            None => Executor::open(&model_path, n_ctx, gpu_layers).map_err(state_error)?,
-        };
         let capabilities = executor.capabilities();
         let profile =
             ExecutionProfile::from_capabilities(&capabilities, publication_interval_tokens)?;
@@ -245,7 +269,7 @@ impl MappedEngine {
         });
         physical.set_device_residency_publisher(cache_residency.publisher());
 
-        Ok(Arc::new(Self {
+        Ok(Self {
             profile,
             context_capacity: n_ctx as usize,
             model_path,
@@ -257,12 +281,13 @@ impl MappedEngine {
                 physical,
                 resident: HashMap::new(),
                 spill_dir,
+                _spill_owner: spill_owner,
                 spill_capacity,
                 spill_bytes: 0,
                 model_epoch,
                 metrics: MappedMetrics::default(),
             })),
-        }))
+        })
     }
 
     pub fn metrics(&self) -> MappedMetrics {
@@ -376,6 +401,9 @@ enum MappedStage {
 
 impl MappedSession {
     fn prepare(&mut self) -> Result<SessionStep, Error> {
+        if !self.request.images.is_empty() {
+            return self.prepare_vision();
+        }
         self.request.control.check()?;
         // Measure work inside each prompt quantum, not time queued for the executor.
         let mut state = self.state.lock();
@@ -392,7 +420,6 @@ impl MappedSession {
             .map_err(state_error)?;
         self.request.control.check()?;
         self.prefill.tokenization_ns = elapsed_ns(tokenization_started);
-        self.input_tokens = prompt.len();
         let total = self
             .request
             .prior_tokens
@@ -408,36 +435,50 @@ impl MappedSession {
 
         self.tokens = self.request.prior_tokens.clone();
         self.tokens.extend_from_slice(&prompt);
+        self.input_tokens = self.tokens.len();
         let sequence = PersistentTokenSequence::default().append(&self.tokens);
         let model_epoch = state.model_epoch;
         let logical_context = state.logical.create(sequence, model_epoch, ADAPTER_EPOCH);
-        let prefix_lookup_started = Instant::now();
-        let prefix = state
-            .logical
-            .longest_valid_prefix(logical_context)
-            .map_err(state_error)?;
-        self.prefill.prefix_lookup_ns = elapsed_ns(prefix_lookup_started);
-        self.cached = prefix.as_ref().map_or(0, |mapping| mapping.represented_end);
-        self.evaluated_tokens = self.tokens.len().saturating_sub(self.cached);
-        self.evaluated = self.cached;
-        self.parent = prefix.as_ref().map(|mapping| mapping.id);
-        self.next = prefix
-            .as_ref()
-            .and_then(|mapping| state.resident.get(&mapping.id))
-            .map(|resident| resident.continuation.clone());
+        let activation = (|| -> Result<_, Error> {
+            let prefix_lookup_started = Instant::now();
+            let prefix = state
+                .logical
+                .longest_valid_prefix(logical_context)
+                .map_err(state_error)?;
+            self.prefill.prefix_lookup_ns = elapsed_ns(prefix_lookup_started);
+            self.cached = prefix.as_ref().map_or(0, |mapping| mapping.represented_end);
+            self.evaluated_tokens = self.tokens.len().saturating_sub(self.cached);
+            self.evaluated = self.cached;
+            self.parent = prefix.as_ref().map(|mapping| mapping.id);
+            self.next = prefix
+                .as_ref()
+                .and_then(|mapping| state.resident.get(&mapping.id))
+                .map(|resident| resident.continuation.clone());
 
-        let activation_started = Instant::now();
-        let transfer_before = state.physical.metrics().transfer_bytes;
-        activate_prefix(&mut state, logical_context, prefix.as_deref())?;
-        let source = state
-            .executor
-            .active_representation()
-            .map_err(state_error)?;
-        self.active_mapping = Some(fork_for_request_branch(&mut state.executor, &source)?);
-        self.prefill.mapping_activation_ns = elapsed_ns(activation_started);
-        let transfer_after = state.physical.metrics().transfer_bytes;
+            let activation_started = Instant::now();
+            let transfer_before = state.physical.metrics().transfer_bytes;
+            activate_prefix(&mut state, logical_context, prefix.as_deref())?;
+            let source = state
+                .executor
+                .active_representation()
+                .map_err(state_error)?;
+            self.active_mapping = Some(fork_for_request_branch(&mut state.executor, &source)?);
+            self.prefill.mapping_activation_ns = elapsed_ns(activation_started);
+            Ok(state
+                .physical
+                .metrics()
+                .transfer_bytes
+                .saturating_sub(transfer_before))
+        })();
+        let transition_cost_bytes = match activation {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let _ = state.logical.remove_context(logical_context);
+                return Err(error);
+            }
+        };
         self.logical_context = Some(logical_context);
-        self.prefill.total_tokens = self.tokens.len();
+        self.prefill.total_tokens = self.input_tokens;
         self.prefill.cached_tokens = self.cached;
         self.prefill.uncached_tokens = self.evaluated_tokens;
         self.prefill.total_ns = elapsed_ns(started);
@@ -447,12 +488,116 @@ impl MappedSession {
             charged_tokens: 1,
             context_placement: "device".into(),
             executor_slot_occupied: true,
-            transition_cost_bytes: transfer_after.saturating_sub(transfer_before),
+            transition_cost_bytes,
+            capacity_reserved_bytes: 0,
+        }))
+    }
+
+    fn prepare_vision(&mut self) -> Result<SessionStep, Error> {
+        self.request.control.check()?;
+        if !self.request.prior_tokens.is_empty() {
+            return Err(Error::State(
+                "image requests cannot use a token-only continuation".into(),
+            ));
+        }
+        if self.request.model.projector.is_none() {
+            return Err(Error::State(
+                "image requests require a model projector".into(),
+            ));
+        }
+        let mut state = self.state.lock();
+        self.request.control.check()?;
+        let started = Instant::now();
+        // Start from the immutable root, not whichever session last held the executor.
+        // Neither this branch nor its generated suffix enters the text prefix store.
+        let root = state.root.clone();
+        self.active_mapping = Some(fork_for_request_branch(&mut state.executor, &root)?);
+        self.prefill.mapping_activation_ns = elapsed_ns(started);
+        self.prefill.total_ns = self.prefill.mapping_activation_ns;
+        self.stage = MappedStage::Prefill;
+        Ok(SessionStep::Progress(QuantumObservation {
+            kind: QuantumKind::Preparation,
+            charged_tokens: 1,
+            context_placement: "device".into(),
+            executor_slot_occupied: true,
+            transition_cost_bytes: 0,
+            capacity_reserved_bytes: 0,
+        }))
+    }
+
+    fn prefill_vision(&mut self) -> Result<SessionStep, Error> {
+        let started = Instant::now();
+        let rgb = self
+            .request
+            .images
+            .iter()
+            .map(|image| {
+                self.request.control.check()?;
+                image
+                    .rgb8()
+                    .map_err(|error| Error::BadRequest(error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let images = self
+            .request
+            .images
+            .iter()
+            .zip(&rgb)
+            .map(|(image, pixels)| RgbImage {
+                width: image.width,
+                height: image.height,
+                pixels,
+            })
+            .collect::<Vec<_>>();
+        let mut state = self.state.lock();
+        self.request.control.check()?;
+        state.executor.reset_cancellation();
+        let cancellation = state.executor.cancellation_handle();
+        let _abort = self.request.control.register_abort(Arc::new(move || {
+            cancellation.cancel();
+        }));
+        self.request.control.check()?;
+        self.activate_owned(&mut state)?;
+        let projector = self
+            .request
+            .model
+            .projector
+            .as_ref()
+            .expect("validated projector");
+        let result = state.executor.prefill_images_with_limit(
+            &projector.path,
+            &self.request.prompt,
+            &images,
+            self.request.max_tokens,
+            self.context_capacity,
+        );
+        self.request.control.check()?;
+        // Native counts include both the text tokens and the expanded image embeddings.
+        let (next, prompt_tokens, _image_tokens) = result.map_err(state_error)?;
+        self.next = Some(next);
+        self.input_tokens = prompt_tokens;
+        self.evaluated_tokens = prompt_tokens;
+        self.evaluated = prompt_tokens;
+        self.prefill.total_tokens = prompt_tokens;
+        self.prefill.uncached_tokens = prompt_tokens;
+        state.metrics.decoded_tokens += prompt_tokens as u64;
+        let elapsed = elapsed_ns(started);
+        self.prefill.uncached_prefill_ns = elapsed;
+        self.prefill.total_ns = self.prefill.total_ns.saturating_add(elapsed);
+        Ok(SessionStep::Progress(QuantumObservation {
+            kind: QuantumKind::Prefill,
+            charged_tokens: prompt_tokens.max(1),
+            context_placement: "device".into(),
+            executor_slot_occupied: true,
+            transition_cost_bytes: 0,
             capacity_reserved_bytes: 0,
         }))
     }
 
     fn prefill(&mut self) -> Result<SessionStep, Error> {
+        if !self.request.images.is_empty() && self.next.is_none() {
+            return self.prefill_vision();
+        }
         if self.evaluated >= self.tokens.len() {
             if self.request.max_tokens > 0 && self.next.is_none() {
                 return Err(Error::State(
@@ -461,6 +606,7 @@ impl MappedSession {
             }
             // Sampler construction belongs to generation, not prompt processing.
             let mut state = self.state.lock();
+            self.request.control.check()?;
             self.sampler = Some(
                 state
                     .executor
@@ -564,25 +710,26 @@ impl MappedSession {
                 .map_err(state_error)?;
         }
         self.request.control.check()?;
-        self.tokens.push(sampled);
-        state
-            .logical
-            .append(
-                self.logical_context.expect("prepared context exists"),
-                &[sampled],
-            )
-            .map_err(state_error)?;
+        if let Some(context) = self.logical_context {
+            self.tokens.push(sampled);
+            state
+                .logical
+                .append(context, &[sampled])
+                .map_err(state_error)?;
+        }
         self.generated += 1;
         if terminal_or_control || self.generated == self.request.max_tokens {
             self.stage = MappedStage::Publication;
         } else {
-            self.next = Some(state.executor.decode(&[sampled]).map_err(state_error)?);
+            let result = state.executor.decode(&[sampled]);
             self.request.control.check()?;
+            self.next = Some(result.map_err(state_error)?);
             state.metrics.decoded_tokens += 1;
             self.evaluated += 1;
-            if self
-                .evaluated
-                .is_multiple_of(self.profile.publication_interval_tokens)
+            if let Some(context) = self.logical_context
+                && self
+                    .evaluated
+                    .is_multiple_of(self.profile.publication_interval_tokens)
             {
                 let snapshot = snapshot_active_mapping(
                     &mut state.executor,
@@ -593,7 +740,7 @@ impl MappedSession {
                 if let Some(published) = publish_block(
                     &mut state,
                     &self.profile,
-                    self.logical_context.expect("prepared context exists"),
+                    context,
                     self.evaluated,
                     self.parent,
                     snapshot,
@@ -636,23 +783,9 @@ impl MappedSession {
         self.request.control.check()?;
         self.sampler = None;
         let mut state = self.state.lock();
-        if let Some(active) = self.active_mapping.take() {
-            let fallback = self
-                .parent
-                .and_then(|id| state.resident.get(&id))
-                .and_then(|resident| resident.native.clone())
-                .unwrap_or(
-                    state
-                        .executor
-                        .active_representation()
-                        .map_err(state_error)?,
-                );
-            if active != fallback {
-                state
-                    .executor
-                    .activate_mapping(&fallback)
-                    .map_err(state_error)?;
-            }
+        release_request_branch(&mut state, &mut self.active_mapping)?;
+        if let Some(context) = self.logical_context.take() {
+            state.logical.remove_context(context).map_err(state_error)?;
         }
         let native_metrics = state.executor.mapping_metrics();
         state.metrics.requests += 1;
@@ -669,7 +802,12 @@ impl MappedSession {
         self.prefill.device_bytes = physical_metrics.device_total;
         self.prefill.host_bytes = physical_metrics.host_used;
         let output = EngineOutput {
-            successor_tokens: self.tokens.clone(),
+            // A token sequence cannot restore the image embeddings in a private mapping.
+            successor_tokens: if self.request.images.is_empty() {
+                std::mem::take(&mut self.tokens)
+            } else {
+                Vec::new()
+            },
             input_tokens: self.input_tokens,
             cached_tokens: self.cached,
             evaluated_tokens: self.evaluated_tokens,
@@ -702,18 +840,43 @@ impl ExecutionSession for MappedSession {
 impl Drop for MappedSession {
     fn drop(&mut self) {
         self.sampler = None;
-        if let Some(active) = self.active_mapping.take() {
+        if self.active_mapping.is_some() || self.logical_context.is_some() {
             let mut state = self.state.lock();
-            let fallback = self
-                .parent
-                .and_then(|id| state.resident.get(&id))
-                .and_then(|resident| resident.native.clone())
-                .unwrap_or_else(|| state.root.clone());
-            if active != fallback {
-                let _ = state.executor.activate_mapping(&fallback);
+            let _ = release_request_branch(&mut state, &mut self.active_mapping);
+            if let Some(context) = self.logical_context.take() {
+                let _ = state.logical.remove_context(context);
             }
         }
     }
+}
+
+fn release_request_branch(
+    state: &mut MappedState,
+    branch: &mut Option<RepresentationHandle>,
+) -> Result<(), Error> {
+    if let Some(active) = branch.as_ref()
+        && active.identity() == state.executor.mapping_metrics().active_identity
+    {
+        // Another session may have published since this branch last ran. Restore the
+        // native representation corresponding to the slot's current physical binding.
+        let binding = state.physical.active_binding(EXECUTION_SLOT);
+        let bound = binding
+            .and_then(|(_, id)| state.resident.get(&id))
+            .and_then(|resident| resident.native.as_ref());
+        let fallback = bound.unwrap_or(&state.root);
+        state
+            .executor
+            .activate_mapping(fallback)
+            .map_err(state_error)?;
+        if bound.is_none() && binding.is_some() {
+            state
+                .physical
+                .release_binding(EXECUTION_SLOT)
+                .map_err(state_error)?;
+        }
+    }
+    *branch = None;
+    Ok(())
 }
 
 impl MappedEngine {
@@ -784,6 +947,203 @@ impl InferenceEngine for MappedEngine {
                 used: u64::from(slots.used),
                 total: u64::from(slots.total),
             }))
+    }
+}
+
+fn open_executor(
+    path: &Path,
+    n_ctx: u32,
+    gpu_layers: i32,
+    device_id: Option<&str>,
+) -> Result<(Executor, Arc<str>), Error> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| Error::State("model path is not UTF-8".into()))?;
+    let executor = match device_id {
+        Some(id) => Executor::open_on_device(path, n_ctx, gpu_layers, id)
+            .map_err(|error| Error::State(format!("executor on GPU {id}: {error}")))?,
+        None => Executor::open(path, n_ctx, gpu_layers).map_err(state_error)?,
+    };
+    Ok((executor, Arc::from(path)))
+}
+
+struct PoolSpillDirectory(PathBuf);
+
+impl Drop for PoolSpillDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn add_slot_costs(
+    primary: OperatingPoint,
+    extra: OperatingPoint,
+    count: u32,
+) -> Option<OperatingPoint> {
+    let count = u64::from(count);
+    Some(OperatingPoint {
+        context_bytes: primary
+            .context_bytes
+            .checked_add(extra.context_bytes.checked_mul(count)?)?,
+        host_bytes: primary
+            .host_bytes
+            .checked_add(extra.host_bytes.checked_mul(count)?)?,
+        device_bytes: primary
+            .device_bytes
+            .checked_add(extra.device_bytes.checked_mul(count)?)?,
+        ..primary
+    })
+}
+
+/// Independent mapped contexts over the primary executor's shared weights.
+pub(crate) struct MappedPool {
+    slots: Vec<MappedEngine>,
+}
+
+impl MappedPool {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open(
+        path: &Path,
+        config: crate::ResidencyConfig,
+        epoch: ModelEpoch,
+        model_bytes: u64,
+        spill_dir: &Path,
+        device_id: Option<&str>,
+        cache_residency: Arc<CacheResidency>,
+        admit: &mut dyn FnMut(OperatingPoint) -> Result<(), Error>,
+    ) -> Result<(Arc<Self>, OperatingPoint), Error> {
+        let slots = u64::from(config.slots);
+        // These shares bound each slot's checkpoint manager, not its native
+        // context. Every executor is opened with the full configured window.
+        let device = usize::try_from(config.device_bytes / slots).map_err(state_error)?;
+        let host = usize::try_from(config.host_bytes / slots).map_err(state_error)?;
+        let spill = usize::try_from(
+            config
+                .context_reserve_bytes
+                .min(config.storage_bytes.saturating_sub(model_bytes) / slots),
+        )
+        .map_err(state_error)?;
+        let (primary, model_path) =
+            open_executor(path, config.n_ctx, config.gpu_layers, device_id)?;
+        let mut point = primary.operating_point();
+        point.model_bytes = model_bytes;
+        let fits = |point: OperatingPoint| {
+            point
+                .device_bytes
+                .checked_add(point.device_bytes / 20)
+                .is_some_and(|device| device <= config.device_bytes)
+                && point.host_bytes <= config.host_bytes
+        };
+        let over_budget = || {
+            Error::State(format!(
+                "mapped pool with {} execution slots exceeds residency capacity",
+                config.slots,
+            ))
+        };
+        let extra = if config.slots > 1 {
+            primary.slot_operating_point()
+        } else {
+            point
+        };
+        let preflight =
+            |point, remaining, admit: &mut dyn FnMut(OperatingPoint) -> Result<(), Error>| {
+                let projected = add_slot_costs(point, extra, remaining)
+                    .filter(|point| fits(*point))
+                    .ok_or_else(&over_budget)?;
+                admit(projected)
+            };
+        preflight(point, config.slots - 1, admit)?;
+        let directory = spill_dir.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&directory).map_err(state_error)?;
+        let directory = Arc::new(PoolSpillDirectory(directory));
+        let build = |executor, index: u32| {
+            MappedEngine::from_executor(
+                executor,
+                Arc::clone(&model_path),
+                config.n_ctx,
+                device,
+                host,
+                epoch,
+                Some(directory.0.join(index.to_string())),
+                spill,
+                config.publication_interval_tokens,
+                Arc::clone(&cache_residency),
+                Some(Arc::clone(&directory)),
+            )
+        };
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(config.slots as usize)
+            .map_err(state_error)?;
+        slots.push(build(primary, 0)?);
+        for index in 1..config.slots {
+            // Recheck observed costs against the budget before each new
+            // allocation in case a preceding slot cost more than predicted.
+            preflight(point, config.slots - index, admit)?;
+            let executor = slots[0]
+                .state
+                .lock()
+                .executor
+                .new_slot()
+                .map_err(state_error)?;
+            let measured = executor.operating_point();
+            let accounted = OperatingPoint {
+                context_bytes: measured.context_bytes.max(extra.context_bytes),
+                host_bytes: measured.host_bytes.max(extra.host_bytes),
+                device_bytes: measured.device_bytes.max(extra.device_bytes),
+                ..measured
+            };
+            point = add_slot_costs(point, accounted, 1)
+                .filter(|point| fits(*point))
+                .ok_or_else(&over_budget)?;
+            slots.push(build(executor, index)?);
+        }
+        Ok((Arc::new(Self { slots }), point))
+    }
+}
+
+impl InferenceEngine for MappedPool {
+    fn start_session(&self, request: EngineRequest) -> Result<Box<dyn ExecutionSession>, Error> {
+        self.start_session_on_slot(request, 0)
+    }
+
+    fn start_session_on_slot(
+        &self,
+        request: EngineRequest,
+        slot: usize,
+    ) -> Result<Box<dyn ExecutionSession>, Error> {
+        self.slots
+            .get(slot)
+            .ok_or_else(|| Error::State(format!("execution slot {slot} is unavailable")))?
+            .start_session(request)
+    }
+
+    fn demote_inactive(&self) -> Result<usize, Error> {
+        self.slots.iter().try_fold(0usize, |total, slot| {
+            Ok(total.saturating_add(slot.demote_inactive()?))
+        })
+    }
+
+    fn accelerator_allocations(
+        &self,
+    ) -> Result<Vec<cusco_executor::AcceleratorAllocation>, TelemetryUnavailable> {
+        let mut allocations = Vec::new();
+        for slot in &self.slots {
+            allocations.extend(slot.accelerator_allocations()?);
+        }
+        Ok(allocations)
+    }
+
+    fn context_slots(&self) -> Result<Option<ContextSlotOccupancy>, TelemetryUnavailable> {
+        let mut total = ContextSlotOccupancy::default();
+        for slot in &self.slots {
+            let Some(occupancy) = slot.context_slots()? else {
+                return Ok(None);
+            };
+            total.used = total.used.saturating_add(occupancy.used);
+            total.total = total.total.saturating_add(occupancy.total);
+        }
+        Ok(Some(total))
     }
 }
 
@@ -1114,7 +1474,121 @@ mod tests {
             size_bytes: 1,
             block_count: 1,
             epoch: 1,
+            projector: None,
         }
+    }
+
+    #[test]
+    fn pool_costs_charge_weights_once_and_context_buffers_for_each_slot() {
+        let extra = OperatingPoint {
+            model_bytes: 0,
+            context_bytes: 8,
+            device_bytes: 10,
+            host_bytes: 6,
+            gpu_layers: 1,
+            model_layers: 1,
+            competent: true,
+        };
+        let primary = OperatingPoint {
+            model_bytes: 100,
+            device_bytes: 110,
+            host_bytes: 106,
+            ..extra
+        };
+        let three = add_slot_costs(primary, extra, 2).unwrap();
+        assert_eq!(three.model_bytes, 100);
+        assert_eq!(three.context_bytes, 24);
+        assert_eq!(three.device_bytes, 130);
+        assert_eq!(three.host_bytes, 118);
+        assert!(
+            add_slot_costs(
+                primary,
+                OperatingPoint {
+                    host_bytes: u64::MAX,
+                    ..extra
+                },
+                1
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn mapped_pool_uses_independent_full_windows_and_spill_owners() {
+        let model = model();
+        let spill = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&spill).unwrap();
+        let config = crate::ResidencyConfig {
+            device_bytes: 1 << 24,
+            host_bytes: 1 << 24,
+            storage_bytes: 1 << 24,
+            context_reserve_bytes: 1 << 16,
+            n_ctx: 128,
+            slots: 2,
+            publication_interval_tokens: 16,
+            gpu_layers: 0,
+            require_competent: false,
+        };
+        let mut projected = None;
+        let (pool, point) = MappedPool::open(
+            &model.path,
+            config,
+            ModelEpoch(model.epoch),
+            model.size_bytes,
+            &spill,
+            None,
+            Arc::new(CacheResidency::default()),
+            &mut |point| {
+                projected = Some(point);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(point.model_bytes, model.size_bytes);
+        assert!(point.context_bytes >= projected.unwrap().context_bytes);
+        // The deterministic executor does not expose native occupancy.
+        assert_eq!(pool.context_slots().unwrap(), None);
+        let first = pool.slots[0].state.lock().spill_dir.clone().unwrap();
+        let second = pool.slots[1].state.lock().spill_dir.clone().unwrap();
+        assert_ne!(first, second);
+        assert!(first.is_dir() && second.is_dir());
+
+        // Both contexts can evaluate a prompt plus one generated token at
+        // the full window boundary, without seeing each other's publications.
+        let prompt_tokens = config.n_ctx as usize - 1;
+        let request = || test_request(&model, "a".repeat(prompt_tokens), 1, &[]);
+        let run = |mut session: Box<dyn ExecutionSession>| loop {
+            if let SessionStep::Finished(output) = session.step().unwrap() {
+                break output;
+            }
+        };
+        let first_session = pool.start_session_on_slot(request(), 0).unwrap();
+        let second_session = pool.start_session_on_slot(request(), 1).unwrap();
+        let outputs = std::thread::scope(|scope| {
+            let first = scope.spawn(move || run(first_session));
+            let second = scope.spawn(move || run(second_session));
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(outputs[0].cached_tokens, 0);
+        assert_eq!(outputs[1].cached_tokens, 0);
+        for (slot, output) in outputs.iter().enumerate() {
+            assert_eq!(output.evaluated_tokens, prompt_tokens);
+            let mut overflow = pool
+                .start_session_on_slot(
+                    test_request(&model, "a".repeat(config.n_ctx as usize), 1, &[]),
+                    slot,
+                )
+                .unwrap();
+            assert!(matches!(
+                overflow.step(),
+                Err(Error::State(message)) if message == "request exceeds model context capacity"
+            ));
+        }
+        assert_eq!(outputs[0].successor_tokens, outputs[1].successor_tokens);
+        assert!(pool.start_session_on_slot(request(), 2).is_err());
+        drop(pool);
+        assert!(!first.exists() && !second.exists());
+        fs::remove_dir(spill).unwrap();
     }
 
     #[test]
@@ -1224,6 +1698,7 @@ mod tests {
         EngineRequest {
             model: model.clone(),
             prompt: prompt.into(),
+            images: Vec::new(),
             max_tokens,
             prior_tokens: prior_tokens.to_vec(),
             sampling: Default::default(),
@@ -1519,6 +1994,72 @@ mod tests {
     }
 
     #[test]
+    fn dropping_cancelled_vision_branch_preserves_an_interleaved_text_branch() {
+        let engine = MappedEngine::open("mock://deterministic", 4096, 0, 1 << 30, 1 << 30).unwrap();
+        let mut model = model();
+        model.projector = Some(crate::ProjectorRecord {
+            identity: "test".into(),
+            path: "unused".into(),
+            sha256: String::new(),
+            size: 0,
+            reason: "test".into(),
+        });
+        let mut request = test_request(&model, "<__cusco_image__>describe", 2, &[]);
+        request.images.push(crate::AdmittedImage {
+            digest: "test".into(),
+            mime_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            pixels: 1,
+            has_alpha: false,
+            bytes: Arc::from([]),
+        });
+        let mut vision = engine.start_mapped_session(request).unwrap();
+        assert!(matches!(vision.step().unwrap(), SessionStep::Progress(_)));
+        assert!(vision.logical_context.is_none());
+        assert!(vision.parent.is_none());
+        assert!(vision.tokens.is_empty());
+
+        let mut text = engine
+            .start_mapped_session(test_request(&model, "interleaved text".repeat(4), 2, &[]))
+            .unwrap();
+        assert!(matches!(text.step().unwrap(), SessionStep::Progress(_)));
+        assert!(matches!(text.step().unwrap(), SessionStep::Progress(_)));
+        let published = text.parent.expect("text prefill published a prefix");
+        let (binding, published_identity) = {
+            let state = engine.state.lock();
+            let binding = state.physical.active_binding(EXECUTION_SLOT);
+            assert_eq!(binding.unwrap().1, published);
+            let native = state.resident[&published].native.as_ref().unwrap();
+            (binding, native.identity())
+        };
+        let text_identity = text.active_mapping.as_ref().unwrap().identity();
+        let text_context = text.logical_context.unwrap();
+        vision.request.control.cancel();
+        assert!(vision.step().is_err());
+        drop(vision);
+        assert_eq!(
+            engine
+                .state
+                .lock()
+                .executor
+                .mapping_metrics()
+                .active_identity,
+            text_identity
+        );
+        drop(text);
+        let state = engine.state.lock();
+        assert!(state.logical.context(text_context).is_none());
+        assert_eq!(state.physical.active_binding(EXECUTION_SLOT), binding);
+        assert_eq!(
+            state.executor.mapping_metrics().active_identity,
+            published_identity
+        );
+        assert_eq!(state.executor.mapping_metrics().resident_mappings, 2);
+        assert_eq!(state.metrics.published_blocks, 1);
+    }
+
+    #[test]
     fn linear_publication_snapshots_do_not_switch_the_active_branch() {
         let engine = MappedEngine::open("mock://deterministic", 4096, 0, 1 << 30, 1 << 30).unwrap();
         engine
@@ -1705,7 +2246,9 @@ mod tests {
             .0;
         assert!(second.usage.cached_tokens >= 32);
         assert!(second.usage.evaluated_tokens < durable.native_tokens.len());
+        assert!(second.usage.cached_tokens <= second.usage.input_tokens);
         for usage in [&first.usage, &second.usage] {
+            assert_eq!(usage.input_tokens, usage.prefill.total_tokens);
             assert_eq!(usage.prefill.cached_tokens, usage.cached_tokens);
             assert_eq!(usage.prefill.uncached_tokens, usage.evaluated_tokens);
             assert_eq!(

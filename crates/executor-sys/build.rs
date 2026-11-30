@@ -26,6 +26,7 @@ fn main() {
         println!("cargo:rustc-link-lib=static=cusco_executor");
         if let Ok(llama) = env::var("CUSCO_LLAMA_LIB_DIR") {
             println!("cargo:rustc-link-search=native={llama}");
+            println!("cargo:rustc-link-lib=dylib=mtmd");
             println!("cargo:rustc-link-lib=dylib=llama");
             println!("cargo:rustc-link-lib=dylib=ggml");
             println!("cargo:rustc-link-lib=dylib=ggml-base");

@@ -1,14 +1,29 @@
 {
   "schema_version": 1,
-  "runner_revision": "ec5990a76ad7bbe7279bc75fb5af36cb26cd765d",
+  "runner_revision": "0c2f95115b09f3d4df34a76d1998b925d01757e0",
   "profile": "openai_api",
   "probes": {
+    "chat.context.long_cached": "fail",
     "chat.core.messages": "pass",
     "chat.streaming.lifecycle": "pass",
-    "responses.core.message_input": "fail",
-    "responses.core.simple_text": "fail",
-    "responses.streaming.lifecycle": "fail",
-    "tools.call_result_continuation": "fail",
-    "vision.data_url": "fail"
+    "chat.structured.strict_parse": "pass",
+    "errors.invalid_previous_response": "pass",
+    "errors.invalid_tool_schema": "pass",
+    "responses.context.long_cached": "fail",
+    "responses.context.stateless_replay": "fail",
+    "responses.core.message_input": "pass",
+    "responses.core.simple_text": "pass",
+    "responses.streaming.incomplete": "pass",
+    "responses.streaming.lifecycle": "pass",
+    "responses.structured.strict_parse": "pass",
+    "tools.call_multiple": "fail",
+    "tools.call_result_continuation": "pass",
+    "tools.call_streaming": "pass",
+    "tools.container.generated_javascript": "fail",
+    "tools.container.shell": "fail",
+    "tools.file_search.lifecycle": "fail",
+    "tools.web_search.lifecycle": "fail",
+    "vision.data_url": "pass",
+    "vision.transport_variants": "fail"
   }
 }

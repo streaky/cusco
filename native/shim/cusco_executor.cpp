@@ -4,15 +4,20 @@
 // llama_memory_breakdown_data when updating the pinned llama.cpp revision.
 #include "llama-ext.h"
 #include "ggml-backend.h"
+#include "mtmd-helper.h"
 #include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <unordered_set>
 #include <vector>
 
@@ -90,7 +95,19 @@ struct cusco_prepared_mapping {
     bool committed;
     std::vector<uint8_t> state;
 };
+struct shared_model {
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model{nullptr, llama_model_free};
+    // Protects weight attribution only; never held during backend work.
+    std::mutex slots_mutex;
+    cusco_executor * slots = nullptr;
+    bool restrict_device = false;
+    ggml_backend_dev_t selected = nullptr;
+};
+
 struct cusco_executor {
+    // Kept alive until this slot's context has synchronized and been freed.
+    std::shared_ptr<shared_model> shared;
+    cusco_executor * next_slot;
     llama_model * model;
     llama_context * ctx;
     const llama_vocab * vocab;
@@ -107,6 +124,10 @@ struct cusco_executor {
     // Logical mappings lease native sequence zero only while active.
     uint64_t mapping_epoch;
     uint64_t measured_device_bytes;
+    uint64_t measured_host_bytes;
+    uint32_t requested_context;
+    uint64_t device_weight_bytes;
+    uint64_t host_weight_bytes;
     uint64_t reference_switches;
     uint64_t mapping_fork_bytes_copied;
     uint64_t mapping_export_bytes_copied;
@@ -115,6 +136,11 @@ struct cusco_executor {
     std::atomic_bool cancel;
     int32_t gpu_layers;
 };
+
+static bool charges_weights(const cusco_executor * executor) {
+    std::lock_guard<std::mutex> lock(executor->shared->slots_mutex);
+    return executor->shared->slots == executor;
+}
 
 struct cusco_sampler {
     cusco_executor * owner;
@@ -143,8 +169,13 @@ void cusco_executor_set_debug_logging(int32_t enabled) {
     llama_log_set(cusco_log_callback, &native_debug_enabled);
 }
 
+static void init_backend() {
+    static std::once_flag initialized;
+    std::call_once(initialized, llama_backend_init);
+}
+
 uint64_t cusco_executor_free_accelerator_bytes(void) {
-    llama_backend_init();
+    init_backend();
     uint64_t available = 0;
     const size_t count = ggml_backend_dev_count();
     for (size_t index = 0; index < count; ++index) {
@@ -163,7 +194,7 @@ void cusco_executor_visit_accelerator_memory(
     if (!visit) {
         return;
     }
-    llama_backend_init();
+    init_backend();
     const size_t count = ggml_backend_dev_count();
     for (size_t index = 0; index < count; ++index) {
         const auto device = ggml_backend_dev_get(index);
@@ -186,9 +217,11 @@ cusco_status cusco_executor_visit_accelerator_allocations(
         return CUSCO_OK;
     }
 
+    const bool charge_weights = charges_weights(executor);
     std::unordered_map<ggml_backend_dev_t, llama_memory_breakdown_data> allocations;
     for (const auto & [buft, bytes] : llama_get_memory_breakdown(executor->ctx)) {
-        if (bytes.total() == 0 || ggml_backend_buft_is_host(buft)) {
+        const auto weights = charge_weights ? bytes.model : 0;
+        if (weights + bytes.context + bytes.compute == 0 || ggml_backend_buft_is_host(buft)) {
             continue;
         }
         const auto device = ggml_backend_buft_get_device(buft);
@@ -196,7 +229,7 @@ cusco_status cusco_executor_visit_accelerator_allocations(
             continue;
         }
         auto & allocation = allocations[device];
-        allocation.model += bytes.model;
+        allocation.model += weights;
         allocation.context += bytes.context;
         allocation.compute += bytes.compute;
     }
@@ -234,6 +267,79 @@ uint32_t cusco_executor_context_slots(
     return 1;
 }
 
+static cusco_status create_slot(
+    std::shared_ptr<shared_model> shared, uint64_t identity, uint32_t n_ctx,
+    int32_t gpu_layers, cusco_executor ** out) {
+    auto executor = std::unique_ptr<cusco_executor, decltype(&cusco_executor_close)>(
+        new cusco_executor{}, cusco_executor_close);
+    executor->shared = std::move(shared);
+    executor->model = executor->shared->model.get();
+    executor->model_identity = identity;
+    executor->requested_context = n_ctx;
+    executor->gpu_layers = gpu_layers;
+    executor->block_table.emplace(0, 0);
+    executor->positions.emplace(0, 0);
+    executor->published_mappings.insert(0);
+    auto root = std::unique_ptr<cusco_representation>(
+        new cusco_representation{executor.get(), 0, 0, 1, 0, {}});
+    executor->representations.emplace(0, root.get());
+    root.release();
+    executor->next_mapping = 1;
+    executor->mapping_epoch = 1;
+
+    if (executor->model) {
+        // The pinned backend's test-thread-safety.cpp creates single-sequence
+        // contexts over the same model and decodes concurrently. Each context
+        // creates its own scheduler/backends; CUDA streams, graph captures
+        // (Relaxed mode) and allocator pools belong to those backend instances.
+        auto params = llama_context_default_params();
+        params.n_ctx = n_ctx;
+        params.n_batch = n_ctx;
+        params.n_seq_max = 1;
+        params.swa_full = true;
+        executor->ctx = llama_init_from_model(executor->model, params);
+        if (!executor->ctx) {
+            return CUSCO_BACKEND;
+        }
+        executor->vocab = llama_model_get_vocab(executor->model);
+        bool weights_on_device = false;
+        for (const auto & [buft, bytes] : llama_get_memory_breakdown(executor->ctx)) {
+            if (bytes.total() == 0) {
+                continue;
+            }
+            const uint64_t context_and_compute = bytes.context + bytes.compute;
+            const auto device = ggml_backend_buft_get_device(buft);
+            if (ggml_backend_buft_is_host(buft) || !is_gpu(device)) {
+                executor->measured_host_bytes += context_and_compute;
+                executor->host_weight_bytes += bytes.model;
+                continue;
+            }
+            if (executor->shared->restrict_device && device != executor->shared->selected) {
+                return CUSCO_BACKEND;
+            }
+            executor->measured_device_bytes += context_and_compute;
+            executor->device_weight_bytes += bytes.model;
+            weights_on_device |= bytes.model != 0;
+        }
+        if (executor->shared->selected && !weights_on_device) {
+            return CUSCO_BACKEND;
+        }
+        llama_set_abort_callback(executor->ctx, abort_decode, executor.get());
+    }
+    {
+        std::lock_guard<std::mutex> lock(executor->shared->slots_mutex);
+        auto *& head = executor->shared->slots;
+        if (head) {
+            executor->next_slot = head->next_slot;
+            head->next_slot = executor.get();
+        } else {
+            head = executor.get();
+        }
+    }
+    *out = executor.release();
+    return CUSCO_OK;
+}
+
 static cusco_status open_executor(
     const char * path,
     uint32_t n_ctx,
@@ -244,32 +350,16 @@ static cusco_status open_executor(
         return CUSCO_INVALID;
     }
     *out = nullptr;
+    const auto identity = hash_bytes(reinterpret_cast<const uint8_t *>(path), strlen(path));
     // Deterministic backend for model-free ABI lifecycle tests.
     if (strcmp(path, "mock://deterministic") == 0) {
         if (device_id) {
             return CUSCO_INVALID;
         }
-        auto * executor = new (std::nothrow) cusco_executor{};
-        if (!executor) {
-            return CUSCO_NOMEM;
-        }
-        executor->model_identity =
-            hash_bytes(reinterpret_cast<const uint8_t *>(path), strlen(path));
-        executor->block_table.emplace(0, 0);
-        executor->positions.emplace(0, 0);
-        executor->published_mappings.insert(0);
-        executor->representations.emplace(
-            0, new cusco_representation{executor, 0, 0, 1, 0, {}});
-        executor->active_mapping = 0;
-        executor->next_mapping = 1;
-        executor->gpu_layers = 0;
-        executor->mapping_epoch = 1;
-        executor->completion_fence = 0;
-        *out = executor;
-        return CUSCO_OK;
+        return create_slot(std::make_shared<shared_model>(), identity, n_ctx, 0, out);
     }
 
-    llama_backend_init();
+    init_backend();
     // For explicit CPU offload, validate the policy's device but pass an
     // empty list: llama otherwise initializes GPU backends even at zero layers.
     ggml_backend_dev_t devices[] = {nullptr, nullptr};
@@ -292,72 +382,18 @@ static cusco_status open_executor(
         model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
         model_params.main_gpu = 0;
     }
-    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
-        llama_model_load_from_file(path, model_params), llama_model_free);
-    if (!model) {
+    auto shared = std::make_shared<shared_model>();
+    shared->restrict_device = device_id || gpu_layers == 0;
+    shared->selected = devices[0];
+    shared->model.reset(llama_model_load_from_file(path, model_params));
+    if (!shared->model) {
         return CUSCO_BACKEND;
     }
 
-    auto context_params = llama_context_default_params();
-    context_params.n_ctx = n_ctx;
-    context_params.n_batch = n_ctx;
-    context_params.n_seq_max = 1;
-    context_params.swa_full = true;
-    std::unique_ptr<llama_context, decltype(&llama_free)> context(
-        llama_init_from_model(model.get(), context_params), llama_free);
-    if (!context) {
-        return CUSCO_BACKEND;
-    }
-    // Attribute only buffers owned by this executor. An ambient VRAM delta
-    // includes other opens and backend-global allocations not freed on unload.
-    uint64_t owned_device_bytes = 0;
-    bool weights_on_device = false;
-    for (const auto & [buft, bytes] : llama_get_memory_breakdown(context.get())) {
-        // CUDA's shared CPU-pinned buffer type is not GPU-resident.
-        if (bytes.total() == 0 || ggml_backend_buft_is_host(buft)) {
-            continue;
-        }
-        const auto device = ggml_backend_buft_get_device(buft);
-        if (!is_gpu(device)) {
-            continue;
-        }
-        if ((device_id || gpu_layers == 0) && device != devices[0]) {
-            return CUSCO_BACKEND;
-        }
-        owned_device_bytes += bytes.total();
-        weights_on_device |= bytes.model != 0;
-    }
-    if (devices[0] && !weights_on_device) {
-        return CUSCO_BACKEND;
-    }
-
-    std::unique_ptr<cusco_executor> executor(new (std::nothrow) cusco_executor{});
-    if (!executor) {
-        return CUSCO_NOMEM;
-    }
-    executor->model = model.get();
-    executor->ctx = context.get();
-    executor->vocab = llama_model_get_vocab(model.get());
-    executor->model_identity =
-        hash_bytes(reinterpret_cast<const uint8_t *>(path), strlen(path));
-    executor->block_table.emplace(0, 0);
-    executor->positions.emplace(0, 0);
-    executor->published_mappings.insert(0);
-    executor->representations.emplace(
-        0, new cusco_representation{executor.get(), 0, 0, 1, 0, {}});
-    executor->active_mapping = 0;
-    executor->next_mapping = 1;
-    executor->gpu_layers = device_id && gpu_layers < 0
-        ? llama_model_n_layer(model.get())
+    const int32_t placed_layers = device_id && gpu_layers < 0
+        ? llama_model_n_layer(shared->model.get())
         : gpu_layers;
-    executor->measured_device_bytes = owned_device_bytes;
-    executor->mapping_epoch = 1;
-    executor->completion_fence = 0;
-    llama_set_abort_callback(context.get(), abort_decode, executor.get());
-    context.release();
-    model.release();
-    *out = executor.release();
-    return CUSCO_OK;
+    return create_slot(std::move(shared), identity, n_ctx, placed_layers, out);
 } catch (const std::bad_alloc &) {
     return CUSCO_NOMEM;
 } catch (...) {
@@ -381,6 +417,22 @@ cusco_status cusco_executor_open_on_device(
     return open_executor(path, n_ctx, gpu_layers, device_id, out);
 }
 
+cusco_status cusco_executor_new_slot(const cusco_executor * source, cusco_executor ** out) try {
+    if (!out) {
+        return CUSCO_INVALID;
+    }
+    *out = nullptr;
+    if (!source) {
+        return CUSCO_INVALID;
+    }
+    return create_slot(source->shared, source->model_identity, source->requested_context,
+        source->gpu_layers, out);
+} catch (const std::bad_alloc &) {
+    return CUSCO_NOMEM;
+} catch (...) {
+    return CUSCO_BACKEND;
+}
+
 void cusco_executor_close(cusco_executor * executor) {
     if (!executor) {
         return;
@@ -389,9 +441,18 @@ void cusco_executor_close(cusco_executor * executor) {
         representation->owner = nullptr;
         delete representation;
     }
-    if (!is_mock(executor)) {
+    if (executor->ctx) {
         llama_free(executor->ctx);
-        llama_model_free(executor->model);
+    }
+    if (executor->shared) {
+        std::lock_guard<std::mutex> lock(executor->shared->slots_mutex);
+        auto ** link = &executor->shared->slots;
+        while (*link && *link != executor) {
+            link = &(*link)->next_slot;
+        }
+        if (*link) {
+            *link = executor->next_slot;
+        }
     }
     delete executor;
 }
@@ -472,27 +533,34 @@ cusco_status cusco_executor_model_architecture(
     return CUSCO_BACKEND;
 }
 
-cusco_operating_point cusco_executor_operating_point(const cusco_executor * executor) {
+static cusco_operating_point operating_point(const cusco_executor * executor, bool charge_weights) {
     if (is_mock(executor)) {
         return {0, 0, 0, 0, 0, 0, 1};
     }
-    const uint64_t model_bytes = llama_model_size(executor->model);
+    const uint64_t model_bytes = charge_weights
+        ? llama_model_size(executor->model)
+        : 0;
     const uint64_t context_bytes = llama_state_get_size(executor->ctx);
     const int32_t model_layers = llama_model_n_layer(executor->model);
     const int32_t placed_layers =
         std::max(0, std::min(executor->gpu_layers, model_layers));
-    const uint64_t host_bytes = placed_layers == 0
-        ? model_bytes + context_bytes
-        : model_bytes;
     return {
         model_bytes,
         context_bytes,
-        executor->measured_device_bytes,
-        host_bytes,
+        executor->measured_device_bytes + (charge_weights ? executor->device_weight_bytes : 0),
+        executor->measured_host_bytes + (charge_weights ? executor->host_weight_bytes : 0),
         executor->gpu_layers,
         model_layers,
         placed_layers >= model_layers ? 1u : 0u,
     };
+}
+
+cusco_operating_point cusco_executor_operating_point(const cusco_executor * executor) {
+    return operating_point(executor, charges_weights(executor));
+}
+
+cusco_operating_point cusco_executor_slot_operating_point(const cusco_executor * executor) {
+    return operating_point(executor, false);
 }
 
 cusco_status cusco_executor_tokenize(
@@ -732,6 +800,20 @@ cusco_status cusco_sampler_sample(
     return CUSCO_BACKEND;
 }
 
+static cusco_status read_decode_result(cusco_executor * executor, cusco_decode_result * out) {
+    llama_synchronize(executor->ctx);
+    const float * logits = llama_get_logits_ith(executor->ctx, -1);
+    const int32_t vocabulary = llama_vocab_n_tokens(executor->vocab);
+    if (!logits || vocabulary <= 0) {
+        return CUSCO_BACKEND;
+    }
+    executor->logits.assign(logits, logits + vocabulary);
+    const auto best = std::max_element(executor->logits.begin(), executor->logits.end());
+    *out = {executor->logits.data(), executor->logits.size(),
+        static_cast<int32_t>(best - executor->logits.begin())};
+    return CUSCO_OK;
+}
+
 cusco_status cusco_executor_decode(
     cusco_executor * executor,
     const int32_t * tokens,
@@ -762,38 +844,269 @@ cusco_status cusco_executor_decode(
         return CUSCO_OK;
     }
 
-    auto batch = llama_batch_init(static_cast<int32_t>(count), 0, 1);
-    batch.n_tokens = static_cast<int32_t>(count);
-    const int32_t sequence = executor->block_table.at(executor->active_mapping);
-    const size_t position = executor->positions.at(executor->active_mapping);
-    for (size_t i = 0; i < count; ++i) {
-        batch.token[i] = tokens[i];
-        batch.pos[i] = static_cast<llama_pos>(position + i);
-        batch.n_seq_id[i] = 1;
-        batch.seq_id[i][0] = sequence;
-        batch.logits[i] = i + 1 == count;
+    const size_t capacity = llama_n_ctx_seq(executor->ctx);
+    auto & position = executor->positions.at(executor->active_mapping);
+    if (position > capacity || count > capacity - position) {
+        return CUSCO_CONTEXT_LIMIT;
     }
-    const int result = llama_decode(executor->ctx, batch);
-    llama_batch_free(batch);
-
-    if (result == 2) {
-        return CUSCO_CANCELLED;
-    }
-    if (result != 0) {
+    // llama may pad the window beyond the configured logical batch size.
+    // Reuse one batch and request logits only for the final input token.
+    const size_t batch_size = std::min({count, size_t(llama_n_batch(executor->ctx)),
+        size_t(std::numeric_limits<int32_t>::max())});
+    if (batch_size == 0) {
         return CUSCO_BACKEND;
     }
-    executor->positions[executor->active_mapping] = position + count;
-    llama_synchronize(executor->ctx);
-    const float * logits = llama_get_logits_ith(executor->ctx, -1);
-    const int32_t vocabulary = llama_vocab_n_tokens(executor->vocab);
-    executor->logits.assign(logits, logits + vocabulary);
-    int32_t token = 0;
-    for (int32_t i = 1; i < vocabulary; ++i) {
-        if (executor->logits[i] > executor->logits[token]) {
-            token = i;
+    const int32_t sequence = executor->block_table.at(executor->active_mapping);
+    auto batch = llama_batch_init(static_cast<int32_t>(batch_size), 0, 1);
+    struct batch_guard {
+        llama_batch & batch;
+        ~batch_guard() { llama_batch_free(batch); }
+    } guard{batch};
+    for (size_t offset = 0; offset < count;) {
+        if (executor->cancel.exchange(false)) {
+            return CUSCO_CANCELLED;
+        }
+        const size_t chunk = std::min(batch_size, count - offset);
+        batch.n_tokens = static_cast<int32_t>(chunk);
+        for (size_t i = 0; i < chunk; ++i) {
+            batch.token[i] = tokens[offset + i];
+            batch.pos[i] = static_cast<llama_pos>(position + i);
+            batch.n_seq_id[i] = 1;
+            batch.seq_id[i][0] = sequence;
+            batch.logits[i] = offset + i + 1 == count;
+        }
+        const int result = llama_decode(executor->ctx, batch);
+        if (result == 2) {
+            return CUSCO_CANCELLED;
+        }
+        if (result != 0) {
+            return CUSCO_BACKEND;
+        }
+        position += chunk;
+        offset += chunk;
+    }
+    return read_decode_result(executor, out);
+} catch (const std::bad_alloc &) {
+    return CUSCO_NOMEM;
+} catch (...) {
+    return CUSCO_BACKEND;
+}
+
+// Only an empty active sequence can enter evaluation; a failure can therefore
+// discard partial KV/recurrent state without copying any prior state.
+struct vision_prefill_guard {
+    llama_context * ctx;
+    bool committed = false;
+    ~vision_prefill_guard() {
+        if (!committed) {
+            llama_synchronize(ctx);
+            llama_memory_clear(llama_get_memory(ctx), false);
         }
     }
-    *out = {executor->logits.data(), executor->logits.size(), token};
+};
+
+cusco_status cusco_executor_prefill_images(
+    cusco_executor * executor, const char * projector, const char * prompt, size_t prompt_len,
+    const cusco_rgb_image * images, size_t image_count, size_t max_output_tokens,
+    size_t context_limit, cusco_decode_result * out, size_t * prompt_tokens,
+    size_t * image_tokens) try {
+    if (!executor || !projector || !prompt || !images || image_count == 0
+        || !out || !prompt_tokens || !image_tokens || is_mock(executor)) {
+        return CUSCO_INVALID;
+    }
+    const auto cancelled = [&] { return executor->cancel.exchange(false); };
+    if (cancelled()) {
+        return CUSCO_CANCELLED;
+    }
+    auto & position = executor->positions.at(executor->active_mapping);
+    const auto sequence = executor->block_table.at(executor->active_mapping);
+    const auto memory = llama_get_memory(executor->ctx);
+    if (!memory || position != 0 || llama_memory_seq_pos_max(memory, sequence) >= 0) {
+        return CUSCO_INVALID;
+    }
+    constexpr char marker[] = "<__cusco_image__>";
+    const std::string_view text(prompt, prompt_len);
+    size_t markers = 0;
+    for (size_t at = text.find(marker); at != text.npos; at = text.find(marker, at + sizeof(marker) - 1)) {
+        ++markers;
+    }
+    if (markers != image_count) {
+        return CUSCO_INVALID;
+    }
+    for (size_t i = 0; i < image_count; ++i) {
+        const auto & image = images[i];
+        if (!image.pixels || image.width == 0 || image.height == 0
+            || image.width > std::numeric_limits<int32_t>::max()
+            || image.height > std::numeric_limits<int32_t>::max()
+            || std::numeric_limits<size_t>::max() / 3 / image.width < image.height
+            || size_t(image.width) * image.height * 3 != image.pixels_len) {
+            return CUSCO_INVALID;
+        }
+    }
+    const size_t capacity = std::min({context_limit, size_t(llama_n_ctx_seq(executor->ctx)),
+        size_t(std::numeric_limits<llama_pos>::max())});
+    if (max_output_tokens >= capacity) {
+        return CUSCO_CONTEXT_LIMIT;
+    }
+    const size_t budget = capacity - max_output_tokens;
+
+    // Request-scoped CPU projector: no stale selection or unaccounted GPU residency.
+    auto params = mtmd_context_params_default();
+    params.media_marker = marker;
+    params.use_gpu = false;
+    params.warmup = false;
+    params.print_timings = false;
+    params.n_threads = llama_n_threads_batch(executor->ctx);
+    params.progress_callback = [](float, void * user_data) {
+        return !static_cast<cusco_executor *>(user_data)->cancel.load();
+    };
+    params.progress_callback_user_data = executor;
+    // mtmd borrows only const text-model metadata and vocabulary. The
+    // projector and its scheduler are private to this request.
+    std::unique_ptr<mtmd_context, decltype(&mtmd_free)> vision(
+        mtmd_init_from_file(projector, executor->model, params), mtmd_free);
+    if (cancelled()) {
+        return CUSCO_CANCELLED;
+    }
+    if (!vision || !mtmd_support_vision(vision.get())) {
+        return CUSCO_BACKEND;
+    }
+
+    std::unique_ptr<mtmd_input_chunks, decltype(&mtmd_input_chunks_free)> chunks(
+        mtmd_input_chunks_init(), mtmd_input_chunks_free);
+    {
+        using bitmap_ptr = std::unique_ptr<mtmd_bitmap, decltype(&mtmd_bitmap_free)>;
+        std::vector<bitmap_ptr> bitmaps;
+        std::vector<const mtmd_bitmap *> inputs;
+        bitmaps.reserve(image_count);
+        inputs.reserve(image_count);
+        for (size_t i = 0; i < image_count; ++i) {
+            if (cancelled()) {
+                return CUSCO_CANCELLED;
+            }
+            const auto & image = images[i];
+            bitmaps.emplace_back(mtmd_bitmap_init(image.width, image.height, image.pixels), mtmd_bitmap_free);
+            inputs.push_back(bitmaps.back().get());
+        }
+        const mtmd_input_text input{
+            prompt, prompt_len, llama_vocab_get_add_bos(executor->vocab), true};
+        const int ret = mtmd_tokenize(vision.get(), chunks.get(), &input, inputs.data(), inputs.size());
+        if (cancelled()) {
+            return CUSCO_CANCELLED;
+        }
+        if (ret != 0) {
+            return CUSCO_BACKEND;
+        }
+    }
+
+    const size_t count = mtmd_input_chunks_size(chunks.get());
+    const auto batch_size = static_cast<int32_t>(std::min(512u, llama_n_batch(executor->ctx)));
+    if (batch_size == 0) {
+        return CUSCO_BACKEND;
+    }
+    size_t total_tokens = 0;
+    size_t media_tokens = 0;
+    size_t total_positions = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto * chunk = mtmd_input_chunks_get(chunks.get(), i);
+        const size_t tokens = mtmd_input_chunk_get_n_tokens(chunk);
+        const llama_pos positions = mtmd_input_chunk_get_n_pos(chunk);
+        if (positions < 0 || tokens > budget - total_tokens || size_t(positions) > budget - total_positions) {
+            return CUSCO_CONTEXT_LIMIT;
+        }
+        total_tokens += tokens;
+        total_positions += positions;
+        const auto type = mtmd_input_chunk_get_type(chunk);
+        if (type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+            // Non-causal vision attention requires an entire image per physical batch.
+            if (mtmd_decode_use_non_causal(vision.get(), chunk)
+                && tokens > std::min(size_t(batch_size), size_t(llama_n_ubatch(executor->ctx)))) {
+                return CUSCO_CONTEXT_LIMIT;
+            }
+            media_tokens += tokens;
+        } else if (type != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            return CUSCO_INVALID;
+        }
+    }
+    // The mtmd image decoder does not produce logits.
+    // A rendered generation prompt supplies this suffix (or the model's image end does).
+    if (media_tokens == 0 || count == 0) {
+        return CUSCO_INVALID;
+    }
+    const auto * tail = mtmd_input_chunks_get(chunks.get(), count - 1);
+    if (mtmd_input_chunk_get_type(tail) != MTMD_INPUT_CHUNK_TYPE_TEXT
+        || mtmd_input_chunk_get_n_tokens(tail) == 0) {
+        return CUSCO_INVALID;
+    }
+
+    vision_prefill_guard transaction{executor->ctx};
+    struct text_batch {
+        llama_batch batch;
+        ~text_batch() { llama_batch_free(batch); }
+    } text_tokens{llama_batch_init(batch_size, 0, 1)};
+    llama_pos next = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (cancelled()) {
+            return CUSCO_CANCELLED;
+        }
+        const auto * chunk = mtmd_input_chunks_get(chunks.get(), i);
+        if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            size_t count_tokens = 0;
+            const auto * tokens = mtmd_input_chunk_get_tokens_text(chunk, &count_tokens);
+            auto & batch = text_tokens.batch;
+            for (size_t offset = 0; offset < count_tokens;) {
+                batch.n_tokens = static_cast<int32_t>(std::min(size_t(batch_size), count_tokens - offset));
+                for (int32_t j = 0; j < batch.n_tokens; ++j) {
+                    batch.token[j] = tokens[offset++];
+                    batch.pos[j] = next++;
+                    batch.n_seq_id[j] = 1;
+                    batch.seq_id[j][0] = sequence;
+                    batch.logits[j] = i + 1 == count && offset == count_tokens;
+                }
+                const int ret = llama_decode(executor->ctx, batch);
+                if (cancelled() || ret == 2) {
+                    return CUSCO_CANCELLED;
+                }
+                if (ret != 0) {
+                    return CUSCO_BACKEND;
+                }
+            }
+        } else {
+            const int encoded = mtmd_encode_chunk(vision.get(), chunk);
+            if (cancelled()) {
+                return CUSCO_CANCELLED;
+            }
+            if (encoded != 0) {
+                return CUSCO_BACKEND;
+            }
+            const int ret = mtmd_helper_decode_image_chunk(
+                vision.get(), executor->ctx, chunk, mtmd_get_output_embd(vision.get()),
+                next, sequence, batch_size, &next,
+                [](llama_batch, void * data) {
+                    return static_cast<cusco_executor *>(data)->cancel.load() ? 2 : 0;
+                }, executor);
+            if (cancelled() || ret == 2) {
+                return CUSCO_CANCELLED;
+            }
+            if (ret != 0) {
+                return CUSCO_BACKEND;
+            }
+        }
+    }
+    if (next < 0 || size_t(next) != total_positions) {
+        return CUSCO_BACKEND;
+    }
+    const auto result = read_decode_result(executor, out);
+    if (cancelled()) {
+        return CUSCO_CANCELLED;
+    }
+    if (result != CUSCO_OK) {
+        return result;
+    }
+    position = total_positions;
+    *prompt_tokens = total_tokens;
+    *image_tokens = media_tokens;
+    transaction.committed = true;
     return CUSCO_OK;
 } catch (const std::bad_alloc &) {
     return CUSCO_NOMEM;

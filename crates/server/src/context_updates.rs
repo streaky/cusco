@@ -111,7 +111,8 @@ pub fn apply(
                     }],
                 })
             }
-            ResponseInputItem::FunctionCallOutput { .. }
+            ResponseInputItem::ImageMessage { .. }
+            | ResponseInputItem::FunctionCallOutput { .. }
             | ResponseInputItem::FunctionCall { .. } => unreachable!("validated above"),
         })
         .collect();
@@ -125,6 +126,7 @@ pub fn apply(
         status: "completed".into(),
         store: true,
         previous_response_id: Some(request.base_response_id.clone()),
+        prompt_cache_key: None,
         input: items.to_vec(),
         output,
         tools: base.tools,
@@ -188,6 +190,7 @@ mod tests {
             status: "completed".into(),
             store: true,
             previous_response_id: None,
+            prompt_cache_key: None,
             input: vec![],
             output: vec![],
             tools: vec![],

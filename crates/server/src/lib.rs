@@ -233,6 +233,8 @@ pub struct ContextRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_tokens: Vec<i32>,
 }
+pub use cusco_model_registry::ProjectorRecord;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelRecord {
     pub id: String,
@@ -249,6 +251,8 @@ pub struct ModelRecord {
     pub block_count: u32,
     #[serde(default)]
     pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projector: Option<ProjectorRecord>,
 }
 #[derive(Clone, Debug)]
 struct RuntimeState {
@@ -563,6 +567,7 @@ impl Drop for AbortRegistration<'_> {
 pub struct EngineRequest {
     pub model: ModelRecord,
     pub prompt: String,
+    pub images: Vec<AdmittedImage>,
     pub max_tokens: usize,
     pub prior_tokens: Vec<i32>,
     pub sampling: SamplingConfig,
@@ -634,6 +639,29 @@ pub trait ExecutionSession: Send {
 pub trait InferenceEngine: Send + Sync {
     fn start_session(&self, request: EngineRequest) -> Result<Box<dyn ExecutionSession>, Error>;
 
+    /// Number of independently schedulable contexts for this canonical model epoch.
+    /// The scheduler calls this on a worker because it may require placement or loading.
+    fn execution_slots(
+        &self,
+        _model: &ModelRecord,
+        control: &RequestControl,
+    ) -> Result<u32, Error> {
+        control.check()?;
+        Ok(1)
+    }
+
+    /// Starts a session bound to the requested zero-based context index for its lifetime.
+    fn start_session_on_slot(
+        &self,
+        request: EngineRequest,
+        slot: usize,
+    ) -> Result<Box<dyn ExecutionSession>, Error> {
+        if slot != 0 {
+            return Err(Error::State("execution slot is out of range".into()));
+        }
+        self.start_session(request)
+    }
+
     fn generate(
         &self,
         request: EngineRequest,
@@ -672,6 +700,11 @@ pub trait InferenceEngine: Send + Sync {
 
     fn residency_status(&self) -> Option<Value> {
         None
+    }
+
+    #[doc(hidden)]
+    fn sizing_snapshot(&self) -> Result<management::SizingSnapshot, TelemetryUnavailable> {
+        Err(TelemetryUnavailable::Unsupported)
     }
 
     /// Samples actual accelerator allocations without waiting for an inference quantum.
@@ -768,6 +801,11 @@ impl ExecutionSession for DeterministicSession {
 impl InferenceEngine for DeterministicEngine {
     fn start_session(&self, request: EngineRequest) -> Result<Box<dyn ExecutionSession>, Error> {
         request.control.check()?;
+        if !request.images.is_empty() {
+            return Err(Error::BadRequest(
+                "image_unsupported: deterministic engine does not evaluate images".into(),
+            ));
+        }
         let pieces = request
             .prompt
             .split_whitespace()
@@ -961,6 +999,7 @@ pub struct Server {
     engine: Arc<dyn InferenceEngine>,
     lifecycle: lifecycle::ModelLifecycleService,
     vision: Arc<Mutex<VisionConfig>>,
+    vision_retained_bytes: Arc<Mutex<u64>>,
     hosted_tools: Arc<Mutex<Arc<dyn HostedToolExecutor>>>,
     response_service: responses::ResponseService,
 }
@@ -1011,6 +1050,7 @@ impl Server {
             lifecycle: lifecycle::ModelLifecycleService::new(engine.clone()),
             engine,
             vision: Arc::new(Mutex::new(VisionConfig::default())),
+            vision_retained_bytes: Arc::new(Mutex::new(0)),
             hosted_tools: Arc::new(Mutex::new(hosted_tools::disabled_hosted_tools())),
             response_service: responses::ResponseService::new(Arc::new(response_store)),
         })
@@ -1346,7 +1386,7 @@ impl Server {
         control: Arc<RequestControl>,
     ) -> Result<(InferResponse, Vec<StreamEvent>), Error> {
         let admission = self.try_admit(request_id, control)?;
-        let result = self.infer_reserved(request_id, req);
+        let result = self.infer_reserved(request_id, req, vision::RetainedImages::default());
         drop(admission);
         result
     }
@@ -1367,6 +1407,7 @@ impl Server {
         &self,
         request_id: &str,
         req: InferRequest,
+        images: vision::RetainedImages,
     ) -> Result<(InferResponse, Vec<StreamEvent>), Error> {
         let stops = self.effective_stop_sequences(&req)?;
         let frontier =
@@ -1381,7 +1422,7 @@ impl Server {
             execution_session_id,
         }];
         let (response, terminal) =
-            self.infer_admitted(request_id, req, successor_id, frontier, |event| {
+            self.infer_admitted(request_id, req, images, successor_id, frontier, |event| {
                 events.push(event);
                 Ok(())
             })?;
@@ -1396,7 +1437,13 @@ impl Server {
         admission: AdmissionGuard,
     ) -> Result<(StreamEvent, tokio::sync::mpsc::Receiver<StreamEvent>), Error> {
         let (started, receiver, _worker) = self
-            .infer_stream_reserved_with_compaction(request_id, req, admission, None)
+            .infer_stream_reserved_with_compaction(
+                request_id,
+                req,
+                vision::RetainedImages::default(),
+                admission,
+                None,
+            )
             .await?;
         Ok((started, receiver))
     }
@@ -1404,6 +1451,7 @@ impl Server {
         &self,
         request_id: String,
         req: InferRequest,
+        images: vision::RetainedImages,
         admission: AdmissionGuard,
         compaction_permit: Option<PrequeuePermit>,
     ) -> Result<
@@ -1433,7 +1481,7 @@ impl Server {
             let _admission = admission;
             let _compaction_permit = compaction_permit;
             let emit_control = control.clone();
-            match server.infer_admitted(&request_id, req, successor_id, frontier, |event| {
+            match server.infer_admitted(&request_id, req, images, successor_id, frontier, |event| {
                 sender.blocking_send(event).map_err(|_| {
                     emit_control.cancel();
                     Error::Cancelled
@@ -1600,10 +1648,23 @@ impl Server {
         &self,
         request_id: &str,
         mut req: InferRequest,
+        images: vision::RetainedImages,
         successor_id: ContextId,
         mut frontier: GenerationFrontier,
         mut emit: impl FnMut(StreamEvent) -> Result<(), Error>,
     ) -> Result<(InferResponse, StreamEvent), Error> {
+        let has_images = !images.items.is_empty();
+        if has_images && (req.context_id.is_some() || req.compaction.is_some()) {
+            return Err(Error::BadRequest(
+                "image_unsupported: image inputs cannot use token context continuation or compaction".into(),
+            ));
+        }
+        if req.prompt.matches(vision::IMAGE_MARKER).count() != images.items.len() {
+            return Err(Error::BadRequest(
+                "prompt contains a reserved image marker or does not preserve image positions"
+                    .into(),
+            ));
+        }
         if let Some(compaction) = req.compaction.as_mut()
             && let Some(declaration_id) = compaction.declaration_id.clone()
         {
@@ -1701,6 +1762,7 @@ impl Server {
                         EngineRequest {
                             model: model.clone(),
                             prompt: proposal.resulting_tokens.join(" "),
+                            images: Vec::new(),
                             max_tokens: 0,
                             prior_tokens: Vec::new(),
                             sampling: req.sampling,
@@ -1727,6 +1789,7 @@ impl Server {
             EngineRequest {
                 model: model.clone(),
                 prompt: req.prompt.clone(),
+                images: images.items,
                 max_tokens: req.max_tokens,
                 prior_tokens,
                 sampling: req.sampling,
@@ -1765,8 +1828,10 @@ impl Server {
         {
             return Err(Error::Deadline);
         }
-        logical_context_tokens.extend(req.prompt.split_whitespace().map(str::to_owned));
-        logical_context_tokens.extend(frontier.text.split_whitespace().map(str::to_owned));
+        if !has_images {
+            logical_context_tokens.extend(req.prompt.split_whitespace().map(str::to_owned));
+            logical_context_tokens.extend(frontier.text.split_whitespace().map(str::to_owned));
+        }
         let EngineOutput {
             successor_tokens,
             input_tokens,
@@ -1775,7 +1840,10 @@ impl Server {
             prefill,
         } = generated;
         let mut guard = self.inner.lock();
-        let context_id = if let Some(context) = context {
+        // An image prefill has no token-only representation to replay.
+        let context_id = if has_images {
+            successor_id
+        } else if let Some(context) = context {
             let stored = guard
                 .durable
                 .contexts
@@ -1880,6 +1948,7 @@ mod tests {
             size_bytes: 5,
             block_count: 1,
             epoch: 0,
+            projector: None,
         })
         .unwrap();
         (s, d)
@@ -1922,12 +1991,7 @@ mod tests {
 
         assert_eq!(
             server.effective_stop_sequences(&request).unwrap(),
-            vec![
-                "custom",
-                "<end_of_turn>",
-                "</end_of_turn>",
-                "</start_of_turn>",
-            ]
+            vec!["custom", "<turn|>", "<eos>", "<|tool_response>"]
         );
         fs::remove_dir_all(directory).unwrap();
     }
@@ -2191,6 +2255,7 @@ mod tests {
             size_bytes: 6,
             block_count: 1,
             epoch: 0,
+            projector: None,
         })
         .unwrap();
         s.alias_model("m", "stable".into()).unwrap();
@@ -2236,17 +2301,13 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(
-            prompt.contains(
-                "You must call the `lookup` function.<end_of_turn>\n<start_of_turn>model\n"
-            )
-        );
+        assert!(prompt.contains("You must call the `lookup` function.<turn|>\n<|turn>model\n"));
         assert!(!prompt.ends_with("function."));
     }
     #[test]
     fn responses_tool_result_instructions_prevent_duplicate_calls() {
-        let mut prompt = "<start_of_turn>user\nTool result for call_1: blue<end_of_turn>\n\
-             <start_of_turn>model\n"
+        let mut prompt = "<|turn>user\nTool result for call_1: blue<turn|>\n\
+             <|turn>model\n"
             .to_string();
         append_tool_instructions(
             "gemma4",
@@ -2265,9 +2326,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            prompt.contains(
-                "Use it to answer the user; do not repeat a completed call.<end_of_turn>"
-            )
+            prompt.contains("Use it to answer the user; do not repeat a completed call.<turn|>")
         );
     }
 
@@ -2660,6 +2719,7 @@ mod tests {
             .infer_stream_reserved_with_compaction(
                 "streamed".into(),
                 canonical_request,
+                vision::RetainedImages::default(),
                 admission,
                 None,
             )
@@ -3032,9 +3092,9 @@ mod tests {
         let (server, directory) = setup();
         let source = server
             .import_context(vec![
-                "<start_of_turn>system".into(),
+                "<|turn>system".into(),
                 "policy".into(),
-                "<start_of_turn>user".into(),
+                "<|turn>user".into(),
                 "older question".into(),
             ])
             .unwrap();
@@ -3071,9 +3131,9 @@ mod tests {
         let (server, directory) = setup();
         let source = server
             .import_context(vec![
-                "<start_of_turn>system".into(),
+                "<|turn>system".into(),
                 "policy".into(),
-                "<start_of_turn>user".into(),
+                "<|turn>user".into(),
                 "older question".into(),
             ])
             .unwrap();
@@ -3110,17 +3170,18 @@ mod tests {
                 size_bytes: 5,
                 block_count: 1,
                 epoch: 0,
+                projector: None,
             })
             .unwrap();
         let source = server
             .import_context(vec![
-                "<start_of_turn>system".into(),
+                "<|turn>system".into(),
                 "policy".into(),
-                "<start_of_turn>user".into(),
+                "<|turn>user".into(),
                 "older question".into(),
-                "<start_of_turn>assistant".into(),
+                "<|turn>model".into(),
                 "older answer".into(),
-                "<start_of_turn>user".into(),
+                "<|turn>user".into(),
                 "discard me".into(),
             ])
             .unwrap();
@@ -3158,17 +3219,18 @@ mod tests {
                 size_bytes: 5,
                 block_count: 1,
                 epoch: 0,
+                projector: None,
             })
             .unwrap();
         let source = server
             .import_context(vec![
-                "<start_of_turn>system".into(),
+                "<|turn>system".into(),
                 "policy".into(),
-                "<start_of_turn>user".into(),
+                "<|turn>user".into(),
                 "older question".into(),
-                "<start_of_turn>assistant".into(),
+                "<|turn>model".into(),
                 "older answer".into(),
-                "<start_of_turn>user".into(),
+                "<|turn>user".into(),
                 "discard me".into(),
             ])
             .unwrap();

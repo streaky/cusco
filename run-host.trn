@@ -233,11 +233,13 @@ async function build-host built-service throws throwable; entries ref list of en
     llama = build + '/llama'
     shim = build + '/shim'
     configure = list; '-S', source, '-B', llama, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', c-launcher, cxx-launcher, '-DCMAKE_CUDA_COMPILER_LAUNCHER=' + launcher, '-DGGML_CCACHE=OFF', '-DGGML_CUDA=' + backend, '-DLLAMA_BUILD_TESTS=OFF', '-DLLAMA_BUILD_EXAMPLES=OFF', '-DLLAMA_BUILD_TOOLS=OFF'
+    configure.append; '-DLLAMA_BUILD_MTMD=ON'
+    configure.append; '-DMTMD_VIDEO=OFF'
     if backend == 'ON'
         # The supported local architectures; release builds override the list.
         configure.append; '-DCMAKE_CUDA_ARCHITECTURES=' + (setting; entries, 'CUSCO_CUDA_ARCHITECTURES', '61;70')
     await command; 'cmake', move configure, settings
-    await command; 'cmake', (list; '--build', llama, '--target', 'llama'), settings
+    await command; 'cmake', (list; '--build', llama, '--target', 'mtmd'), settings
     await command; 'cmake', (list; '-S', 'native', '-B', shim, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', c-launcher, cxx-launcher, '-DLLAMA_SOURCE_DIR=' + source, '-DLLAMA_BUILD_DIR=' + llama), settings
     await command; 'cmake', (list; '--build', shim, '--target', 'cusco_executor'), settings
 

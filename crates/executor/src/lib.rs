@@ -2,6 +2,7 @@ use cusco_executor_sys as sys;
 use serde::Serialize;
 use std::{
     ffi::{CStr, CString, c_char, c_void},
+    path::Path,
     ptr::NonNull,
     sync::Arc,
 };
@@ -21,6 +22,8 @@ pub enum Error {
     Incompatible,
     #[error("restore failed and the prior binding could not be recovered")]
     RollbackFailed,
+    #[error("image prompt and requested output exceed the context limit")]
+    ContextLimit,
     #[error("executor backend error {0}")]
     Backend(i32),
 }
@@ -31,6 +34,7 @@ fn status(code: i32) -> Result<(), Error> {
         sys::CANCELLED => Err(Error::Cancelled),
         sys::INCOMPATIBLE => Err(Error::Incompatible),
         sys::ROLLBACK_FAILED => Err(Error::RollbackFailed),
+        sys::CONTEXT_LIMIT => Err(Error::ContextLimit),
         n => Err(Error::Backend(n)),
     }
 }
@@ -131,6 +135,14 @@ pub struct OperatingPoint {
 pub struct Decode {
     pub logits: Vec<f32>,
     pub token: i32,
+}
+
+/// A tightly packed RGB8 image. `pixels` contains exactly `width * height * 3` bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct RgbImage<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: &'a [u8],
 }
 
 pub struct RepresentationHandle {
@@ -252,7 +264,7 @@ pub struct Executor {
     lifetime: Arc<ExecutorLifetime>,
 }
 /// The native slot has unique ownership and all mutation requires `&mut self`.
-/// Moving that ownership between threads is safe; concurrent access is not.
+/// Distinct slots can run concurrently, even when they share model weights.
 unsafe impl Send for Executor {}
 
 /// An immutable, independently owned snapshot of one executor state.
@@ -333,7 +345,22 @@ impl Executor {
         })
     }
 
-    /// Samples this executor's non-host model, context, and compute allocations by GPU.
+    /// Creates an empty, independent context with the same full window and
+    /// placement. The new slot keeps the shared model alive independently.
+    ///
+    /// The new slot charges only its context and compute buffers. Shared
+    /// weights are charged to one slot at a time, originally the opener.
+    /// The charge transfers to a surviving slot when that slot closes.
+    pub fn new_slot(&self) -> Result<Self, Error> {
+        let raw = ffi::new_slot(self.raw)?;
+        Ok(Self {
+            raw,
+            lifetime: Arc::new(ExecutorLifetime { raw }),
+        })
+    }
+
+    /// Samples this slot's non-host allocations by GPU. Only the slot carrying
+    /// the shared weight charge reports model allocations.
     pub fn accelerator_allocations(&mut self) -> Result<Vec<AcceleratorAllocation>, Error> {
         unsafe extern "C" fn collect(
             data: *mut c_void,
@@ -398,7 +425,21 @@ impl Executor {
         String::from_utf8(bytes).map_err(|_| Error::Backend(sys::INCOMPATIBLE))
     }
     pub fn operating_point(&self) -> OperatingPoint {
-        let point = unsafe { sys::cusco_executor_operating_point(self.raw.as_ptr()) };
+        self.read_operating_point(sys::cusco_executor_operating_point)
+    }
+
+    /// Predicts the incremental cost of creating another slot without
+    /// allocating it. For an empty-context baseline, call on a fresh executor.
+    pub fn slot_operating_point(&self) -> OperatingPoint {
+        self.read_operating_point(sys::cusco_executor_slot_operating_point)
+    }
+
+    fn read_operating_point(
+        &self,
+        query: unsafe extern "C" fn(*const sys::CuscoExecutor) -> sys::OperatingPoint,
+    ) -> OperatingPoint {
+        // SAFETY: this slot is live and exclusively accessed.
+        let point = unsafe { query(self.raw.as_ptr()) };
         OperatingPoint {
             model_bytes: point.model_bytes,
             context_bytes: point.context_bytes,
@@ -459,11 +500,42 @@ impl Executor {
     }
 
     pub fn decode(&mut self, tokens: &[i32]) -> Result<Decode, Error> {
-        let out = ffi::decode(self.raw, tokens)?;
-        Ok(Decode {
-            logits: out.logits,
-            token: out.token,
-        })
+        ffi::decode(self.raw, tokens)
+    }
+
+    /// Prefill the empty active mapping from a rendered prompt and its ordered RGB images.
+    /// Returns the first-token logits and total prompt token count.
+    pub fn prefill_images(
+        &mut self,
+        projector: &Path,
+        prompt: &str,
+        images: &[RgbImage<'_>],
+        max_output_tokens: usize,
+    ) -> Result<(Decode, usize), Error> {
+        self.prefill_images_with_limit(projector, prompt, images, max_output_tokens, usize::MAX)
+            .map(|(decode, total, _)| (decode, total))
+    }
+
+    /// Like `prefill_images`, with a caller-imposed context limit. Also returns
+    /// the image embedding token count, already included in the total.
+    pub fn prefill_images_with_limit(
+        &mut self,
+        projector: &Path,
+        prompt: &str,
+        images: &[RgbImage<'_>],
+        max_output_tokens: usize,
+        context_limit: usize,
+    ) -> Result<(Decode, usize, usize), Error> {
+        let projector = CString::new(projector.as_os_str().as_encoded_bytes())
+            .map_err(|_| Error::InvalidPath)?;
+        ffi::prefill_images(
+            self.raw,
+            &projector,
+            prompt,
+            images,
+            max_output_tokens,
+            context_limit,
+        )
     }
 
     /// Capture the current binding without changing it.
@@ -601,14 +673,9 @@ pub fn logits_identical(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
-struct OwnedDecode {
-    logits: Vec<f32>,
-    token: i32,
-}
-
 /// The only module allowed to interpret native pointers and borrowed buffers.
 mod ffi {
-    use super::{Error, OwnedDecode, status};
+    use super::{Decode, Error, RgbImage, status};
     use crate::sys;
     use std::{
         ffi::{CStr, CString},
@@ -637,6 +704,16 @@ mod ffi {
                 None => sys::cusco_executor_open(path.as_ptr(), n_ctx, gpu_layers, &mut raw),
             }
         })?;
+        NonNull::new(raw).ok_or(Error::Backend(3))
+    }
+
+    pub(super) fn new_slot(
+        source: NonNull<sys::CuscoExecutor>,
+    ) -> Result<NonNull<sys::CuscoExecutor>, Error> {
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the source is live, and the output is writable storage.
+        // Native code retains shared model ownership, not the source pointer.
+        status(unsafe { sys::cusco_executor_new_slot(source.as_ptr(), &mut raw) })?;
         NonNull::new(raw).ok_or(Error::Backend(3))
     }
 
@@ -777,7 +854,7 @@ mod ffi {
     pub(super) fn decode(
         raw: NonNull<sys::CuscoExecutor>,
         tokens: &[i32],
-    ) -> Result<OwnedDecode, Error> {
+    ) -> Result<Decode, Error> {
         let mut out = sys::DecodeResult {
             logits: std::ptr::null(),
             logits_len: 0,
@@ -787,6 +864,56 @@ mod ffi {
         status(unsafe {
             sys::cusco_executor_decode(raw.as_ptr(), tokens.as_ptr(), tokens.len(), &mut out)
         })?;
+        // SAFETY: the successful native call guarantees the borrowed logits remain live.
+        Ok(unsafe { copy_decode(out) })
+    }
+
+    pub(super) fn prefill_images(
+        raw: NonNull<sys::CuscoExecutor>,
+        projector: &CStr,
+        prompt: &str,
+        images: &[RgbImage<'_>],
+        max_output_tokens: usize,
+        context_limit: usize,
+    ) -> Result<(Decode, usize, usize), Error> {
+        let images: Vec<_> = images
+            .iter()
+            .map(|image| sys::RgbImage {
+                width: image.width,
+                height: image.height,
+                pixels: image.pixels.as_ptr(),
+                pixels_len: image.pixels.len(),
+            })
+            .collect();
+        let mut out = sys::DecodeResult {
+            logits: std::ptr::null(),
+            logits_len: 0,
+            token: 0,
+        };
+        let mut total = 0;
+        let mut image_tokens = 0;
+        // SAFETY: all buffers and output slots live for the synchronous call;
+        // the native side validates image sizes before accessing their bytes.
+        status(unsafe {
+            sys::cusco_executor_prefill_images(
+                raw.as_ptr(),
+                projector.as_ptr(),
+                prompt.as_ptr().cast(),
+                prompt.len(),
+                images.as_ptr(),
+                images.len(),
+                max_output_tokens,
+                context_limit,
+                &mut out,
+                &mut total,
+                &mut image_tokens,
+            )
+        })?;
+        // SAFETY: the successful native call guarantees the borrowed logits remain live.
+        Ok((unsafe { copy_decode(out) }, total, image_tokens))
+    }
+
+    unsafe fn copy_decode(out: sys::DecodeResult) -> Decode {
         let logits = if out.logits_len == 0 {
             Vec::new()
         } else {
@@ -794,10 +921,10 @@ mod ffi {
             // before another executor call makes the safe result independent of that borrow.
             unsafe { slice::from_raw_parts(out.logits, out.logits_len) }.to_vec()
         };
-        Ok(OwnedDecode {
+        Decode {
             logits,
             token: out.token,
-        })
+        }
     }
 
     pub(super) fn capture_checkpoint(
@@ -1054,6 +1181,7 @@ mod tests {
         assert_eq!(status(4), Err(Error::Cancelled));
         assert_eq!(status(5), Err(Error::Incompatible));
         assert_eq!(status(6), Err(Error::RollbackFailed));
+        assert_eq!(status(8), Err(Error::ContextLimit));
         assert_eq!(status(3), Err(Error::Backend(3)));
     }
 

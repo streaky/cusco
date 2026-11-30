@@ -70,6 +70,14 @@ Each horizontal bar spans one GPU's total memory: model weights, context
 buffers, compute buffers, other used memory, and free memory. When the
 breakdown is unavailable, the chart shows only device-wide used and free.
 
+Choose **Analyze sizing** for a read-only assessment of the currently loaded
+models and their memory budgets (`GET /cusco/v1/analytics/sizing`). A GPU's
+weight allocation is not the model's file size: other tensors may live on
+another device or on the host. Compare placement and the measured allocations
+before changing `gpu_layers`. Suggested configuration changes are for review,
+not applied by the dashboard. A higher capacity is a ceiling, not a request
+to allocate that many bytes or to turn all free VRAM into cache immediately.
+
 **Cache residency** is separate. It shows how much represented state Cusco
 must protect (including the subset with active bindings) and how much warm
 state it can evict, plus capacity reserved for growth and transfers. A shared
@@ -161,7 +169,9 @@ sets `gpu_layers: 0`.
 
 For an OpenAI SDK, set the base URL to `http://127.0.0.1:11443/openai/v1` and use the bearer token as the API key. The running service exposes its OpenAPI documents at `/openai/v1/openapi.json` and `/cusco/v1/openapi.json`. Unknown request fields are rejected rather than silently ignored.
 
-Compatibility is selective. Chat Completions does not return tool calls. Responses supports function-call/result continuation and optional operator-enabled web search through SearXNG, not arbitrary server-side tool execution. Vision inference and embeddings are not implemented. Each resident model has one native execution slot; admitting concurrent requests does not mean their native execution steps run in parallel.
+Compatibility is selective. Chat and Responses accept inline images for models with a compatible projector. For the Gemma quick start, send a base64 data URI as a Chat `image_url` or Responses `input_image` content part. Remote image URLs and file IDs are not supported. Chat Completions does not return tool calls. Responses supports function-call/result continuation and optional operator-enabled web search through SearXNG, not arbitrary server-side tool execution. Embeddings are not supported.
+
+Each model placement defaults to one native execution slot. Set `execution.slots` globally, for a GPU group, or for matching models within that group. Concurrent slots share model weights; each has the full configured context window. See [execution slots](docs/service-guide.md#execution-slots) before increasing the count.
 
 ## Verify or explore
 

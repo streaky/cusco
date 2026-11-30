@@ -45,6 +45,7 @@
     .allocation-key dt { display: flex; align-items: baseline; gap: .25rem; }
     .allocation-key .key { flex: none; }
     .occupancy { display: block; width: 100%; max-width: 24rem; height: 1.25rem; }
+    .sizing-yaml { overflow-x: auto; padding: .75rem; border: 1px solid GrayText; border-radius: .6rem; }
   </style>
 </head>
 <body>
@@ -66,8 +67,16 @@
     <section aria-labelledby="gpu-title">
       <h2 id="gpu-title">GPU memory</h2>
       <p>Each bar spans the device’s total memory. Estimated unattributed usage is device-wide usage minus Cusco’s reported allocations and may include other processes and driver overhead.</p>
+      <p>Model is the weight memory resident on that GPU, not the size of the model file or the memory used in host RAM.</p>
       <p id="gpu-status" role="status">Loading GPU memory…</p>
       <div id="gpu-results"></div>
+    </section>
+    <section aria-labelledby="sizing-title">
+      <h2 id="sizing-title">Sizing advice</h2>
+      <p>Analyze the currently loaded models, host RAM, and room for cache on each GPU. Suggested YAML applies only to the scope shown. A cache ceiling limits use; it does not preallocate memory. The dashboard does not apply changes.</p>
+      <button id="analyze-sizing" type="button" disabled>Analyze sizing</button>
+      <p id="sizing-status" role="status"></p>
+      <div id="sizing-results"></div>
     </section>
     <section id="residency" aria-labelledby="residency-title" hidden>
       <h2 id="residency-title">Cache residency</h2>
@@ -122,6 +131,9 @@
       const cacheStatus = byId('cache-status');
       const gpuResults = byId('gpu-results');
       const refresh = byId('refresh');
+      const analyzeSizing = byId('analyze-sizing');
+      const sizingStatus = byId('sizing-status');
+      const sizingResults = byId('sizing-results');
       const form = byId('authorization');
       const bearer = byId('bearer');
       const results = byId('results');
@@ -131,6 +143,7 @@
       const time = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 4 });
       let token = '';
       let loading = false;
+      let sizingRequest = null;
 
       function duration(ns) {
         if (ns >= 1e9) return `${time.format(ns / 1e9)} s`;
@@ -354,6 +367,112 @@
         results.hidden = models.length === 0;
       }
 
+      function renderSizing({ models, recommendations }) {
+        if (!Array.isArray(models) || !Array.isArray(recommendations)
+            || !models.every(model => typeof model?.model === 'string' && typeof model.detail === 'string')
+            || !recommendations.every(item => typeof item?.scope === 'string'
+              && typeof item.assessment === 'string' && typeof item.detail === 'string'
+              && (item.yaml === null || typeof item.yaml === 'string'))) {
+          throw new Error('Invalid sizing analysis');
+        }
+        const content = document.createDocumentFragment();
+        for (const [heading, items, empty] of [
+          ['Currently loaded models', models, 'No loaded models were reported.'],
+          ['Recommendations', recommendations, 'No sizing recommendations were reported.'],
+        ]) {
+          const title = document.createElement('h3');
+          title.textContent = heading;
+          content.append(title);
+          if (!items.length) {
+            const message = document.createElement('p');
+            message.textContent = empty;
+            content.append(message);
+          }
+          for (const item of items) {
+            const article = document.createElement('article');
+            const name = document.createElement('h4');
+            name.textContent = item.model ?? `${item.scope}: ${item.assessment}`;
+            const detail = document.createElement('p');
+            detail.textContent = item.detail;
+            article.append(name, detail);
+            if (typeof item.yaml === 'string') {
+              const label = document.createElement('p');
+              label.textContent = `Suggested YAML for ${item.scope} (copy to review; not applied):`;
+              const snippet = document.createElement('pre');
+              snippet.className = 'sizing-yaml';
+              snippet.tabIndex = 0;
+              snippet.setAttribute('aria-label', `Suggested YAML for ${item.scope}`);
+              const code = document.createElement('code');
+              code.textContent = item.yaml;
+              snippet.append(code);
+              article.append(label, snippet);
+            }
+            content.append(article);
+          }
+        }
+        sizingResults.replaceChildren(content);
+      }
+
+      function analyticsHeaders() {
+        const headers = { Accept: 'application/json' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        return headers;
+      }
+
+      function requireAuthorization() {
+        authStatus.textContent = token ? 'The bearer token was not accepted.' : 'A bearer token is required.';
+        token = '';
+        authStatus.hidden = false;
+        form.hidden = false;
+        bearer.focus();
+      }
+
+      function clearSizing() {
+        sizingRequest?.abort();
+        sizingRequest = null;
+        sizingResults.replaceChildren();
+        sizingStatus.textContent = '';
+      }
+
+      async function loadSizing() {
+        if (loading || !form.hidden || sizingRequest) return;
+        clearSizing();
+        const request = new AbortController();
+        sizingRequest = request;
+        analyzeSizing.disabled = true;
+        sizingStatus.textContent = 'Analyzing sizing…';
+        try {
+          const response = await fetch('/cusco/v1/analytics/sizing', {
+            headers: analyticsHeaders(), cache: 'no-store', credentials: 'omit', redirect: 'error',
+            signal: request.signal,
+          });
+          if (sizingRequest !== request) return;
+          if (response.status === 401) {
+            sizingStatus.textContent = 'Authorization required for sizing analysis.';
+            requireAuthorization();
+            return;
+          }
+          if (response.status === 403) {
+            sizingStatus.textContent = 'This credential does not have access to sizing analysis.';
+            return;
+          }
+          if (!response.ok) throw new Error('Sizing request failed');
+          const data = await response.json();
+          if (sizingRequest !== request) return;
+          renderSizing(data);
+          sizingStatus.textContent = 'Sizing analysis loaded.';
+        } catch {
+          if (sizingRequest === request) {
+            sizingStatus.textContent = 'Could not load sizing advice. Use Analyze sizing to try again.';
+          }
+        } finally {
+          if (sizingRequest === request) {
+            sizingRequest = null;
+            analyzeSizing.disabled = !form.hidden;
+          }
+        }
+      }
+
       async function loadSection(path, status, label, headers, show) {
         status.textContent = `Loading ${label}…`;
         try {
@@ -376,13 +495,14 @@
         if (loading) return;
         loading = true;
         refresh.disabled = true;
+        analyzeSizing.disabled = true;
+        clearSizing();
         form.hidden = true;
         authStatus.hidden = true;
         results.hidden = true;
         gpuResults.replaceChildren();
         byId('residency').hidden = true;
-        const headers = { Accept: 'application/json' };
-        if (token) headers.Authorization = `Bearer ${token}`;
+        const headers = analyticsHeaders();
         const unauthorized = await Promise.all([
           loadSection('/cusco/v1/analytics/gpu-memory', gpuStatus, 'GPU memory', headers, ({
             devices, residency, allocation_unavailable_reason, residency_unavailable_reason, context_slots_unavailable_reason,
@@ -396,15 +516,10 @@
             return models.length ? 'Cache analytics loaded.' : 'No generations have completed successfully since the daemon started.';
           }),
         ]);
-        if (unauthorized.some(Boolean)) {
-          authStatus.textContent = token ? 'The bearer token was not accepted.' : 'A bearer token is required.';
-          token = '';
-          authStatus.hidden = false;
-          form.hidden = false;
-          bearer.focus();
-        }
+        if (unauthorized.some(Boolean)) requireAuthorization();
         loading = false;
         refresh.disabled = false;
+        analyzeSizing.disabled = !form.hidden;
       }
 
       form.addEventListener('submit', (event) => {
@@ -414,6 +529,7 @@
         load();
       });
       refresh.addEventListener('click', load);
+      analyzeSizing.addEventListener('click', loadSizing);
       load();
     })();
   </script>

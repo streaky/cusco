@@ -176,6 +176,8 @@ pub struct ExecutionConfig {
     pub host_capacity: ByteSize,
     pub storage_capacity: ByteSize,
     pub context_reserve: ByteSize,
+    #[serde(default = "default_slots")]
+    pub slots: u32,
     #[serde(default = "default_context")]
     pub context_tokens: u32,
     #[serde(default = "default_publication_interval_tokens")]
@@ -203,6 +205,8 @@ pub struct VisionConfig {
     pub retention_capacity: ByteSize,
     #[serde(default)]
     pub metadata_allowlist: Vec<String>,
+    #[serde(default)]
+    pub projector_preference: Vec<String>,
 }
 
 impl Default for VisionConfig {
@@ -215,6 +219,7 @@ impl Default for VisionConfig {
             max_total_pixels: default_pixels(),
             retention_capacity: default_retention(),
             metadata_allowlist: vec![],
+            projector_preference: vec![],
         }
     }
 }
@@ -229,6 +234,9 @@ fn default_web_search_response_bytes() -> usize {
 }
 fn default_listen() -> SocketAddr {
     "127.0.0.1:8080".parse().expect("static address")
+}
+fn default_slots() -> u32 {
+    1
 }
 fn default_context() -> u32 {
     4096
@@ -280,6 +288,7 @@ impl DaemonConfig {
             host_bytes: self.execution.host_capacity.0,
             storage_bytes: self.execution.storage_capacity.0,
             context_reserve_bytes: self.execution.context_reserve.0,
+            slots: self.execution.slots,
             n_ctx: self.execution.context_tokens,
             publication_interval_tokens: self.execution.publication_interval_tokens,
             gpu_layers: self.execution.gpu_layers,
@@ -334,6 +343,11 @@ impl DaemonConfig {
         if self.execution.context_reserve.0 > self.execution.storage_capacity.0 {
             return Err(ConfigError::Invalid(
                 "context reserve exceeds storage capacity".into(),
+            ));
+        }
+        if self.execution.slots == 0 {
+            return Err(ConfigError::Invalid(
+                "execution.slots must be nonzero".into(),
             ));
         }
         if self.execution.context_tokens == 0 || self.execution.publication_interval_tokens == 0 {
@@ -444,6 +458,7 @@ mod tests {
                 host_capacity: ByteSize(1),
                 storage_capacity: ByteSize(2),
                 context_reserve: ByteSize(1),
+                slots: default_slots(),
                 context_tokens: 1,
                 publication_interval_tokens: 32,
                 gpu_layers: 0,
@@ -538,7 +553,7 @@ mod tests {
     fn documented_example_is_complete_and_valid() {
         let config: DaemonConfig =
             serde_yaml::from_str(include_str!("../../../config.example.yaml")).unwrap();
-        config.validate().unwrap();
+        assert_eq!(config.validate().unwrap().execution.slots, 1);
     }
     #[test]
     fn test_configuration_is_complete_and_valid() {
@@ -546,6 +561,22 @@ mod tests {
             serde_yaml::from_str(include_str!("../../../config/test.yaml")).unwrap();
         config.validate().unwrap();
     }
+
+    #[test]
+    fn projector_preferences_default_empty_and_keep_configured_order() {
+        assert!(VisionConfig::default().projector_preference.is_empty());
+        for yaml in ["{}", "projector_preference: []"] {
+            let vision: VisionConfig = serde_yaml::from_str(yaml).unwrap();
+            assert!(vision.projector_preference.is_empty());
+        }
+        let vision: VisionConfig =
+            serde_yaml::from_str("projector_preference: [mmproj-z.gguf, mmproj-a.gguf]").unwrap();
+        assert_eq!(
+            vision.projector_preference,
+            ["mmproj-z.gguf", "mmproj-a.gguf"]
+        );
+    }
+
     #[test]
     fn loads_round_tripped_configuration_and_rejects_bad_sizes() {
         for (text, bytes) in [

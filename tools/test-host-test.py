@@ -91,7 +91,9 @@ class HostTestTests(unittest.TestCase):
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             port = listener.getsockname()[1]
-        (root / 'config/test.yaml').write_text(f'listen: 127.0.0.1:{port}\n')
+        (root / 'config/test.yaml').write_text(
+            f'listen: 127.0.0.1:{port}\nexecution:\n  context_tokens: 4096\n'
+        )
         runner = root / 'run-host.trn'
         runner.write_text(SERVICE)
         runner.chmod(0o755)
@@ -143,6 +145,25 @@ with urllib.request.urlopen(request, timeout=2) as response:
             self.assertEqual(json.loads(output), ['managed-token', self.env['CUSCO_TEST_MODEL_URI'], 'ready'])
             with self.assertRaises(BlockingIOError):
                 other.accept()
+
+    def test_context_override_only_changes_the_disposable_config(self):
+        template = self.checkout / 'config/test.yaml'
+        original = template.read_text()
+        run = self.start(CUSCO_TEST_CONTEXT_TOKENS='32768')
+        _, errors = run.communicate(timeout=8)
+        self.assertEqual(run.returncode, 0, errors)
+        self.assertEqual(template.read_text(), original)
+        self.assertEqual((self.data / 'config.yaml').read_text(),
+                         original.replace('context_tokens: 4096', 'context_tokens: 32768'))
+
+    def test_context_override_requires_the_template_setting(self):
+        template = self.checkout / 'config/test.yaml'
+        template.write_text(template.read_text().replace('  context_tokens: 4096\n', ''))
+        run = self.start(CUSCO_TEST_CONTEXT_TOKENS='32768')
+        _, errors = run.communicate(timeout=8)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('config/test.yaml must contain one context_tokens setting', errors)
+        self.assertFalse((self.data / 'service.pid').exists())
 
     def test_smoke_and_lens_compete_before_build_and_preserve_active_data(self):
         other_checkout = self.fixture('other-checkout')

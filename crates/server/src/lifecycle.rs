@@ -61,7 +61,26 @@ impl ModelLifecycleService {
             .ok_or_else(|| Error::ModelNotFound(id.into()))
     }
 
-    pub fn register<F>(&self, mut model: ModelRecord, publish: F) -> Result<ModelRecord, Error>
+    pub fn register<F>(&self, model: ModelRecord, publish: F) -> Result<ModelRecord, Error>
+    where
+        F: FnOnce(&ModelRecord) -> Result<(), Error>,
+    {
+        self.register_inner(model, publish, false)
+    }
+
+    pub fn register_pull<F>(&self, publish: F, model: ModelRecord) -> Result<ModelRecord, Error>
+    where
+        F: FnOnce(&ModelRecord) -> Result<(), Error>,
+    {
+        self.register_inner(model, publish, true)
+    }
+
+    fn register_inner<F>(
+        &self,
+        mut model: ModelRecord,
+        publish: F,
+        pull: bool,
+    ) -> Result<ModelRecord, Error>
     where
         F: FnOnce(&ModelRecord) -> Result<(), Error>,
     {
@@ -74,22 +93,30 @@ impl ModelLifecycleService {
         if model.size_bytes == 0 {
             model.size_bytes = fs::metadata(&model.path).map_err(state_err)?.len();
         }
-        let existing = self
-            .state
-            .lock()
-            .models
-            .get(&model.id)
-            .cloned()
-            .filter(|existing| {
-                existing.revision == model.revision
-                    && existing.path == model.path
-                    && existing.sha256 == model.sha256
-                    && existing.family == model.family
-                    && existing.size_bytes == model.size_bytes
-                    && existing.block_count == model.block_count
-            });
-        if let Some(existing) = existing {
-            return Ok(existing);
+        let existing = self.state.lock().models.get(&model.id).cloned();
+        if let Some(mut existing) = existing {
+            let same_weights = existing.revision == model.revision
+                && existing.path == model.path
+                && existing.sha256 == model.sha256
+                && existing.family == model.family
+                && existing.size_bytes == model.size_bytes
+                && existing.block_count == model.block_count;
+            if same_weights && pull {
+                // Projector selection is catalog metadata, not part of the inference epoch.
+                let changed = existing.projector != model.projector;
+                existing.projector = model.projector;
+                publish(&existing)?;
+                if changed && let Some(installed) = self.state.lock().models.get_mut(&existing.id) {
+                    installed.projector.clone_from(&existing.projector);
+                }
+                return Ok(existing);
+            }
+            if same_weights && existing.projector == model.projector {
+                return Ok(existing);
+            }
+            if pull {
+                model.aliases = existing.aliases;
+            }
         }
         let (epoch, previous_epoch) = {
             let state = self.state.lock();
@@ -238,6 +265,7 @@ mod tests {
             size_bytes: 10,
             block_count: 1,
             epoch,
+            projector: None,
         }
     }
 
@@ -266,5 +294,69 @@ mod tests {
         assert_eq!(restored.epoch, 7);
         assert_eq!(engine.commits.load(Ordering::Relaxed), 2);
         assert_eq!(lifecycle.models().len(), 2);
+    }
+
+    #[test]
+    fn repull_refreshes_projector_without_losing_aliases_or_replacing_weights() {
+        let engine = Arc::new(LazyEngine {
+            commits: AtomicUsize::new(0),
+        });
+        let lifecycle = ModelLifecycleService::new(engine.clone());
+        let directory = std::env::temp_dir().join(format!("cusco-pull-{}", uuid::Uuid::new_v4()));
+        let path = directory.join("catalog.sqlite");
+        let catalog = ModelCatalog::open(&path).unwrap();
+        lifecycle.attach_catalog(catalog.clone(), directory.clone());
+        let installed = lifecycle
+            .register(model("installed", 0), |record| {
+                catalog.publish(record).map_err(state_err)
+            })
+            .unwrap();
+        lifecycle.alias("installed", "latest".into()).unwrap();
+
+        let mut pulled = model("installed", 0);
+        for (operation, filename, reason) in [
+            ("first-pull", "mmproj-fallback.gguf", "manifest_fallback"),
+            ("preferred", "mmproj-preferred.gguf", "config_preference"),
+            ("unchanged", "mmproj-preferred.gguf", "config_preference"),
+        ] {
+            pulled.projector = Some(crate::ProjectorRecord {
+                identity: format!("hf://owner/repo@revision/{filename}"),
+                path: directory.join(filename),
+                sha256: filename.into(),
+                size: 6,
+                reason: reason.into(),
+            });
+            catalog
+                .begin_operation(operation, "installed", "pull")
+                .unwrap();
+            let published = lifecycle
+                .register_pull(
+                    |record| {
+                        catalog
+                            .publish_and_finish_operation(record, operation)
+                            .map_err(state_err)
+                    },
+                    pulled.clone(),
+                )
+                .unwrap();
+            assert_eq!(published.epoch, installed.epoch);
+            assert_eq!(published.projector, pulled.projector);
+            assert_eq!(lifecycle.model("latest").unwrap(), published);
+            assert_eq!(
+                catalog.operation_status(operation).unwrap().as_deref(),
+                Some("complete")
+            );
+            assert_eq!(catalog.model("latest").unwrap(), Some(published));
+        }
+        drop(lifecycle);
+        drop(catalog);
+        let reopened = ModelCatalog::open(&path).unwrap();
+        assert_eq!(
+            reopened.model("latest").unwrap().unwrap().projector,
+            pulled.projector
+        );
+        assert_eq!(engine.commits.load(Ordering::Relaxed), 1);
+        drop(reopened);
+        fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -1227,6 +1227,52 @@ This requires deeper llama.cpp and backend work:
 
 B1 is an executor capability, not something an external Rust layer can impose on unmodified kernels. A design that creates block handles and then copies them into a conventional llama sequence before every activation does not satisfy B1.
 
+### Proposed first proof: bind an intact path through a shared block tree
+
+The current executor is a correctness baseline, not evidence of native block
+residency. Commit `029172f` replaced a 64-sequence implementation with one
+full-window sequence and host snapshots. Do not revert that tradeoff by
+dividing the configured context window among cache entries. A prefix hit or
+a physical-manager `Device` counter alone does not prove a copy-free switch.
+
+The host owns a tree, not a collection of saved sequences. Each evaluated
+node identifies a parent, a token range, and the opaque native representations
+needed for that range. Use the executor's actual addressable state units for
+physical placement; do not infer a native page size from the publication
+interval. Many children can reference the same immutable trunk. A request
+selects a head; the host resolves the root-to-head path and supplies **one
+ordered binding** to llama.cpp. The engine sees the complete context, executes
+against those blocks in place, and writes only to the private tail. It does
+not walk the host tree per token or concatenate the blocks into a new arena.
+
+Keep the first experiment small: one model, one card, one executing request,
+and at most three GPU-warm branch heads. This is a test bound, not a limit on
+logical children or the active context window. Bound physical residency in
+bytes too: reserve the full execution window, scratch, growth and rollback
+space before admitting warm blocks. Pin the active dependencies through their
+completion fence. Under pressure choose the least recently used *eligible
+block*, not an entire branch. Drop its device copy if an exact host copy
+exists; otherwise validate the host transfer before releasing it. If the
+switch fails, the old binding must remain executable.
+
+A path has no single residency tier. On activation, reuse each block already
+on the executing GPU and promote only the required components missing there
+from host RAM before publishing the complete binding. The single-card proof
+uses no peer transfers. For a later multi-GPU design, prefer scheduling work
+where its blocks already reside; whether to permit any GPU-to-GPU transfer
+remains a separate policy decision.
+
+Exercise a nested fork: A and B share a long trunk **and** a later block; C
+forks earlier from the same trunk. Compare A → C → B → A with the snapshot
+baseline. With all paths warm, switching must move descriptors, not prefix
+payloads. Then leave room for the shared trunk but force a terminal block to
+host. Revisiting that leaf must transfer only the missing native components,
+never the common trunk. Count unique resident bytes, native exports/imports,
+host↔device bytes, device↔device staging and switch latency; compare each
+leaf's continuation logits with its baseline within backend tolerance. Keep
+the snapshot path for state layouts that cannot satisfy this contract. This
+is a proposed executor experiment, not a supported setting.
+
 Fully Rust-owned allocation, **B2**, is an unlikely fallback rather than roadmap work. It requires a separate design and maintenance decision because it makes Cusco responsible for llama.cpp's backend-specific physical layout and allocation contract.
 
 ## Native interface semantics

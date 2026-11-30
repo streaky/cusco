@@ -82,8 +82,11 @@ execution:
   # Storage capacity reserved for contexts so model artifacts cannot consume the
   # entire storage budget and prevent context spill or continuation.
   context_reserve: 4 GiB
-  # Native context window allocated per resident model. This is the hard token
-  # ceiling before request-tied compaction; larger values consume more KV memory.
+  # Independent inference slots per resident model placement. Slots share
+  # weights, but each has a full context window and consumes its own KV memory.
+  slots: 1
+  # Native context window per slot. This is the hard token ceiling before
+  # request-tied compaction; larger values consume more KV memory per slot.
   context_tokens: 32768
   # Publish a reusable evaluated-prefix checkpoint at this token interval.
   # This is Cusco cache policy, independent of llama.cpp context and KV geometry.
@@ -115,6 +118,10 @@ execution:
 # it is clamped to the card's physical memory. Host and storage capacity stay
 # daemon-wide. A policy requires a visible GPU even for a gpu_layers: 0
 # override, which selects the card but runs CPU-only.
+# Matching GPU rules set device defaults first. Their model_overrides then
+# change slots, context_tokens, gpu_layers, or publication_interval_tokens
+# for matching canonical model IDs on those cards only. Later matching rules
+# win per field. Model rules cannot change eligibility or capacity.
 gpu_groups: {}
 gpu_overrides: []
 # Example (replace the two empty sections above):
@@ -130,9 +137,14 @@ gpu_overrides: []
 #       deny: ["hf://unsloth/*-F16.gguf"]
 #     device_capacity: 12 GiB
 #     execution:
+#       slots: 2
 #       gpu_layers: 99
 #       context_tokens: 8192
 #       publication_interval_tokens: 16
+#     model_overrides:
+#       - match: "hf://*gemma-4-E2B-*-Q3_K_M.*"
+#         execution:
+#           slots: 3
 #   - group: reserved
 #     enabled: false
 
@@ -206,6 +218,10 @@ scheduler:
   diagnostic_capacity: 4096
 
 vision:
+  # Hugging Face pulls: prefer the first available matching projector precision
+  # (for example [BF16, F16]). Omitted, empty, or unmatched lists defer to
+  # the Hub manifest's verified pairing; this is not an allowlist.
+  projector_preference: []
   # Maximum images admitted by one request.
   max_images: 8
   # Maximum combined size of encoded image payloads in one request.

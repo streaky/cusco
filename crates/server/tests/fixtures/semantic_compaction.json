@@ -1,21 +1,21 @@
 {
   "pronoun_continuity": {
-    "tokens": ["<start_of_turn>system", "Refer to Ada by name.", "<start_of_turn>user", "Ada designed the plan.", "<start_of_turn>assistant", "Ada designed it.", "<start_of_turn>user", "What did she design?"],
+    "tokens": ["<|turn>system", "Refer to Ada by name.<turn|>", "<|turn>user", "Ada designed the plan.<turn|>", "<|turn>model", "Ada designed it.<turn|>", "<|turn>user", "What did she design?<turn|>"],
     "target_tokens": 6,
     "required_fragments": ["Ada", "she"]
   },
   "instruction_retention": {
-    "tokens": ["<start_of_turn>system", "Answer in JSON.", "<start_of_turn>user", "old request", "<start_of_turn>assistant", "old response", "<start_of_turn>user", "latest request"],
+    "tokens": ["<|turn>system", "Answer in JSON.<turn|>", "<|turn>user", "old request<turn|>", "<|turn>model", "old response<turn|>", "<|turn>user", "latest request<turn|>"],
     "target_tokens": 4,
     "required_fragments": ["Answer in JSON.", "latest request"]
   },
   "tool_call_consistency": {
-    "tokens": ["<start_of_turn>system", "policy", "<start_of_turn>tool", "weather contract", "<start_of_turn>user", "weather?"],
+    "tokens": ["<|turn>system", "weather contract<turn|>", "<|turn>user", "old request<turn|>", "<|turn>model", "weather tool result<turn|>", "<|turn>user", "weather?<turn|>"],
     "target_tokens": 6,
-    "required_fragments": ["<start_of_turn>tool", "weather contract", "weather?"]
+    "required_fragments": ["weather contract", "weather tool result", "weather?"]
   },
   "followup_fidelity": {
-    "tokens": ["<start_of_turn>system", "policy", "<start_of_turn>user", "first", "<start_of_turn>assistant", "answer", "<start_of_turn>user", "follow up"],
+    "tokens": ["<|turn>system", "policy<turn|>", "<|turn>user", "first<turn|>", "<|turn>model", "answer<turn|>", "<|turn>user", "follow up<turn|>"],
     "target_tokens": 6,
     "required_fragments": ["answer", "follow up"]
   }

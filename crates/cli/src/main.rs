@@ -206,6 +206,7 @@ fn resolve_model(model: &Path, expected_sha256: Option<&str>) -> Result<Registry
             path: model.to_owned(),
             sha256: "model-free".into(),
             size: 0,
+            projector: None,
         });
     }
     if model_ref.starts_with("hf://") {
@@ -343,6 +344,7 @@ fn scheduler_proof(
         family: workload.model_family.clone(),
         size_bytes: model_size,
         block_count: 0,
+        projector: None,
         epoch: 1,
     };
     let diagnostics = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -555,6 +557,7 @@ fn run_scheduler_proof_case(
         EngineRequest {
             model,
             prompt,
+            images: Vec::new(),
             max_tokens: case.max_tokens,
             prior_tokens: Vec::new(),
             sampling: Default::default(),
@@ -1217,17 +1220,20 @@ mod tests {
         })
         .unwrap();
         let (uri, revision, file) = (
-            "hf://unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2/gemma-4-E2B-it-Q3_K_M.gguf",
-            "0314792d7f1f7e229411f620751375812bb9faf2",
-            "gemma-4-E2B-it-Q3_K_M.gguf",
+            "hf://fixture/text@0000000000000000000000000000000000000000/model.gguf",
+            "0000000000000000000000000000000000000000",
+            "model.gguf",
         );
-        let cached = root
-            .join("models")
-            .join("unsloth--gemma-4-E2B-it-GGUF")
-            .join(revision);
+        let cached = root.join("models").join("fixture--text").join(revision);
         fs::create_dir_all(&cached).unwrap();
         let cached_model = cached.join(file);
         fs::write(&cached_model, b"model").unwrap();
+        fs::write(
+            cached.join(".hf-tree.json"),
+            br#"[{"type":"file","path":"model.gguf","size":5,"lfs":{"oid":"9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4","size":5}}]"#,
+        )
+        .unwrap();
+        fs::write(cached.join(".hf-ollama-model.gguf.json"), b"null").unwrap();
         run(Command::Fetch {
             uri: uri.into(),
             cache: root.clone(),

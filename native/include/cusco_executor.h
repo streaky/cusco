@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define CUSCO_EXECUTOR_ABI_VERSION 19u
+#define CUSCO_EXECUTOR_ABI_VERSION 21u
 
 typedef struct cusco_executor cusco_executor;
 typedef struct cusco_representation cusco_representation;
@@ -57,6 +57,13 @@ typedef struct {
     int32_t token;
 } cusco_decode_result;
 
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    const uint8_t * pixels;
+    size_t pixels_len;
+} cusco_rgb_image;
+
 typedef enum {
     CUSCO_OK = 0,
     CUSCO_INVALID = 1,
@@ -65,7 +72,8 @@ typedef enum {
     CUSCO_CANCELLED = 4,
     CUSCO_INCOMPATIBLE = 5,
     CUSCO_ROLLBACK_FAILED = 6,
-    CUSCO_BUFFER_TOO_SMALL = 7
+    CUSCO_BUFFER_TOO_SMALL = 7,
+    CUSCO_CONTEXT_LIMIT = 8
 } cusco_status;
 
 /* On success, writes a uniquely owned executor to out. The caller must close it. */
@@ -74,9 +82,16 @@ cusco_status cusco_executor_open(const char *, uint32_t, int32_t, cusco_executor
  * or ambiguous ID fails; zero GPU layers explicitly excludes GPU backends. */
 cusco_status cusco_executor_open_on_device(
     const char *, uint32_t, int32_t, const char * device_id, cusco_executor ** out);
+/* Allocates a fresh full-window context over the source's model. The
+ * source must remain live and exclusively accessed during creation.
+ * The original slot carries the shared weight charge until it closes, when
+ * the charge transfers to a survivor. Distinct executors can run concurrently. */
+cusco_status cusco_executor_new_slot(const cusco_executor *, cusco_executor ** out);
 void cusco_executor_close(cusco_executor *);
 cusco_capabilities cusco_executor_capabilities(const cusco_executor *);
 cusco_operating_point cusco_executor_operating_point(const cusco_executor *);
+/* Incremental cost estimate for a new slot, based on this slot's buffers. */
+cusco_operating_point cusco_executor_slot_operating_point(const cusco_executor *);
 /* Reports currently free memory across visible accelerator devices. */
 uint64_t cusco_executor_free_accelerator_bytes(void);
 /* Device IDs use the backend's stable identifier (e.g. PCI bus ID), with the
@@ -88,6 +103,7 @@ typedef void (*cusco_accelerator_memory_visitor)(
 void cusco_executor_visit_accelerator_memory(cusco_accelerator_memory_visitor, void *);
 
 /* Visits the executor's currently allocated non-host buffers, grouped by GPU.
+ * Only the slot carrying the shared weight charge reports weights.
  * The caller must exclusively own the executor for this query. */
 typedef void (*cusco_accelerator_allocation_visitor)(
     void *, const char * device_id, uint64_t weights_bytes, uint64_t context_bytes,
@@ -130,6 +146,12 @@ cusco_status cusco_sampler_sample(
     cusco_sampler *, const float * logits, size_t logits_len, int32_t * token);
 /* Mutates executor state. Input tokens are borrowed for the duration of the call. */
 cusco_status cusco_executor_decode(cusco_executor *, const int32_t *, size_t, cusco_decode_result *);
+/* Cold prefill on the active mapping. Reports total and image embedding token counts;
+ * the saved mapping position separately tracks the next native decode position. */
+cusco_status cusco_executor_prefill_images(
+    cusco_executor *, const char * projector, const char * prompt, size_t prompt_len,
+    const cusco_rgb_image *, size_t image_count, size_t max_output_tokens,
+    size_t context_limit, cusco_decode_result *, size_t * prompt_tokens, size_t * image_tokens);
 
 /* Captures an immutable, independently owned snapshot. The caller must free it. */
 cusco_status cusco_executor_capture(cusco_executor *, cusco_checkpoint ** out);

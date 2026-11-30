@@ -63,33 +63,6 @@ function generation-role string throws throwable; message ref document-value
         throw invalid-request-error; 'unsupported message role ' + role
     return role
 
-# This accumulator can span the request, not just a small temporary string.
-# Source `joined = joined + part` currently allocates a fresh buffer each time.
-# Remove this bridge when source append/builder operations can reuse one buffer.
-function generation-join string; fragments ref document-value
-    return rust
-        let Some(terrane_document_support::Document::List(parts)) = fragments.raw.value() else {
-            unreachable!("validated text fragment list")
-        };
-        let size = parts.iter().map(|part| match part {
-            terrane_document_support::Document::String(text) => text.len(),
-            _ => unreachable!("validated text fragment"),
-        }).sum();
-        let mut joined = String::with_capacity(size);
-        for part in parts {
-            let terrane_document_support::Document::String(text) = part else { unreachable!("validated text fragment") };
-            joined.push_str(text);
-        }
-        joined
-
-class normalized-generation-input
-    value document-value
-    ledger document-value
-
-    function construct; value document-value, ledger document-value
-        this.value = value
-        this.ledger = ledger
-
 function generation-content document-value throws throwable; value document-value, role string, responses bool
     if value.kind == 'string'
         return generation-object; (list; 'Text'), (list; value)
@@ -116,8 +89,9 @@ function generation-content document-value throws throwable; value document-valu
             else if not responses and kind == 'image_url'
                 wire-reject-unknown; part, (list; 'type', 'image_url')
                 image = wire-field; part, 'image_url'
-                wire-reject-unknown; image, (list; 'url')
+                wire-reject-unknown; image, (list; 'url', 'detail')
                 uri = generation-required-text; image, 'url'
+                generation-optional-text; image, 'detail'
             else
                 throw invalid-request-error; 'unsupported message content part ' + kind
             if role != 'user'
@@ -126,10 +100,10 @@ function generation-content document-value throws throwable; value document-valu
         index = index + 1
     return generation-object; (list; 'Parts'), (list; (generation-array; parts))
 
-function generation-input normalized-generation-input throws throwable; document ref document-value, protocol string
+function generation-input document-value throws throwable; document ref document-value, protocol string
     if protocol == 'completion'
         prompt = generation-required-text; document, 'prompt'
-        return instance normalized-generation-input; (generation-object; (list; 'Prompt'), (list; (wire-string; prompt))), (generation-array; list)
+        return generation-object; (list; 'Prompt'), (list; (wire-string; prompt))
     input document-value = wire-none;
     if protocol == 'chat'
         input = wire-field; document, 'messages'
@@ -138,12 +112,10 @@ function generation-input normalized-generation-input throws throwable; document
         if input.kind == 'string'
             message = generation-object; (list; 'type', 'role', 'text'), (list; (wire-string; 'message'), (wire-string; 'user'), input)
             ledger = generation-array; (list; message)
-            return instance normalized-generation-input; (generation-object; (list; 'Ledger'), (list; ledger)), ledger
+            return generation-object; (list; 'Ledger'), (list; ledger)
     if input.kind != 'list'
         throw invalid-request-error; 'input must be text or an array of messages'
-    messages list of document-value = list;
     items list of document-value = list;
-    images bool = false
     index int = 0
     while index < (input.length;)
         item = (input.item; index).value
@@ -155,39 +127,28 @@ function generation-input normalized-generation-input throws throwable; document
                 wire-reject-unknown; item, (list; 'role', 'content')
             role = generation-role; item
             content = generation-content; (wire-field; item, 'content'), role, protocol == 'responses'
-            messages.append; (generation-object; (list; 'role', 'content'), (list; (wire-string; role), content))
-            text = wire-field; content, 'Text'
-            if text.kind == 'none'
-                fragments list of document-value = list;
-                parts = wire-field; content, 'Parts'
-                part-index int = 0
-                while part-index < (parts.length;)
-                    part = (parts.item; part-index).value
-                    fragment = wire-field; part, 'Text'
-                    if fragment.kind != 'none'
-                        fragments.append; fragment
-                    else
-                        images = true
-                    part-index = part-index + 1
-                text-fragments = generation-array; fragments
-                text = wire-string; (generation-join; text-fragments)
-            items.append; (generation-object; (list; 'type', 'role', 'text'), (list; (wire-string; 'message'), (wire-string; role), text))
+            message = generation-object; (list; 'role', 'content'), (list; (wire-string; role), content)
+            if protocol == 'chat'
+                items.append; message
+            else
+                items.append; (generation-object; (list; 'Message'), (list; message))
         else
+            function-item document-value = wire-none;
             call-id = generation-required-text; item, 'call_id'
             output = item.field; 'output'
             if not output.failed
                 if output.value.kind != 'string'
                     throw invalid-request-error; 'function call output must be a string'
-                items.append; (generation-object; (list; 'type', 'call_id', 'output'), (list; (wire-string; 'function_call_output'), (wire-string; call-id), output.value))
+                function-item = generation-object; (list; 'type', 'call_id', 'output'), (list; (wire-string; 'function_call_output'), (wire-string; call-id), output.value)
             else
                 name = generation-required-text; item, 'name'
                 arguments = generation-required-text; item, 'arguments'
-                items.append; (generation-object; (list; 'type', 'call_id', 'name', 'arguments'), (list; (wire-string; 'function_call'), (wire-string; call-id), (wire-string; name), (wire-string; arguments)))
+                function-item = generation-object; (list; 'type', 'call_id', 'name', 'arguments'), (list; (wire-string; 'function_call'), (wire-string; call-id), (wire-string; name), (wire-string; arguments))
+            items.append; (generation-object; (list; 'LedgerItem'), (list; function-item))
         index = index + 1
-    ledger = generation-array; items
-    if protocol == 'chat' or images
-        return instance normalized-generation-input; (generation-object; (list; 'Messages'), (list; (generation-array; messages))), ledger
-    return instance normalized-generation-input; (generation-object; (list; 'Ledger'), (list; ledger)), ledger
+    if protocol == 'chat'
+        return generation-object; (list; 'Messages'), (list; (generation-array; items))
+    return generation-object; (list; 'ResponseItems'), (list; (generation-array; items))
 
 function generation-tools document-value throws throwable; document ref document-value
     declared = document.field; 'tools'
@@ -291,10 +252,14 @@ function generation-normalized-request document-value throws throwable; document
     if protocol == 'completion'
         keys = list; 'model', 'prompt', 'max_tokens', 'stream', 'context_id', 'stop', 'raw_continuation', 'compaction', 'deadline_ms', 'temperature', 'top_p', 'seed', 'stream_options'
     else if protocol == 'chat'
-        keys = list; 'model', 'messages', 'max_tokens', 'max_completion_tokens', 'service_tier', 'stream', 'context_id', 'stop', 'deadline_ms', 'raw_continuation', 'top_p', 'temperature', 'seed', 'compaction', 'tools', 'response_format', 'reasoning_effort', 'stream_options'
+        keys = list; 'model', 'messages', 'max_tokens', 'max_completion_tokens', 'service_tier', 'stream', 'context_id', 'stop', 'deadline_ms', 'raw_continuation', 'top_p', 'temperature', 'seed', 'compaction', 'tools', 'response_format', 'reasoning_effort', 'stream_options', 'prompt_cache_key'
     else
-        keys = list; 'model', 'input', 'store', 'previous_response_id', 'max_output_tokens', 'service_tier', 'compaction', 'stream', 'temperature', 'top_p', 'seed', 'tools', 'response_format', 'text', 'reasoning_effort', 'reasoning', 'tool_choice'
+        keys = list; 'model', 'input', 'store', 'previous_response_id', 'max_output_tokens', 'service_tier', 'compaction', 'stream', 'temperature', 'top_p', 'seed', 'tools', 'response_format', 'text', 'reasoning_effort', 'reasoning', 'tool_choice', 'prompt_cache_key'
     wire-reject-unknown; document, keys
+    prompt-cache-key = generation-optional-text; document, 'prompt_cache_key'
+    # Chat accepts the hint, but only Responses reflect it in a resource.
+    if protocol != 'responses'
+        prompt-cache-key = wire-none;
     model = generation-required-text; document, 'model'
     generation-boolean; document, 'stream', false
     service-tier = generation-optional-text; document, 'service_tier'
@@ -365,6 +330,6 @@ function generation-normalized-request document-value throws throwable; document
         expose = summary.kind != 'none' and summary.scalar != 'none'
     store = generation-boolean; document, 'store', true
     previous = generation-optional-text; document, 'previous_response_id'
-    semantics = generation-object; (list; 'tools', 'tool_choice', 'tool_snapshot', 'tool_choice_snapshot', 'format_constraints', 'reasoning_effort', 'store', 'previous_response_id', 'input_items', 'record_output', 'expose_reasoning'), (list; tools, choice, snapshots, snapshot-choice, (generation-array; constraints), effort, (wire-bool; store), previous, input.ledger, (wire-bool; protocol == 'responses'), (wire-bool; expose))
+    semantics = generation-object; (list; 'tools', 'tool_choice', 'tool_snapshot', 'tool_choice_snapshot', 'format_constraints', 'reasoning_effort', 'store', 'previous_response_id', 'prompt_cache_key', 'record_output', 'expose_reasoning'), (list; tools, choice, snapshots, snapshot-choice, (generation-array; constraints), effort, (wire-bool; store), previous, prompt-cache-key, (wire-bool; protocol == 'responses'), (wire-bool; expose))
     options = generation-object; (list; 'max_tokens', 'temperature', 'top_p', 'seed', 'stop', 'context_id', 'deadline_ms', 'raw_continuation', 'compaction', 'semantics'), (list; max-tokens, (generation-number; document, 'temperature'), (generation-number; document, 'top_p'), (generation-integer; document, 'seed'), stop, (generation-optional-text; document, 'context_id'), (generation-integer; document, 'deadline_ms'), (wire-bool; (generation-boolean; document, 'raw_continuation', false)), (wire-field; document, 'compaction'), semantics)
-    return generation-object; (list; 'model', 'input', 'options', 'principal', 'request_id', 'retained_bytes'), (list; (wire-string; model), input.value, options, (wire-string; principal), (wire-string; request-id), (wire-integer; ('' + retained-bytes)).value)
+    return generation-object; (list; 'model', 'input', 'options', 'principal', 'request_id', 'retained_bytes'), (list; (wire-string; model), input, options, (wire-string; principal), (wire-string; request-id), (wire-integer; ('' + retained-bytes)).value)

@@ -208,6 +208,7 @@ mod tests {
             status: "completed".into(),
             store: true,
             previous_response_id: None,
+            prompt_cache_key: None,
             input: vec![],
             output: vec![],
             tools: vec![],

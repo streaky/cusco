@@ -1,12 +1,15 @@
 use crate::native::{
-    GenerationInput, GenerationSemantics, NativeToolChoice, PromptContent, PromptPart,
+    GenerationInput, GenerationSemantics, NativeToolChoice, PromptContent, PromptMessage,
+    PromptPart, ResponsePromptItem,
 };
 use crate::responses::{ResponseInputItem, ResponseResource};
+use crate::vision::{IMAGE_MARKER, RequestImages, RetainedImages};
 use crate::{Error, InferResponse, ModelRecord, Server};
 use serde_json::{Value, json};
 
 pub(crate) struct PreparedGeneration {
     pub prompt: String,
+    pub images: RetainedImages,
     pub grammar: Option<String>,
     pub buffer_output: bool,
     pub resource: Option<ResourcePlan>,
@@ -48,6 +51,7 @@ pub(crate) struct ResourcePlan {
     created_at: Option<u64>,
     store: bool,
     previous_response_id: Option<String>,
+    prompt_cache_key: Option<String>,
     lineage_revision: u64,
     input: Vec<ResponseInputItem>,
     tools: Vec<Value>,
@@ -79,6 +83,7 @@ impl ResourcePlan {
             status: "in_progress".into(),
             store: self.store,
             previous_response_id: self.previous_response_id.clone(),
+            prompt_cache_key: self.prompt_cache_key.clone(),
             input: self.input.clone(),
             output: Vec::new(),
             tools: self.tools.clone(),
@@ -118,6 +123,7 @@ impl ResourcePlan {
             usage: &response.usage,
             store: self.persist && self.store,
             previous_response_id: self.previous_response_id.as_deref(),
+            prompt_cache_key: self.prompt_cache_key,
             tools: &self.tools,
             tool_choice: &self.tool_choice,
             lineage_revision: self.lineage_revision,
@@ -208,9 +214,10 @@ fn render_incremental_ledger(
     if messages.is_empty() && has_lineage {
         return Ok(String::new());
     }
-    crate::prompt::apply_chat_template(
+    crate::prompt::render_chat_template(
         family,
-        crate::responses::normalize_lineage_messages(messages),
+        crate::responses::normalize_lineage_messages(family, messages),
+        !has_lineage,
     )
 }
 pub(crate) struct GenerationPlanRequest<'a> {
@@ -222,6 +229,93 @@ pub(crate) struct GenerationPlanRequest<'a> {
     pub semantics: GenerationSemantics,
     pub control: std::sync::Arc<crate::RequestControl>,
     pub deadline: std::time::Instant,
+    pub allow_images: bool,
+}
+
+fn render_message(
+    message: PromptMessage,
+    images: &mut Option<RequestImages>,
+    server: &Server,
+    allow_images: bool,
+) -> Result<(crate::prompt::Message, ResponseInputItem), Error> {
+    let PromptMessage { role, content } = message;
+    if !matches!(role.as_str(), "system" | "user" | "assistant") {
+        return Err(Error::BadRequest(format!(
+            "unsupported message role {role}"
+        )));
+    }
+    let before = images.as_ref().map_or(0, |images| images.images.len());
+    let mut plain = String::new();
+    let text = match content {
+        PromptContent::Text(text) => text,
+        PromptContent::Parts(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    PromptPart::Text(part) => {
+                        if images
+                            .as_ref()
+                            .is_some_and(|images| images.images.len() > before)
+                        {
+                            plain.push_str(&part);
+                        }
+                        text.push_str(&part);
+                    }
+                    PromptPart::ImageUri(uri) => {
+                        if role != "user" {
+                            return Err(Error::BadRequest(
+                                "images are accepted only in user messages".into(),
+                            ));
+                        }
+                        if !allow_images {
+                            return Err(Error::BadRequest(
+                                "image_unsupported: image inputs cannot use token context continuation or compaction".into(),
+                            ));
+                        }
+                        let images = images
+                            .get_or_insert_with(|| RequestImages::new(server.vision_config()));
+                        if images.images.len() == before {
+                            plain.push_str(&text);
+                        }
+                        images
+                            .push(&uri)
+                            .map_err(|error| Error::BadRequest(error.to_string()))?;
+                        text.push_str(IMAGE_MARKER);
+                    }
+                }
+            }
+            text
+        }
+    };
+    let image_count = images.as_ref().map_or(0, |images| images.images.len()) - before;
+    check_image_markers(&text, image_count)?;
+    let item = if image_count == 0 {
+        ResponseInputItem::Message {
+            role: role.clone(),
+            text: text.clone(),
+        }
+    } else {
+        ResponseInputItem::ImageMessage {
+            role: role.clone(),
+            text: plain,
+        }
+    };
+    Ok((
+        crate::prompt::Message {
+            role,
+            content: text,
+        },
+        item,
+    ))
+}
+
+fn check_image_markers(text: &str, expected: usize) -> Result<(), Error> {
+    if text.matches(IMAGE_MARKER).count() != expected {
+        return Err(Error::BadRequest(
+            "prompt contains a reserved image marker or does not preserve image positions".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) async fn prepare(
@@ -235,6 +329,7 @@ pub(crate) async fn prepare(
         input,
         semantics,
         control,
+        allow_images,
         deadline,
     } = request;
     let family = &model.family;
@@ -254,6 +349,7 @@ pub(crate) async fn prepare(
     }
     let previous_response_id = semantics.previous_response_id.clone().or(continuation_id);
     let mut prompt = String::new();
+    let mut lineage_ended_with_assistant = false;
     let mut lineage_revision = 0;
     if let Some(previous_id) = &previous_response_id {
         let predecessor = server
@@ -276,128 +372,104 @@ pub(crate) async fn prepare(
             ));
         }
         lineage_revision = predecessor.lineage_revision.saturating_add(1);
-        prompt.push_str(&crate::responses::lineage_prompt(
-            &server.response_service,
-            predecessor,
-            owner,
-            family,
-        )?);
+        (prompt, lineage_ended_with_assistant) =
+            crate::responses::lineage_prompt(&server.response_service, predecessor, owner, family)?;
     }
 
-    let mut input_ledger = semantics.input_items.clone();
-    let (input_prompt, input_items) = match input {
-        GenerationInput::Prompt(text) => (
-            text.clone(),
-            vec![ResponseInputItem::Message {
-                role: "user".into(),
-                text,
-            }],
-        ),
-        GenerationInput::Messages(messages) => {
-            let mut prompt_messages = Vec::with_capacity(messages.len());
-            let mut ledger = Vec::with_capacity(messages.len());
-            for message in messages {
-                if !matches!(message.role.as_str(), "system" | "user" | "assistant") {
-                    return Err(Error::BadRequest(format!(
-                        "unsupported message role {}",
-                        message.role
-                    )));
+    let mut images = None;
+    let (input_prompt, input_items) = if let GenerationInput::Prompt(text) = input {
+        let item = ResponseInputItem::Message {
+            role: "user".into(),
+            text: text.clone(),
+        };
+        (text, vec![item])
+    } else {
+        let (items, chat) = match input {
+            GenerationInput::Messages(messages) => (
+                messages
+                    .into_iter()
+                    .map(ResponsePromptItem::Message)
+                    .collect(),
+                true,
+            ),
+            GenerationInput::Ledger(items) => (
+                items
+                    .into_iter()
+                    .map(ResponsePromptItem::LedgerItem)
+                    .collect(),
+                false,
+            ),
+            GenerationInput::ResponseItems(items) => (items, false),
+            GenerationInput::Prompt(_) => unreachable!(),
+        };
+        let mut call_ids = std::collections::HashSet::new();
+        let mut messages = Vec::with_capacity(items.len());
+        let mut ledger = Vec::with_capacity(items.len());
+        for item in items {
+            let item = match item {
+                ResponsePromptItem::Message(message) => {
+                    let (rendered, item) =
+                        render_message(message, &mut images, server, allow_images)?;
+                    messages.push(rendered);
+                    ledger.push(item);
+                    continue;
                 }
-                let text = match message.content {
-                    PromptContent::Text(text) => text,
-                    PromptContent::Parts(parts) => {
-                        let mut text = String::new();
-                        for part in parts {
-                            match part {
-                                PromptPart::Text(part) => text.push_str(&part),
-                                PromptPart::ImageUri(uri) => {
-                                    if message.role != "user" {
-                                        return Err(Error::BadRequest(
-                                            "images are accepted only in user messages".into(),
-                                        ));
-                                    }
-                                    crate::ImageAdmission::new(server.vision_config())
-                                        .admit_data_uri(&uri)
-                                        .map_err(|error| Error::BadRequest(error.to_string()))?;
-                                    return Err(Error::BadRequest("image_unsupported: selected model has no compatible vision projector".into()));
-                                }
-                            }
-                        }
-                        text
+                ResponsePromptItem::LedgerItem(item) => item,
+            };
+            match &item {
+                ResponseInputItem::Message { role, text } => {
+                    messages.push(crate::prompt::Message {
+                        role: role.clone(),
+                        content: text.clone(),
+                    });
+                }
+                ResponseInputItem::ImageMessage { .. } => {
+                    return Err(Error::BadRequest(
+                        "stored image references cannot be submitted as input".into(),
+                    ));
+                }
+                ResponseInputItem::FunctionCall {
+                    call_id,
+                    name,
+                    arguments,
+                } => {
+                    call_ids.insert(call_id.clone());
+                    let arguments = serde_json::from_str::<Value>(arguments)
+                        .unwrap_or_else(|_| Value::String(arguments.clone()));
+                    messages.push(crate::prompt::Message {
+                        role: "assistant".into(),
+                        content: json!({"name":name,"arguments":arguments}).to_string(),
+                    });
+                }
+                ResponseInputItem::FunctionCallOutput { call_id, output } => {
+                    if !call_ids.contains(call_id)
+                        && !crate::responses::lineage_has_call(
+                            &server.response_service,
+                            previous_response_id.as_deref(),
+                            owner,
+                            call_id,
+                        )?
+                    {
+                        return Err(Error::BadRequest(format!(
+                            "function_call_output references unknown call_id `{call_id}`"
+                        )));
                     }
-                };
-                ledger.push(ResponseInputItem::Message {
-                    role: message.role.clone(),
-                    text: text.clone(),
-                });
-                prompt_messages.push(crate::prompt::Message {
-                    role: message.role,
-                    content: text,
-                });
-            }
-            (
-                crate::prompt::apply_chat_template(family, prompt_messages)?,
-                ledger,
-            )
-        }
-        GenerationInput::Ledger(items) => {
-            if !input_ledger.is_empty() && input_ledger != items {
-                return Err(Error::BadRequest(
-                    "generation ledger disagrees with semantic input items".into(),
-                ));
-            }
-            input_ledger = items.clone();
-            let mut call_ids = std::collections::HashSet::new();
-            let mut messages = Vec::new();
-            for item in items {
-                match item {
-                    ResponseInputItem::Message { role, text } => {
-                        messages.push(crate::prompt::Message {
-                            role,
-                            content: text,
-                        })
-                    }
-                    ResponseInputItem::FunctionCall {
-                        call_id,
-                        name,
-                        arguments,
-                    } => {
-                        call_ids.insert(call_id);
-                        let arguments = serde_json::from_str::<Value>(&arguments)
-                            .unwrap_or(Value::String(arguments));
-                        messages.push(crate::prompt::Message {
-                            role: "assistant".into(),
-                            content: json!({"name":name,"arguments":arguments}).to_string(),
-                        });
-                    }
-                    ResponseInputItem::FunctionCallOutput { call_id, output } => {
-                        if !call_ids.contains(&call_id)
-                            && !crate::responses::lineage_has_call(
-                                &server.response_service,
-                                previous_response_id.as_deref(),
-                                owner,
-                                &call_id,
-                            )?
-                        {
-                            return Err(Error::BadRequest(format!(
-                                "function_call_output references unknown call_id `{call_id}`"
-                            )));
-                        }
-                        messages.push(crate::prompt::Message {
-                            role: "user".into(),
-                            content: format!("Tool result for {call_id}: {output}"),
-                        });
-                    }
+                    messages.push(crate::prompt::Message {
+                        role: "user".into(),
+                        content: format!("Tool result for {call_id}: {output}"),
+                    });
                 }
             }
-            let input_prompt =
-                render_incremental_ledger(family, messages, previous_response_id.is_some())?;
-            (input_prompt, input_ledger.clone())
+            ledger.push(item);
         }
+        let prompt = if chat {
+            crate::prompt::render_chat_template(family, messages, previous_response_id.is_none())?
+        } else {
+            render_incremental_ledger(family, messages, previous_response_id.is_some())?
+        };
+        (prompt, ledger)
     };
-    if input_ledger.is_empty() {
-        input_ledger = input_items.clone();
-    } else if input_ledger != input_items {
+    if !semantics.input_items.is_empty() && semantics.input_items != input_items {
         return Err(Error::BadRequest(
             "generation input disagrees with semantic input items".into(),
         ));
@@ -406,9 +478,28 @@ pub(crate) async fn prepare(
         if prompt.is_empty() {
             prompt = input_prompt;
         } else {
-            crate::prompt::append_rendered(family, &mut prompt, &input_prompt)?;
+            crate::prompt::append_rendered(
+                family,
+                &mut prompt,
+                &input_prompt,
+                lineage_ended_with_assistant,
+            )?;
         }
     }
+    check_image_markers(
+        &prompt,
+        images.as_ref().map_or(0, |images| images.images.len()),
+    )?;
+    if images.is_some() && model.projector.is_none() {
+        return Err(Error::BadRequest(
+            "image_unsupported: selected model has no compatible vision projector".into(),
+        ));
+    }
+    let images = images
+        .map(|images| images.retain(&server.vision_retained_bytes))
+        .transpose()
+        .map_err(|error| Error::BadRequest(error.to_string()))?
+        .unwrap_or_default();
 
     let tool_values = semantics
         .tools
@@ -423,7 +514,7 @@ pub(crate) async fn prepare(
         NativeToolChoice::Required => json!("required"),
         NativeToolChoice::Function { name } => json!({"type":"function","name":name}),
     };
-    let has_tool_output = input_ledger
+    let has_tool_output = input_items
         .iter()
         .any(|item| matches!(item, ResponseInputItem::FunctionCallOutput { .. }));
     let responses_tools = semantics.record_output;
@@ -432,6 +523,7 @@ pub(crate) async fn prepare(
             server,
             model,
             &prompt,
+            &images,
             &semantics.tools,
             &choice,
             crate::generation_tools::HostedSearchContext {
@@ -456,6 +548,7 @@ pub(crate) async fn prepare(
             has_tool_output,
         )?;
     }
+    check_image_markers(&prompt, images.items.len())?;
     let mut grammar: Option<String> = None;
     for format in &semantics.format_constraints {
         if let Some(compiled) = crate::generation_tools::response_format_grammar(format)? {
@@ -496,8 +589,9 @@ pub(crate) async fn prepare(
         created_at: None,
         store: semantics.store,
         previous_response_id,
+        prompt_cache_key: semantics.prompt_cache_key,
         lineage_revision,
-        input: input_ledger,
+        input: input_items,
         tools: resource_tools,
         tool_choice: resource_tool_choice,
         tool_names,
@@ -509,6 +603,7 @@ pub(crate) async fn prepare(
     });
     Ok(PreparedGeneration {
         prompt,
+        images,
         grammar,
         buffer_output,
         resource,
@@ -550,6 +645,7 @@ mod tests {
             created_at: None,
             store: false,
             previous_response_id: None,
+            prompt_cache_key: None,
             lineage_revision: 0,
             input: Vec::new(),
             tools: Vec::new(),
@@ -607,6 +703,7 @@ mod tests {
                 created_at: None,
                 store: false,
                 previous_response_id: None,
+                prompt_cache_key: None,
                 lineage_revision: 0,
                 input: Vec::new(),
                 tools: Vec::new(),
@@ -647,6 +744,7 @@ mod tests {
             created_at: None,
             store: false,
             previous_response_id: None,
+            prompt_cache_key: None,
             lineage_revision: 0,
             input: Vec::new(),
             tools: Vec::new(),

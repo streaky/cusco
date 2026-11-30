@@ -159,20 +159,42 @@ revision. The gate installs from the pinned commit archive, not the live
 worktree. The upstream exchange report is written to `results/oai-lens-report.json`;
 `results/oai-lens-gate.json` records its digest, runner provenance, probe
 counts, and changes from `config/oai-lens-expectations.json`. Probe failures
-are initially advisory and leave the gate successful. A runner, configuration,
-reporting, or artifact failure is a blocking harness failure.
+listed as expected failures are advisory. A previously passing probe that now
+fails is a regression and fails the gate, as does a harness failure.
 
 Interpret advisory failures by supported contract, not just their total. File
 uploads/search, shell/container tools, encrypted reasoning replay,
-`parallel_tool_calls` and `prompt_cache_key` are not accepted capabilities.
+`parallel_tool_calls` and `prompt_cache_retention` are not accepted capabilities.
 Requests containing unsupported fields fail before inference; a failed cache
-probe with such a field does not measure cache behavior. Vision projection is
-unavailable at the native executor boundary. Deterministic fixture output is
-not evidence of real-model structured output or function-call behavior.
+probe with such a field does not measure cache behavior. A compatible projector
+can process inline image data URIs, but not remote URLs or uploaded file IDs.
+Deterministic fixture output is not evidence of real-model structured output
+or function-call behavior.
+The long-cache probes on both endpoints exceeded the 120-second request
+timeout with a 32,768-token window and the test config's 32-token checkpoint
+interval. Their baseline records timeouts, not incorrect answers or cache misses.
 Function parameter declarations are checked as Draft 2020-12 JSON Schemas;
 valid declarations are not restricted to the structured-generation grammar
 subset. Reclassify real-model probe output separately before claiming broader
 compatibility, without relaxing the pinned expectations.
+
+Cusco accepts `prompt_cache_key` strings longer than 64 characters, subject
+to the request-body limit. The key is an optional routing hint, not a cache
+identity. Some hosted endpoints apply a narrower limit; clients that need to
+target both should keep their keys short.
+
+For Gemma 4 text conversations, Cusco renders system and user turns separately
+and opens a `model` turn for generation. It uses the `<|turn>` and `<turn|>`
+delimiters from the supported GGUF's chat template; the tokenizer supplies BOS.
+This is a family-specific renderer, not an interpreter for arbitrary GGUF templates.
+
+Chat Completions and Responses accept `prompt_cache_key` as an optional string
+(`null` is equivalent to omission). Responses echo the key in the response,
+including streamed response objects and retrieval of stored responses. The key
+is a routing hint: Cusco has one worker and one local cache, so there is nowhere
+else to route the request. Reuse depends on matching token prefixes, not on
+matching keys. Providing or changing a key does not change inference or
+guarantee a cache hit.
 
 ## Run the representation measurement proof
 
@@ -204,10 +226,27 @@ harness links in as each run's registry file cache; later runs only resolve
 the revision. Proofs accept the `hf://` identity directly, and the smoke gate
 installs that identity through the model-management API. The registry resolves
 and validates the cached local artifact internally; tests do not depend on
-cache layout or create copied, hard-linked, or symlinked paths. The model
-supports vision and tool use, but the current executor gate exercises tool use
-only; image projection remains unavailable until the native projector path
-lands.
+cache layout or create copied, hard-linked, or symlinked paths. Run
+`tools/host-test.sh python3 tools/test-vision-inference.py` for the real-image
+proof. It asks the same question about different pixels, repeats an image
+through streaming, and checks that two images are interpreted in order.
+
+For Hub pulls, `vision.projector_preference` is an ordered list of projector
+precisions, not an allowlist. For example, `[BF16, F16]` prefers BF16 even
+when the Hub manifest pairs the model with F16. Omit the setting, set it to
+`[]`, or provide no matching precision to use the Hub manifest's projector.
+Cusco checks that the manifest names the selected language-model bytes and
+that the companion belongs to the pinned revision; it does not resolve a tie
+by repository listing order. Pull again after changing the preference.
+Chat Completions (`image_url`) and Responses (`input_image`) accept inline
+base64 image data URIs with a compatible selected projector. Use a typed user
+message with the text and images in the order the model should see them.
+Image requests do not reuse or publish text-only prefix checkpoints.
+Image prefill runs as a single scheduler quantum; generation then uses the
+normal token-by-token decode path.
+Stored image responses can be retrieved, but their pixels are not retained
+for continuation. Resend the original images with the next request instead
+of using `previous_response_id` or a native text context to replay them.
 
 
 ## Run the unified API smoke report
@@ -382,6 +421,14 @@ For model-free protocol regressions against the same Terrane controllers, run
 a feature-gated deterministic Rust engine; it is not the production engine.
 The driver stages the fixture with the production controller sources under
 `server/.trn/protocol-fixture`; it does not maintain a second route implementation.
+To run just the cache-key and unsupported-field regressions:
+
+```sh
+python3 server/tests/test_protocol_service.py -v -k prompt_cache_key -k unknown_fields
+```
+
+Pass an existing fixture executable as the first argument to skip rebuilding.
+
 Small temporary copies are acceptable when they keep Terrane straightforward.
 Typed Serde and canonical socket-address formatting still need native bridges.
 The anonymous-listener policy uses the projected address's loopback predicate.
@@ -437,12 +484,41 @@ list. Duplicate model entries may appear while both connections are enabled.
 The Ollama-shaped endpoints are a management compatibility profile, not a
 second inference API.
 
+## Execution slots
+
+`execution.slots` defaults to **1**. A slot is an independent native context,
+not another copy of the model weights. `slots: 3` with `context_tokens: 32768`
+requests three full 32,768-token windows on the same placement. Budget for
+all three contexts and their working memory; Cusco does not divide one window
+by three. `server.active_requests` still limits admission across the daemon.
+
+Use `gpu_overrides[].execution` for card defaults and
+`gpu_overrides[].model_overrides` to tune particular canonical model IDs on
+the matching card. Model rules change only the execution fields they set;
+they do not allow or deny models. Placement restrictions (`enabled`,
+`models.allow`, `models.deny`) and the card's `device_capacity` stay on the
+GPU rule. The [operator template](../config.example.yaml) shows the syntax.
+Across matching rules, GPU defaults are applied first, then model-specific
+fields in declaration order. An alias for the same model gets the same slots.
+
+To check one versus three slots with real HTTP clients, run this from the
+Cusco checkout in Bash with the test Gemma model installed. The host helpers
+set `CUSCO_SERVICE_BIN`, `LD_LIBRARY_PATH`, and the host Python venv; the
+proof starts isolated servers and does not edit the development config.
+
+```bash
+source tools/host-env.sh
+cusco_select_gpu required
+cusco_host_build
+cusco_host_python
+python3 tools/test-execution-slots.py
+```
+
 ## Known limitations
 
-- Each resident model currently owns one native execution slot, and the
-  workload scheduler serializes native quanta across the process.
-- Image inputs are validated and bounded, but inference rejects them because
-  the executor does not yet expose a compatible vision-projector path.
+- Independent slots do not currently share evaluated prefix blocks. Extra
+  slots enable concurrent execution but do not promise a particular speedup.
+- Vision accepts inline images, not remote URLs, file IDs, audio, or video.
 - Hosted web search currently supports a SearXNG-compatible JSON backend only.
   Shell/container execution, page retrieval, file search, code interpretation,
   vector stores, and other server-executed tools are not available.
