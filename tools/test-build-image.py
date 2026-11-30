@@ -36,10 +36,12 @@ class BuildImageTests(unittest.TestCase):
         (self.llama.parent / "CMakeCache.txt").touch()
         self.compile("int llama(void) { return 1; }", "-shared", "-fPIC",
                      "-Wl,-soname,libllama.so.0", "-o", self.llama / "libllama.so.0")
+        self.compile("int mtmd(void) { return 0; }", "-shared", "-fPIC",
+                     "-Wl,-soname,libmtmd.so.0", "-o", self.llama / "libmtmd.so.0")
         self.compile("int driver(void) { return 2; }", "-shared", "-fPIC",
                      "-Wl,-soname,libcuda.so.1", "-o", self.native / "libcuda.so.1")
-        self.compile("int llama(void); int driver(void); int main(void) { return llama() + driver(); }",
-                     self.llama / "libllama.so.0", self.native / "libcuda.so.1",
+        self.compile("int llama(void); int mtmd(void); int driver(void); int main(void) { return llama() + mtmd() + driver(); }",
+                     self.llama / "libllama.so.0", self.llama / "libmtmd.so.0", self.native / "libcuda.so.1",
                      "-o", self.root / "fixture service")
         self.script(self.root / "run-host.trn", r'''[ "$#" -eq 1 ]
 [ "$1" = --build-only ]
@@ -105,7 +107,7 @@ printf '\t%s => %s (0x0)\n' libcudart.so.12 "$libc" libnccl.so.2 "$libc"
         self.build("cusco-server:fixture", "cusco-server:fixture")
         staged = self.context / "lib"
         self.assertEqual({p.name for p in staged.iterdir()}, {
-            "libllama.so.0", "libcudart.so.12", "libnccl.so.2",
+            "libllama.so.0", "libmtmd.so.0", "libcudart.so.12", "libnccl.so.2",
         })
         system_elf = Path(Path(self.env["SYSTEM_ELF_PATH"]).read_text().strip())
         for name, source in (("libllama.so.0", self.llama / "libllama.so.0"),

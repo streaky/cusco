@@ -19,6 +19,26 @@ pub struct AdmittedImage {
     pub bytes: Arc<[u8]>,
 }
 
+pub(crate) const IMAGE_MARKER: &str = "<__cusco_image__>";
+
+impl AdmittedImage {
+    pub fn rgb8(&self) -> Result<Vec<u8>, VisionError> {
+        let mut reader = image::ImageReader::new(Cursor::new(&self.bytes))
+            .with_guessed_format()
+            .map_err(|_| VisionError::malformed("unknown image format"))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(self.width);
+        limits.max_image_height = Some(self.height);
+        reader.limits(limits);
+        let image = reader.decode()
+            .map_err(|_| VisionError::malformed("invalid image pixels"))?;
+        if image.width() != self.width || image.height() != self.height {
+            return Err(VisionError::malformed("decoded image dimensions changed"));
+        }
+        Ok(image.into_rgb8().into_raw())
+    }
+}
+
 #[derive(Clone, Debug, Error, Serialize, PartialEq, Eq)]
 #[error("{code}: {message}")]
 pub struct VisionError {
@@ -73,6 +93,98 @@ pub struct ImageAdmission {
     cache: Arc<Mutex<CacheState>>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct RetainedImages {
+    pub(crate) items: Vec<AdmittedImage>,
+    _reservation: Option<Arc<RetentionReservation>>,
+}
+
+struct RetentionReservation {
+    bytes: u64,
+    retained_bytes: Arc<Mutex<u64>>,
+}
+
+impl Drop for RetentionReservation {
+    fn drop(&mut self) {
+        *self.retained_bytes.lock() -= self.bytes;
+    }
+}
+
+pub(crate) struct RequestImages {
+    admission: ImageAdmission,
+    encoded_bytes: usize,
+    decoded_bytes: usize,
+    pixels: u64,
+    pub(crate) images: Vec<AdmittedImage>,
+}
+
+impl RequestImages {
+    pub(crate) fn new(config: VisionConfig) -> Self {
+        Self {
+            admission: ImageAdmission::new(config),
+            encoded_bytes: 0,
+            decoded_bytes: 0,
+            pixels: 0,
+            images: Vec::new(),
+        }
+    }
+    pub(crate) fn retain(self, retained_bytes: &Arc<Mutex<u64>>) -> Result<RetainedImages, VisionError> {
+        let bytes = self.admission.retained_bytes();
+        if bytes == 0 {
+            return Ok(RetainedImages::default());
+        }
+        let mut retained = retained_bytes.lock();
+        let next = retained.saturating_add(bytes);
+        let limit = self.admission.config.retention_capacity.0;
+        if next > limit {
+            return Err(VisionError::limit("retention_bytes", next, limit, "bytes"));
+        }
+        *retained = next;
+        Ok(RetainedImages {
+            items: self.images,
+            _reservation: Some(Arc::new(RetentionReservation {
+                bytes,
+                retained_bytes: retained_bytes.clone(),
+            })),
+        })
+    }
+
+    pub(crate) fn push(&mut self, uri: &str) -> Result<(), VisionError> {
+        let config = &self.admission.config;
+        let count = self.images.len() + 1;
+        if count > config.max_images {
+            return Err(VisionError::limit(
+                "images", count as u64, config.max_images as u64, "images",
+            ));
+        }
+        let encoded = uri.split_once(',').map_or(0, |(_, payload)| payload.len());
+        let total_encoded = self.encoded_bytes.saturating_add(encoded);
+        if total_encoded > config.max_encoded_bytes {
+            return Err(VisionError::limit(
+                "encoded_bytes", total_encoded as u64, config.max_encoded_bytes as u64, "bytes",
+            ));
+        }
+        let image = self.admission.admit_data_uri(uri)?;
+        let total_decoded = self.decoded_bytes.saturating_add(image.bytes.len());
+        if total_decoded > config.max_decoded_bytes {
+            return Err(VisionError::limit(
+                "decoded_bytes", total_decoded as u64, config.max_decoded_bytes as u64, "bytes",
+            ));
+        }
+        let total_pixels = self.pixels.saturating_add(image.pixels);
+        if total_pixels > config.max_total_pixels {
+            return Err(VisionError::limit(
+                "total_pixels", total_pixels, config.max_total_pixels, "pixels",
+            ));
+        }
+        self.encoded_bytes = total_encoded;
+        self.decoded_bytes = total_decoded;
+        self.pixels = total_pixels;
+        self.images.push(image);
+        Ok(())
+    }
+}
+
 impl ImageAdmission {
     pub fn new(config: VisionConfig) -> Self {
         Self {
@@ -103,12 +215,16 @@ impl ImageAdmission {
                 "bytes",
             ));
         }
-        let normalized: String = encoded
-            .chars()
-            .filter(|character| !character.is_ascii_whitespace())
-            .collect();
+        let encoded = encoded.as_bytes();
+        let normalized;
+        let encoded = if encoded.iter().any(u8::is_ascii_whitespace) {
+            normalized = encoded.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect::<Vec<_>>();
+            normalized.as_slice()
+        } else {
+            encoded
+        };
         let bytes = STANDARD
-            .decode(normalized.as_bytes())
+            .decode(encoded)
             .map_err(|_| VisionError::malformed("invalid base64 image data"))?;
         if bytes.len() > self.config.max_decoded_bytes {
             return Err(VisionError::limit(
@@ -133,9 +249,10 @@ impl ImageAdmission {
         };
         if declared_mime != actual_mime {
             return Err(VisionError::malformed(format!(
-                "declared MIME type {declared_mime} does not match {actual_mime}"
+                "declared MIME type does not match {actual_mime}"
             )));
         }
+        let mut gif = None;
         let (width, height, has_alpha) = match format {
             ImageFormat::Jpeg => {
                 let decoder = image::codecs::jpeg::JpegDecoder::new(Cursor::new(&bytes))
@@ -158,6 +275,9 @@ impl ImageAdmission {
             ImageFormat::WebP => {
                 let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))
                     .map_err(|_| VisionError::malformed("invalid WebP image"))?;
+                if decoder.has_animation() {
+                    return Err(VisionError::unsupported("animated WebP images are unsupported"));
+                }
                 (
                     decoder.dimensions().0,
                     decoder.dimensions().1,
@@ -165,20 +285,12 @@ impl ImageAdmission {
                 )
             }
             ImageFormat::Gif => {
-                let frames = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes))
-                    .map_err(|_| VisionError::malformed("invalid GIF"))?;
-                if frames.into_frames().take(2).count() > 1 {
-                    return Err(VisionError::unsupported(
-                        "animated GIF images are unsupported",
-                    ));
-                }
                 let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes))
                     .map_err(|_| VisionError::malformed("invalid GIF"))?;
-                (
-                    decoder.dimensions().0,
-                    decoder.dimensions().1,
-                    decoder.color_type().has_alpha(),
-                )
+                let (width, height) = decoder.dimensions();
+                let has_alpha = decoder.color_type().has_alpha();
+                gif = Some(decoder);
+                (width, height, has_alpha)
             }
             _ => unreachable!("format validated above"),
         };
@@ -206,6 +318,18 @@ impl ImageAdmission {
                 self.config.max_total_pixels,
                 "pixels",
             ));
+        }
+        if let Some(decoder) = gif {
+            let mut frames = decoder.into_frames();
+            match frames.next() {
+                Some(Ok(_)) => {}
+                _ => return Err(VisionError::malformed("invalid GIF image pixels")),
+            }
+            match frames.next() {
+                Some(Ok(_)) => return Err(VisionError::unsupported("animated GIF images are unsupported")),
+                Some(Err(_)) => return Err(VisionError::malformed("invalid GIF image pixels")),
+                None => {}
+            }
         }
         let digest = format!("{:x}", Sha256::digest(&bytes));
         let mut cache = self.cache.lock();
@@ -263,6 +387,7 @@ mod tests {
         let first = images
             .admit_data_uri(&format!("data:image/png;base64,{png}"))
             .unwrap();
+        assert_eq!(first.rgb8().unwrap(), [1, 2, 3]);
         let retained = images.retained_bytes();
         assert_eq!(
             images.admit_base64("image/png", &png).unwrap().digest,
@@ -291,6 +416,46 @@ mod tests {
             "image_unsupported"
         );
     }
+    #[test]
+    fn aggregate_budgets_count_repeated_images_and_release_retention() {
+        let mut encoded = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 1, image::Rgb([1, 2, 3])))
+            .write_to(&mut encoded, ImageFormat::Png)
+            .unwrap();
+        let bytes = encoded.into_inner();
+        let payload = STANDARD.encode(&bytes);
+        let uri = format!("data:image/png;base64,{payload}");
+        for (config, field, limit) in [
+            (VisionConfig { max_images: 1, ..Default::default() }, "images", 1),
+            (VisionConfig { max_encoded_bytes: payload.len(), ..Default::default() }, "encoded_bytes", payload.len() as u64),
+            (VisionConfig { max_decoded_bytes: bytes.len(), ..Default::default() }, "decoded_bytes", bytes.len() as u64),
+            (VisionConfig { max_total_pixels: 2, ..Default::default() }, "total_pixels", 2),
+        ] {
+            let mut request = RequestImages::new(config);
+            request.push(&uri).unwrap();
+            let error = request.push(&uri).unwrap_err();
+            assert_eq!(error.field, field);
+            assert_eq!(error.observed, Some(limit * 2));
+        }
+        let retained = Arc::new(Mutex::new(0));
+        let admit = || {
+            let mut images = RequestImages::new(VisionConfig {
+                retention_capacity: ByteSize(bytes.len() as u64),
+                ..Default::default()
+            });
+            images.push(&uri).unwrap();
+            images.push(&uri).unwrap();
+            images.retain(&retained)
+        };
+        let first = admit().unwrap();
+        assert!(Arc::ptr_eq(&first.items[0].bytes, &first.items[1].bytes));
+        let clone = first.clone();
+        drop(first);
+        assert_eq!(admit().err().unwrap().field, "retention_bytes");
+        drop(clone);
+        assert!(admit().is_ok());
+    }
+
     #[test]
     fn enforces_encoded_decoded_geometry_and_retention_limits() {
         let mut encoded = Cursor::new(Vec::new());

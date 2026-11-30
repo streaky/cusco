@@ -113,7 +113,19 @@ impl InferenceEngine for FixtureEngine {
             });
         let control = Arc::clone(&request.control);
 
-        let reply = if request.prompt.contains("fixture:inspect-chat-tool-prompt") {
+        let reply = if !request.images.is_empty() {
+            let pixels = request
+                .images
+                .iter()
+                .map(|image| image.rgb8())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| Error::BadRequest(error.to_string()))?;
+            if request.model.projector.is_none() || !request.prior_tokens.is_empty() {
+                return Err(Error::State("image transport selected the wrong execution context".into()));
+            }
+            // Inspect transport, not model accuracy; avoid emitting template stop tokens.
+            Some(format!("PIXELS={pixels:?}\nPROMPT={}", request.prompt.replace("<turn|>", "|")))
+        } else if request.prompt.contains("fixture:inspect-chat-tool-prompt") {
             Some(format!("PROMPT={}", request.prompt))
         } else if request.prompt.contains("fixture:stream-function") {
             Some(r#"{"name":"lookup","arguments":{"key":"value"}}"#.to_owned())

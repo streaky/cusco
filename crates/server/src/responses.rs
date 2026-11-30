@@ -73,6 +73,11 @@ pub enum ResponseInputItem {
         role: String,
         text: String,
     },
+    /// Stored text from an image message; the image payload is never persisted.
+    ImageMessage {
+        role: String,
+        text: String,
+    },
     FunctionCallOutput {
         call_id: String,
         output: String,
@@ -497,6 +502,11 @@ pub(crate) fn lineage_prompt(
                         role,
                         content: text,
                     })
+                }
+                ResponseInputItem::ImageMessage { .. } => {
+                    return Err(crate::Error::BadRequest(
+                        "image_unsupported: previous_response_id cannot replay stored image inputs".into(),
+                    ));
                 }
                 ResponseInputItem::FunctionCall {
                     name, arguments, ..

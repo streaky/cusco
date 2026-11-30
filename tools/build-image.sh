@@ -79,7 +79,7 @@ while IFS= read -r line; do
     fi
     if is_driver "$name"; then continue; fi
     case $name in
-    libllama.so|libllama.so.*|libggml*.so|libggml*.so.*)
+    libllama.so|libllama.so.*|libmtmd.so|libmtmd.so.*|libggml*.so|libggml*.so.*)
         [[ $path -ef "$CUSCO_LLAMA_LIB_DIR/$name" ]] ||
             cusco_fail "$name resolved outside the pinned llama.cpp build: $path"
         stage_library "$name" "$path" ;;

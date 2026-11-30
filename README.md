@@ -169,7 +169,7 @@ sets `gpu_layers: 0`.
 
 For an OpenAI SDK, set the base URL to `http://127.0.0.1:11443/openai/v1` and use the bearer token as the API key. The running service exposes its OpenAPI documents at `/openai/v1/openapi.json` and `/cusco/v1/openapi.json`. Unknown request fields are rejected rather than silently ignored.
 
-Compatibility is selective. Chat Completions does not return tool calls. Responses supports function-call/result continuation and optional operator-enabled web search through SearXNG, not arbitrary server-side tool execution. Vision inference and embeddings are not implemented. Each resident model has one native execution slot; admitting concurrent requests does not mean their native execution steps run in parallel.
+Compatibility is selective. Chat and Responses accept inline images for models with a compatible projector. For the Gemma quick start, send a base64 data URI as a Chat `image_url` or Responses `input_image` content part. Remote image URLs and embeddings are not supported. Chat Completions does not return tool calls. Responses supports function-call/result continuation and optional operator-enabled web search through SearXNG, not arbitrary server-side tool execution. Each resident model has one native execution slot; admitting concurrent requests does not mean their native execution steps run in parallel.
 
 ## Verify or explore
 

@@ -6,6 +6,19 @@ from /core/errors import throwable
 from /deps/cusco-server/native import GenerationSession as native-generation-session
 from /streaky/http-server import response-stream
 
+function generation-join string; fragments ref document-value
+    return rust
+        let Some(terrane_document_support::Document::List(parts)) = fragments.raw.value() else {
+            unreachable!("validated frame list")
+        };
+        let frames = parts.iter().map(|part| match part {
+            terrane_document_support::Document::String(text) => text.as_str(),
+            _ => unreachable!("validated frame"),
+        });
+        let mut joined = String::with_capacity(frames.clone().map(str::len).sum());
+        for frame in frames { joined.push_str(frame); }
+        joined
+
 function generation-json string throws throwable; value document-value
     result = stringify-wire-json; value
     if result.failed

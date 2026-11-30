@@ -1269,6 +1269,7 @@ mod tests {
 
     fn request(class: SchedulingClass, principal: &str, words: usize) -> EngineRequest {
         EngineRequest {
+            images: Vec::new(),
             model: ModelRecord {
                 id: "m".into(),
                 revision: "r".into(),

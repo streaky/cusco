@@ -1,6 +1,73 @@
 use cusco_executor::{
-    ContextSlots, Error, Executor, MappingState, accelerator_memory, logits_identical,
+    ContextSlots, Error, Executor, MappingState, RgbImage, accelerator_memory, logits_identical,
 };
+use std::path::Path;
+
+#[test]
+#[ignore = "requires the pinned external Gemma 4 GGUF and matching projector"]
+fn vision_prefill_keeps_mapping_positions_and_rejects_stale_projectors() {
+    let model = std::env::var("CUSCO_TEST_MODEL").expect("CUSCO_TEST_MODEL must name Gemma 4");
+    let projector =
+        std::env::var_os("CUSCO_TEST_PROJECTOR").expect("CUSCO_TEST_PROJECTOR must name its projector");
+    let projector = Path::new(&projector);
+    let mut executor = Executor::open(&model, 1024, 99).unwrap();
+    let root = executor.active_representation().unwrap();
+    let prepared = executor.prepare_mapping_fork(&root).unwrap();
+    let vision = executor.commit_mapping(prepared).unwrap();
+    executor.activate_mapping(&vision).unwrap();
+
+    let red = [255, 0, 0].repeat(96 * 96);
+    let blue = [0, 0, 255].repeat(96 * 96);
+    let images = [&red[..], &blue[..]].map(|pixels| RgbImage {
+        width: 96,
+        height: 96,
+        pixels,
+    });
+    let prompt = "First <__cusco_image__> versus second <__cusco_image__>. Which is red?";
+    executor.cancel_next_decode_for_proof();
+    assert_eq!(
+        executor.prefill_images(projector, prompt, &images, 4).unwrap_err(),
+        Error::Cancelled
+    );
+    assert_eq!(executor.context_slots().unwrap().used, 0);
+    let (first, total, media) = executor
+        .prefill_images_with_limit(projector, prompt, &images, 4, 1024)
+        .unwrap();
+    assert!(total > media && media > 0);
+    let position = executor.describe_representation(&vision).unwrap().represented_position;
+    assert_eq!(executor.context_slots().unwrap().used as usize, position);
+    assert_eq!(position, total); // Gemma 4 does not use M-RoPE.
+
+    let prepared = executor.prepare_mapping_fork(&vision).unwrap();
+    let resumed = executor.commit_mapping(prepared).unwrap();
+    let expected = executor.decode(&[first.token]).unwrap();
+    executor.activate_mapping(&root).unwrap();
+    assert_eq!(executor.context_slots().unwrap().used, 0);
+    assert!(
+        executor
+            .prefill_images(&projector.join("nonexistent"), prompt, &images, 4)
+            .is_err()
+    );
+    assert_eq!(executor.context_slots().unwrap().used, 0);
+    assert_eq!(
+        executor
+            .prefill_images_with_limit(projector, prompt, &images, 4, total + 3)
+            .unwrap_err(),
+        Error::ContextLimit
+    );
+    assert_eq!(executor.context_slots().unwrap().used, 0);
+    let (reordered, reordered_total) = executor
+        .prefill_images(projector, prompt, &[images[1], images[0]], 4)
+        .unwrap();
+    assert_eq!(reordered_total, total);
+    assert!(!logits_identical(&reordered.logits, &first.logits));
+
+    executor.activate_mapping(&resumed).unwrap();
+    assert_eq!(executor.context_slots().unwrap().used as usize, position);
+    let actual = executor.decode(&[first.token]).unwrap();
+    assert_eq!(actual.token, expected.token);
+    assert!(logits_identical(&actual.logits, &expected.logits));
+}
 
 #[test]
 #[ignore = "requires the pinned external Gemma GGUF"]

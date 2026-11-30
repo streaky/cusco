@@ -8,7 +8,8 @@ use cusco_context_store::{
     PersistentTokenSequence,
 };
 use cusco_executor::{
-    Capabilities, Decode, Executor, MappingState, OperatingPoint, RepresentationHandle, Sampler,
+    Capabilities, Decode, Executor, MappingState, OperatingPoint, RepresentationHandle, RgbImage,
+    Sampler,
 };
 use cusco_physical_manager::{
     Capacity, Component, PhysicalManager, PhysicalRepresentationId, Tier,
@@ -376,6 +377,9 @@ enum MappedStage {
 
 impl MappedSession {
     fn prepare(&mut self) -> Result<SessionStep, Error> {
+        if !self.request.images.is_empty() {
+            return self.prepare_vision();
+        }
         self.request.control.check()?;
         // Measure work inside each prompt quantum, not time queued for the executor.
         let mut state = self.state.lock();
@@ -411,31 +415,41 @@ impl MappedSession {
         let sequence = PersistentTokenSequence::default().append(&self.tokens);
         let model_epoch = state.model_epoch;
         let logical_context = state.logical.create(sequence, model_epoch, ADAPTER_EPOCH);
-        let prefix_lookup_started = Instant::now();
-        let prefix = state
-            .logical
-            .longest_valid_prefix(logical_context)
-            .map_err(state_error)?;
-        self.prefill.prefix_lookup_ns = elapsed_ns(prefix_lookup_started);
-        self.cached = prefix.as_ref().map_or(0, |mapping| mapping.represented_end);
-        self.evaluated_tokens = self.tokens.len().saturating_sub(self.cached);
-        self.evaluated = self.cached;
-        self.parent = prefix.as_ref().map(|mapping| mapping.id);
-        self.next = prefix
-            .as_ref()
-            .and_then(|mapping| state.resident.get(&mapping.id))
-            .map(|resident| resident.continuation.clone());
+        let activation = (|| -> Result<_, Error> {
+            let prefix_lookup_started = Instant::now();
+            let prefix = state
+                .logical
+                .longest_valid_prefix(logical_context)
+                .map_err(state_error)?;
+            self.prefill.prefix_lookup_ns = elapsed_ns(prefix_lookup_started);
+            self.cached = prefix.as_ref().map_or(0, |mapping| mapping.represented_end);
+            self.evaluated_tokens = self.tokens.len().saturating_sub(self.cached);
+            self.evaluated = self.cached;
+            self.parent = prefix.as_ref().map(|mapping| mapping.id);
+            self.next = prefix
+                .as_ref()
+                .and_then(|mapping| state.resident.get(&mapping.id))
+                .map(|resident| resident.continuation.clone());
 
-        let activation_started = Instant::now();
-        let transfer_before = state.physical.metrics().transfer_bytes;
-        activate_prefix(&mut state, logical_context, prefix.as_deref())?;
-        let source = state
-            .executor
-            .active_representation()
-            .map_err(state_error)?;
-        self.active_mapping = Some(fork_for_request_branch(&mut state.executor, &source)?);
-        self.prefill.mapping_activation_ns = elapsed_ns(activation_started);
-        let transfer_after = state.physical.metrics().transfer_bytes;
+            let activation_started = Instant::now();
+            let transfer_before = state.physical.metrics().transfer_bytes;
+            activate_prefix(&mut state, logical_context, prefix.as_deref())?;
+            let source = state.executor.active_representation().map_err(state_error)?;
+            self.active_mapping = Some(fork_for_request_branch(&mut state.executor, &source)?);
+            self.prefill.mapping_activation_ns = elapsed_ns(activation_started);
+            Ok(state
+                .physical
+                .metrics()
+                .transfer_bytes
+                .saturating_sub(transfer_before))
+        })();
+        let transition_cost_bytes = match activation {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let _ = state.logical.remove_context(logical_context);
+                return Err(error);
+            }
+        };
         self.logical_context = Some(logical_context);
         self.prefill.total_tokens = self.tokens.len();
         self.prefill.cached_tokens = self.cached;
@@ -447,12 +461,114 @@ impl MappedSession {
             charged_tokens: 1,
             context_placement: "device".into(),
             executor_slot_occupied: true,
-            transition_cost_bytes: transfer_after.saturating_sub(transfer_before),
+            transition_cost_bytes,
+            capacity_reserved_bytes: 0,
+        }))
+    }
+
+    fn prepare_vision(&mut self) -> Result<SessionStep, Error> {
+        self.request.control.check()?;
+        if !self.request.prior_tokens.is_empty() {
+            return Err(Error::State(
+                "image requests cannot use a token-only continuation".into(),
+            ));
+        }
+        if self.request.model.projector.is_none() {
+            return Err(Error::State(
+                "image requests require a model projector".into(),
+            ));
+        }
+        let mut state = self.state.lock();
+        self.request.control.check()?;
+        let started = Instant::now();
+        // Start from the immutable root, not whichever session last held the executor.
+        // Neither this branch nor its generated suffix enters the text prefix store.
+        let root = state.root.clone();
+        self.active_mapping = Some(fork_for_request_branch(&mut state.executor, &root)?);
+        self.prefill.mapping_activation_ns = elapsed_ns(started);
+        self.prefill.total_ns = self.prefill.mapping_activation_ns;
+        self.stage = MappedStage::Prefill;
+        Ok(SessionStep::Progress(QuantumObservation {
+            kind: QuantumKind::Preparation,
+            charged_tokens: 1,
+            context_placement: "device".into(),
+            executor_slot_occupied: true,
+            transition_cost_bytes: 0,
+            capacity_reserved_bytes: 0,
+        }))
+    }
+
+    fn prefill_vision(&mut self) -> Result<SessionStep, Error> {
+        let started = Instant::now();
+        let rgb = self
+            .request
+            .images
+            .iter()
+            .map(|image| {
+                self.request.control.check()?;
+                image.rgb8().map_err(state_error)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let images = self
+            .request
+            .images
+            .iter()
+            .zip(&rgb)
+            .map(|(image, pixels)| RgbImage {
+                width: image.width,
+                height: image.height,
+                pixels,
+            })
+            .collect::<Vec<_>>();
+        let mut state = self.state.lock();
+        self.request.control.check()?;
+        state.executor.reset_cancellation();
+        let cancellation = state.executor.cancellation_handle();
+        let _abort = self.request.control.register_abort(Arc::new(move || {
+            cancellation.cancel();
+        }));
+        self.request.control.check()?;
+        self.activate_owned(&mut state)?;
+        let projector = self
+            .request
+            .model
+            .projector
+            .as_ref()
+            .expect("validated projector");
+        let result = state.executor.prefill_images_with_limit(
+            &projector.path,
+            &self.request.prompt,
+            &images,
+            self.request.max_tokens,
+            self.context_capacity,
+        );
+        self.request.control.check()?;
+        // Native counts include both the text tokens and the expanded image embeddings.
+        let (next, prompt_tokens, _image_tokens) = result.map_err(state_error)?;
+        self.next = Some(next);
+        self.input_tokens = prompt_tokens;
+        self.evaluated_tokens = prompt_tokens;
+        self.evaluated = prompt_tokens;
+        self.prefill.total_tokens = prompt_tokens;
+        self.prefill.uncached_tokens = prompt_tokens;
+        state.metrics.decoded_tokens += prompt_tokens as u64;
+        let elapsed = elapsed_ns(started);
+        self.prefill.uncached_prefill_ns = elapsed;
+        self.prefill.total_ns = self.prefill.total_ns.saturating_add(elapsed);
+        Ok(SessionStep::Progress(QuantumObservation {
+            kind: QuantumKind::Prefill,
+            charged_tokens: prompt_tokens.max(1),
+            context_placement: "device".into(),
+            executor_slot_occupied: true,
+            transition_cost_bytes: 0,
             capacity_reserved_bytes: 0,
         }))
     }
 
     fn prefill(&mut self) -> Result<SessionStep, Error> {
+        if !self.request.images.is_empty() && self.next.is_none() {
+            return self.prefill_vision();
+        }
         if self.evaluated >= self.tokens.len() {
             if self.request.max_tokens > 0 && self.next.is_none() {
                 return Err(Error::State(
@@ -461,6 +577,7 @@ impl MappedSession {
             }
             // Sampler construction belongs to generation, not prompt processing.
             let mut state = self.state.lock();
+            self.request.control.check()?;
             self.sampler = Some(
                 state
                     .executor
@@ -564,25 +681,25 @@ impl MappedSession {
                 .map_err(state_error)?;
         }
         self.request.control.check()?;
-        self.tokens.push(sampled);
-        state
-            .logical
-            .append(
-                self.logical_context.expect("prepared context exists"),
-                &[sampled],
-            )
-            .map_err(state_error)?;
+        if let Some(context) = self.logical_context {
+            self.tokens.push(sampled);
+            state
+                .logical
+                .append(context, &[sampled])
+                .map_err(state_error)?;
+        }
         self.generated += 1;
         if terminal_or_control || self.generated == self.request.max_tokens {
             self.stage = MappedStage::Publication;
         } else {
-            self.next = Some(state.executor.decode(&[sampled]).map_err(state_error)?);
+            let result = state.executor.decode(&[sampled]);
             self.request.control.check()?;
+            self.next = Some(result.map_err(state_error)?);
             state.metrics.decoded_tokens += 1;
             self.evaluated += 1;
-            if self
-                .evaluated
-                .is_multiple_of(self.profile.publication_interval_tokens)
+            if let Some(context) = self.logical_context
+                && self.evaluated
+                    .is_multiple_of(self.profile.publication_interval_tokens)
             {
                 let snapshot = snapshot_active_mapping(
                     &mut state.executor,
@@ -593,7 +710,7 @@ impl MappedSession {
                 if let Some(published) = publish_block(
                     &mut state,
                     &self.profile,
-                    self.logical_context.expect("prepared context exists"),
+                    context,
                     self.evaluated,
                     self.parent,
                     snapshot,
@@ -636,23 +753,9 @@ impl MappedSession {
         self.request.control.check()?;
         self.sampler = None;
         let mut state = self.state.lock();
-        if let Some(active) = self.active_mapping.take() {
-            let fallback = self
-                .parent
-                .and_then(|id| state.resident.get(&id))
-                .and_then(|resident| resident.native.clone())
-                .unwrap_or(
-                    state
-                        .executor
-                        .active_representation()
-                        .map_err(state_error)?,
-                );
-            if active != fallback {
-                state
-                    .executor
-                    .activate_mapping(&fallback)
-                    .map_err(state_error)?;
-            }
+        release_request_branch(&mut state, &mut self.active_mapping)?;
+        if let Some(context) = self.logical_context.take() {
+            state.logical.remove_context(context).map_err(state_error)?;
         }
         let native_metrics = state.executor.mapping_metrics();
         state.metrics.requests += 1;
@@ -669,7 +772,12 @@ impl MappedSession {
         self.prefill.device_bytes = physical_metrics.device_total;
         self.prefill.host_bytes = physical_metrics.host_used;
         let output = EngineOutput {
-            successor_tokens: self.tokens.clone(),
+            // A token sequence cannot restore the image embeddings in a private mapping.
+            successor_tokens: if self.request.images.is_empty() {
+                std::mem::take(&mut self.tokens)
+            } else {
+                Vec::new()
+            },
             input_tokens: self.input_tokens,
             cached_tokens: self.cached,
             evaluated_tokens: self.evaluated_tokens,
@@ -702,18 +810,37 @@ impl ExecutionSession for MappedSession {
 impl Drop for MappedSession {
     fn drop(&mut self) {
         self.sampler = None;
-        if let Some(active) = self.active_mapping.take() {
+        if self.active_mapping.is_some() || self.logical_context.is_some() {
             let mut state = self.state.lock();
-            let fallback = self
-                .parent
-                .and_then(|id| state.resident.get(&id))
-                .and_then(|resident| resident.native.clone())
-                .unwrap_or_else(|| state.root.clone());
-            if active != fallback {
-                let _ = state.executor.activate_mapping(&fallback);
+            let _ = release_request_branch(&mut state, &mut self.active_mapping);
+            if let Some(context) = self.logical_context.take() {
+                let _ = state.logical.remove_context(context);
             }
         }
     }
+}
+
+fn release_request_branch(
+    state: &mut MappedState,
+    branch: &mut Option<RepresentationHandle>,
+) -> Result<(), Error> {
+    if let Some(active) = branch.as_ref()
+        && active.identity() == state.executor.mapping_metrics().active_identity
+    {
+        // Another session may have published since this branch last ran. Restore the
+        // native representation corresponding to the slot's current physical binding.
+        let binding = state.physical.active_binding(EXECUTION_SLOT);
+        let bound = binding
+            .and_then(|(_, id)| state.resident.get(&id))
+            .and_then(|resident| resident.native.as_ref());
+        let fallback = bound.unwrap_or(&state.root);
+        state.executor.activate_mapping(fallback).map_err(state_error)?;
+        if bound.is_none() && binding.is_some() {
+            state.physical.release_binding(EXECUTION_SLOT).map_err(state_error)?;
+        }
+    }
+    *branch = None;
+    Ok(())
 }
 
 impl MappedEngine {
@@ -1225,6 +1352,7 @@ mod tests {
         EngineRequest {
             model: model.clone(),
             prompt: prompt.into(),
+            images: Vec::new(),
             max_tokens,
             prior_tokens: prior_tokens.to_vec(),
             sampling: Default::default(),
@@ -1517,6 +1645,67 @@ mod tests {
             state.executor.mapping_metrics().active_identity,
             root_identity
         );
+    }
+
+    #[test]
+    fn dropping_cancelled_vision_branch_preserves_an_interleaved_text_branch() {
+        let engine = MappedEngine::open("mock://deterministic", 4096, 0, 1 << 30, 1 << 30).unwrap();
+        let mut model = model();
+        model.projector = Some(crate::ProjectorRecord {
+            identity: "test".into(),
+            path: "unused".into(),
+            sha256: String::new(),
+            size: 0,
+            reason: "test".into(),
+        });
+        let mut request = test_request(&model, "<__cusco_image__>describe", 2, &[]);
+        request.images.push(crate::AdmittedImage {
+            digest: "test".into(),
+            mime_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            pixels: 1,
+            has_alpha: false,
+            bytes: Arc::from([]),
+        });
+        let mut vision = engine.start_mapped_session(request).unwrap();
+        assert!(matches!(vision.step().unwrap(), SessionStep::Progress(_)));
+        assert!(vision.logical_context.is_none());
+        assert!(vision.parent.is_none());
+        assert!(vision.tokens.is_empty());
+
+        let mut text = engine
+            .start_mapped_session(test_request(&model, "interleaved text".repeat(4), 2, &[]))
+            .unwrap();
+        assert!(matches!(text.step().unwrap(), SessionStep::Progress(_)));
+        assert!(matches!(text.step().unwrap(), SessionStep::Progress(_)));
+        let published = text.parent.expect("text prefill published a prefix");
+        let (binding, published_identity) = {
+            let state = engine.state.lock();
+            let binding = state.physical.active_binding(EXECUTION_SLOT);
+            assert_eq!(binding.unwrap().1, published);
+            let native = state.resident[&published].native.as_ref().unwrap();
+            (binding, native.identity())
+        };
+        let text_identity = text.active_mapping.as_ref().unwrap().identity();
+        let text_context = text.logical_context.unwrap();
+        vision.request.control.cancel();
+        assert!(vision.step().is_err());
+        drop(vision);
+        assert_eq!(
+            engine.state.lock().executor.mapping_metrics().active_identity,
+            text_identity
+        );
+        drop(text);
+        let state = engine.state.lock();
+        assert!(state.logical.context(text_context).is_none());
+        assert_eq!(state.physical.active_binding(EXECUTION_SLOT), binding);
+        assert_eq!(
+            state.executor.mapping_metrics().active_identity,
+            published_identity
+        );
+        assert_eq!(state.executor.mapping_metrics().resident_mappings, 2);
+        assert_eq!(state.metrics.published_blocks, 1);
     }
 
     #[test]

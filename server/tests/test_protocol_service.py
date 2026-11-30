@@ -7,6 +7,7 @@ Without an artifact, this stages the fixture and the actual production controlle
 under `server/.trn/protocol-fixture`, then builds and runs it. The separate
 `tools/test-hybrid-service.py` remains the production-engine startup smoke test.
 """
+import base64
 import http.client
 import inspect
 import json
@@ -14,16 +15,30 @@ import os
 import re
 import shutil
 import selectors
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 from openai import OpenAI
 
 PROJECT = Path(__file__).resolve().parents[2]
 SERVICE = PROJECT / "server"
+
+
+def rgb_data_uri(red, green, blue):
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data)))
+
+    png = b"\x89PNG\r\n\x1a\n"
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(bytes((0, red, green, blue))))
+    png += chunk(b"IEND", b"")
+    return "data:image/png;base64," + base64.b64encode(png).decode()
 
 
 def fixture_artifact():
@@ -871,6 +886,78 @@ class ProtocolServiceTests(unittest.TestCase):
         self.assertEqual(done.arguments, final.output[0].arguments)
         self.assertEqual(json.loads(final.output[0].arguments), {"key": "value"})
         self.assertEqual(events[-1].type, "response.completed")
+
+    def test_image_transport_chat_and_responses_stream_and_nonstream(self):
+        self.start()
+        red, blue = rgb_data_uri(255, 0, 0), rgb_data_uri(0, 0, 255)
+        marker = "<__cusco_image__>"
+        chat = [
+            {"type": "text", "text": "A"},
+            {"type": "image_url", "image_url": {"url": red, "detail": "auto"}},
+            {"type": "text", "text": "B"},
+            {"type": "image_url", "image_url": {"url": blue}},
+            {"type": "text", "text": "C"},
+        ]
+        response_items = [
+            {"role": "user", "content": [
+                {"type": "input_text", "text": "A"},
+                {"type": "input_image", "image_url": red, "detail": "auto"},
+            ]},
+            {"type": "function_call", "call_id": "probe", "name": "lookup", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "probe", "output": "B"},
+            {"role": "user", "content": [
+                {"type": "input_image", "image_url": blue},
+                {"type": "input_text", "text": "C"},
+            ]},
+        ]
+        with self.openai() as client:
+            messages = [{"role": "user", "content": chat}]
+            single = client.chat.completions.create(model="latest", messages=messages)
+            chat_text = single.choices[0].message.content
+            self.assertIn(f"A{marker}B{marker}C", chat_text)
+            with client.chat.completions.create(model="latest", messages=messages, stream=True) as stream:
+                self.assertEqual(chat_text, "".join(
+                    choice.delta.content or "" for chunk in stream for choice in chunk.choices
+                    if choice.delta is not None
+                ))
+
+            single = client.responses.create(model="latest", input=response_items)
+            responses_text = single.output_text
+            self.assertRegex(responses_text, rf"(?s)A{marker}.*lookup.*Tool result for probe: B.*{marker}C")
+            with client.responses.stream(model="latest", input=response_items) as stream:
+                self.assertEqual(responses_text, "".join(
+                    event.delta for event in stream if event.type == "response.output_text.delta"
+                ))
+            stored_id = single.id
+            stored = client.responses.retrieve(stored_id).model_dump_json()
+            self.assertNotIn(red, stored)
+            self.assertNotIn(blue, stored)
+
+        for result in (chat_text, responses_text):
+            self.assertIn("PIXELS=[[255, 0, 0], [0, 0, 255]]", result)
+            self.assertEqual(result.count(marker), 2)
+        status, _, failure = self.json_request(
+            "POST", "/openai/v1/responses",
+            {"model": "m", "input": "continue", "previous_response_id": stored_id},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("cannot replay stored image inputs", failure["error"]["message"])
+
+    def test_image_transport_rejects_aggregate_limit_and_reserved_marker(self):
+        self.start()
+        image = {"type": "input_image", "image_url": rgb_data_uri(255, 0, 0)}
+        cases = (
+            ([image] * 9, "image_limit_exceeded"),
+            ([{"type": "input_text", "text": "<__cusco_image__>"}, image], "reserved image marker"),
+        )
+        for content, expected in cases:
+            with self.subTest(expected=expected):
+                status, _, failure = self.json_request(
+                    "POST", "/openai/v1/responses",
+                    {"model": "m", "input": [{"role": "user", "content": content}]},
+                )
+                self.assertEqual(status, 400)
+                self.assertIn(expected, failure["error"]["message"])
 
     def test_responses_schema_store_lineage_and_context_update(self):
         self.start()

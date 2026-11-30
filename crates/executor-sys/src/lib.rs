@@ -74,12 +74,21 @@ pub struct DecodeResult {
     pub logits_len: usize,
     pub token: i32,
 }
+
+#[repr(C)]
+pub struct RgbImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: *const u8,
+    pub pixels_len: usize,
+}
 pub const OK: i32 = 0;
 pub const INVALID: i32 = 1;
 pub const CANCELLED: i32 = 4;
 pub const INCOMPATIBLE: i32 = 5;
 pub const ROLLBACK_FAILED: i32 = 6;
 pub const BUFFER_TOO_SMALL: i32 = 7;
+pub const CONTEXT_LIMIT: i32 = 8;
 
 pub type AcceleratorMemoryVisitor =
     unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u64, u64);
@@ -157,6 +166,19 @@ unsafe extern "C" {
         tokens: *const i32,
         count: usize,
         out: *mut DecodeResult,
+    ) -> c_int;
+    pub fn cusco_executor_prefill_images(
+        executor: *mut CuscoExecutor,
+        projector: *const c_char,
+        prompt: *const c_char,
+        prompt_len: usize,
+        images: *const RgbImage,
+        image_count: usize,
+        max_output_tokens: usize,
+        context_limit: usize,
+        out: *mut DecodeResult,
+        prompt_tokens: *mut usize,
+        image_tokens: *mut usize,
     ) -> c_int;
     pub fn cusco_executor_capture(
         executor: *mut CuscoExecutor,

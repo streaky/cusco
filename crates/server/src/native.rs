@@ -268,6 +268,12 @@ pub enum GenerationInput {
     Prompt(String),
     Messages(Vec<PromptMessage>),
     Ledger(Vec<crate::responses::ResponseInputItem>),
+    ResponseItems(Vec<ResponsePromptItem>),
+}
+#[derive(Clone, Debug, serde::Deserialize)]
+pub enum ResponsePromptItem {
+    Message(PromptMessage),
+    LedgerItem(crate::responses::ResponseInputItem),
 }
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct PromptMessage {
@@ -573,6 +579,9 @@ impl Server {
                 input,
                 semantics: options.semantics,
                 control: control.clone(),
+                allow_images: options.context_id.is_none()
+                    && options.compaction.is_none()
+                    && !options.raw_continuation,
                 deadline,
             })
             .await?;
@@ -601,7 +610,7 @@ impl Server {
         start_active_deadline(&control, Duration::from_millis(config.active_time_ms));
         let wall_remaining = control.remaining_until(deadline)?;
         let mut req = InferRequest {
-            model,
+            model: model_record.id,
             prompt: plan.prompt,
             max_tokens: options.max_tokens.unwrap_or(config.default_output_tokens),
             context_id: options.context_id,
@@ -624,6 +633,7 @@ impl Server {
             .infer_stream_reserved_with_compaction(
                 request_id.clone(),
                 req,
+                plan.images,
                 admission,
                 compaction_permit,
             )

@@ -1300,6 +1300,7 @@ mod tests {
         EngineRequest {
             model: model.clone(),
             prompt: prompt.into(),
+            images: Vec::new(),
             max_tokens,
             prior_tokens: vec![],
             sampling: Default::default(),

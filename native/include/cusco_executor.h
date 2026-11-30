@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define CUSCO_EXECUTOR_ABI_VERSION 19u
+#define CUSCO_EXECUTOR_ABI_VERSION 20u
 
 typedef struct cusco_executor cusco_executor;
 typedef struct cusco_representation cusco_representation;
@@ -57,6 +57,13 @@ typedef struct {
     int32_t token;
 } cusco_decode_result;
 
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    const uint8_t * pixels;
+    size_t pixels_len;
+} cusco_rgb_image;
+
 typedef enum {
     CUSCO_OK = 0,
     CUSCO_INVALID = 1,
@@ -65,7 +72,8 @@ typedef enum {
     CUSCO_CANCELLED = 4,
     CUSCO_INCOMPATIBLE = 5,
     CUSCO_ROLLBACK_FAILED = 6,
-    CUSCO_BUFFER_TOO_SMALL = 7
+    CUSCO_BUFFER_TOO_SMALL = 7,
+    CUSCO_CONTEXT_LIMIT = 8
 } cusco_status;
 
 /* On success, writes a uniquely owned executor to out. The caller must close it. */
@@ -130,6 +138,12 @@ cusco_status cusco_sampler_sample(
     cusco_sampler *, const float * logits, size_t logits_len, int32_t * token);
 /* Mutates executor state. Input tokens are borrowed for the duration of the call. */
 cusco_status cusco_executor_decode(cusco_executor *, const int32_t *, size_t, cusco_decode_result *);
+/* Cold prefill on the active mapping. Reports total and image embedding token counts;
+ * the saved mapping position separately tracks the next native decode position. */
+cusco_status cusco_executor_prefill_images(
+    cusco_executor *, const char * projector, const char * prompt, size_t prompt_len,
+    const cusco_rgb_image *, size_t image_count, size_t max_output_tokens,
+    size_t context_limit, cusco_decode_result *, size_t * prompt_tokens, size_t * image_tokens);
 
 /* Captures an immutable, independently owned snapshot. The caller must free it. */
 cusco_status cusco_executor_capture(cusco_executor *, cusco_checkpoint ** out);

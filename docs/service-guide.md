@@ -217,10 +217,10 @@ harness links in as each run's registry file cache; later runs only resolve
 the revision. Proofs accept the `hf://` identity directly, and the smoke gate
 installs that identity through the model-management API. The registry resolves
 and validates the cached local artifact internally; tests do not depend on
-cache layout or create copied, hard-linked, or symlinked paths. The model
-supports vision and tool use, but the current executor gate exercises tool use
-only; image projection remains unavailable until the native projector path
-lands.
+cache layout or create copied, hard-linked, or symlinked paths. Run
+`tools/host-test.sh python3 tools/test-vision-inference.py` for the real-image
+proof. It asks the same question about different pixels, repeats an image
+through streaming, and checks that two images are interpreted in order.
 
 For Hub pulls, `vision.projector_preference` is an ordered list of projector
 precisions, not an allowlist. For example, `[BF16, F16]` prefers BF16 even
@@ -229,7 +229,15 @@ when the Hub manifest pairs the model with F16. Omit the setting, set it to
 Cusco checks that the manifest names the selected language-model bytes and
 that the companion belongs to the pinned revision; it does not resolve a tie
 by repository listing order. Pull again after changing the preference.
-Fetching the companion records the pairing; it does not enable image inference.
+Chat Completions (`image_url`) and Responses (`input_image`) accept inline
+base64 image data URIs with a compatible selected projector. Use a typed user
+message with the text and images in the order the model should see them.
+Image requests do not reuse or publish text-only prefix checkpoints.
+Image prefill runs as a single scheduler quantum; generation then uses the
+normal token-by-token decode path.
+Stored image responses can be retrieved, but their pixels are not retained
+for continuation. Resend the original images with the next request instead
+of using `previous_response_id` or a native text context to replay them.
 
 
 ## Run the unified API smoke report
@@ -471,8 +479,7 @@ second inference API.
 
 - Each resident model currently owns one native execution slot, and the
   workload scheduler serializes native quanta across the process.
-- Image inputs are validated and bounded, but inference rejects them because
-  the executor does not yet expose a compatible vision-projector path.
+- Vision accepts inline images, not remote URLs, file IDs, audio, or video.
 - Hosted web search currently supports a SearXNG-compatible JSON backend only.
   Shell/container execution, page retrieval, file search, code interpretation,
   vector stores, and other server-executed tools are not available.

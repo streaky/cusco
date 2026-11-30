@@ -111,7 +111,8 @@ pub fn apply(
                     }],
                 })
             }
-            ResponseInputItem::FunctionCallOutput { .. }
+            ResponseInputItem::ImageMessage { .. }
+            | ResponseInputItem::FunctionCallOutput { .. }
             | ResponseInputItem::FunctionCall { .. } => unreachable!("validated above"),
         })
         .collect();

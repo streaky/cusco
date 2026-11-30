@@ -557,6 +557,7 @@ fn run_scheduler_proof_case(
         EngineRequest {
             model,
             prompt,
+            images: Vec::new(),
             max_tokens: case.max_tokens,
             prior_tokens: Vec::new(),
             sampling: Default::default(),
