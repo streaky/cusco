@@ -641,7 +641,11 @@ pub trait InferenceEngine: Send + Sync {
 
     /// Number of independently schedulable contexts for this canonical model epoch.
     /// The scheduler calls this on a worker because it may require placement or loading.
-    fn execution_slots(&self, _model: &ModelRecord, control: &RequestControl) -> Result<u32, Error> {
+    fn execution_slots(
+        &self,
+        _model: &ModelRecord,
+        control: &RequestControl,
+    ) -> Result<u32, Error> {
         control.check()?;
         Ok(1)
     }
@@ -798,7 +802,9 @@ impl InferenceEngine for DeterministicEngine {
     fn start_session(&self, request: EngineRequest) -> Result<Box<dyn ExecutionSession>, Error> {
         request.control.check()?;
         if !request.images.is_empty() {
-            return Err(Error::BadRequest("image_unsupported: deterministic engine does not evaluate images".into()));
+            return Err(Error::BadRequest(
+                "image_unsupported: deterministic engine does not evaluate images".into(),
+            ));
         }
         let pieces = request
             .prompt
@@ -1431,7 +1437,13 @@ impl Server {
         admission: AdmissionGuard,
     ) -> Result<(StreamEvent, tokio::sync::mpsc::Receiver<StreamEvent>), Error> {
         let (started, receiver, _worker) = self
-            .infer_stream_reserved_with_compaction(request_id, req, vision::RetainedImages::default(), admission, None)
+            .infer_stream_reserved_with_compaction(
+                request_id,
+                req,
+                vision::RetainedImages::default(),
+                admission,
+                None,
+            )
             .await?;
         Ok((started, receiver))
     }
@@ -1648,7 +1660,10 @@ impl Server {
             ));
         }
         if req.prompt.matches(vision::IMAGE_MARKER).count() != images.items.len() {
-            return Err(Error::BadRequest("prompt contains a reserved image marker or does not preserve image positions".into()));
+            return Err(Error::BadRequest(
+                "prompt contains a reserved image marker or does not preserve image positions"
+                    .into(),
+            ));
         }
         if let Some(compaction) = req.compaction.as_mut()
             && let Some(declaration_id) = compaction.declaration_id.clone()
@@ -2310,7 +2325,9 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(prompt.contains("Use it to answer the user; do not repeat a completed call.<turn|>"));
+        assert!(
+            prompt.contains("Use it to answer the user; do not repeat a completed call.<turn|>")
+        );
     }
 
     #[test]

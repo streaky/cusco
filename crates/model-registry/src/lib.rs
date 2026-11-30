@@ -4,6 +4,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use thiserror::Error;
 mod projector;
@@ -269,7 +270,9 @@ fn parse_hf(uri: &str) -> Result<(String, String, String), Error> {
         });
     let repository_segment = |value: &str| {
         !matches!(value, "" | "." | "..")
-            && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
     };
     if !repository_segment(org)
         || !repository_segment(model)
@@ -285,6 +288,31 @@ fn parse_hf(uri: &str) -> Result<(String, String, String), Error> {
         file.to_owned(),
     ))
 }
+
+fn publish_cache_file(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (temporary, mut output) = loop {
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_extension(format!("{}.{serial}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(output) => break (temporary, output),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let written = output.write_all(bytes);
+    drop(output);
+    let result = written.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map_err(Error::from)
+}
+
 fn resolve_revision(repo: &str, revision: &str, cache: &Path) -> Result<String, Error> {
     if revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Ok(revision.to_ascii_lowercase());
@@ -313,7 +341,7 @@ fn resolve_revision(repo: &str, revision: &str, cache: &Path) -> Result<String, 
     if let Some(parent) = reference.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(reference, &sha)?;
+    publish_cache_file(&reference, sha.as_bytes())?;
     Ok(sha)
 }
 fn response_total(response: &ureq::http::Response<ureq::Body>, offset: u64) -> Option<u64> {
@@ -389,7 +417,14 @@ pub fn fetch_hf_with_progress(
     preferences: &[String],
     mut progress: impl FnMut(DownloadProgress),
 ) -> Result<ModelRecord, Error> {
-    fetch_hf_from("https://huggingface.co", uri, cache, expected, preferences, &mut progress)
+    fetch_hf_from(
+        "https://huggingface.co",
+        uri,
+        cache,
+        expected,
+        preferences,
+        &mut progress,
+    )
 }
 
 fn fetch_hf_from(
@@ -402,27 +437,47 @@ fn fetch_hf_from(
 ) -> Result<ModelRecord, Error> {
     let (repo, requested_revision, file) = parse_hf(uri)?;
     let revision = resolve_revision(&repo, &requested_revision, cache)?;
-    let dir = cache.join("models").join(repo.replace('/', "--")).join(&revision);
+    let dir = cache
+        .join("models")
+        .join(repo.replace('/', "--"))
+        .join(&revision);
     fs::create_dir_all(&dir)?;
-    let source = projector::Revision { hub, repo: &repo, sha: &revision, dir: &dir };
+    let source = projector::Revision {
+        hub,
+        repo: &repo,
+        sha: &revision,
+        dir: &dir,
+    };
     let discovery = source.discover(&file, preferences)?;
     let pinned = discovery.model.content()?;
-    if let (Some(expected), Some(pinned)) = (expected, pinned) {
-        if !expected.eq_ignore_ascii_case(&pinned.oid) {
-            return Err(Error::Digest { expected: expected.to_owned(), actual: pinned.oid.clone() });
-        }
+    if let (Some(expected), Some(pinned)) = (expected, pinned)
+        && !expected.eq_ignore_ascii_case(&pinned.oid)
+    {
+        return Err(Error::Digest {
+            expected: expected.to_owned(),
+            actual: pinned.oid.clone(),
+        });
     }
     let mut model = fetch_artifact(
-        &source, &file, pinned.map(|entry| entry.oid.as_str()).or(expected),
-        discovery.model.size, progress,
+        &source,
+        &file,
+        pinned.map(|entry| entry.oid.as_str()).or(expected),
+        discovery.model.size,
+        progress,
     )?;
     if let Some((entry, reason)) = discovery.projector {
         let pinned = entry.content()?.ok_or_else(|| {
             Error::Discovery(format!("projector {} has no pinned SHA-256", entry.path))
         })?;
         // The established progress callback measures the model, not a second artifact.
-        let artifact = fetch_artifact(&source, &entry.path, Some(&pinned.oid), entry.size, &mut |_| {})
-            .map_err(|error| Error::Discovery(format!("projector {}: {error}", entry.path)))?;
+        let artifact = fetch_artifact(
+            &source,
+            &entry.path,
+            Some(&pinned.oid),
+            entry.size,
+            &mut |_| {},
+        )
+        .map_err(|error| Error::Discovery(format!("projector {}: {error}", entry.path)))?;
         model.projector = Some(ProjectorRecord {
             identity: artifact.identity,
             path: artifact.path,
@@ -442,20 +497,39 @@ fn fetch_artifact(
     progress: &mut impl FnMut(DownloadProgress),
 ) -> Result<ModelRecord, Error> {
     let destination = source.dir.join(file);
+    // Lock files live outside the artifact tree and are never removed: waiters
+    // and future pulls must all lock the same inode, even across processes.
+    let lock_path = source.dir.with_extension("locks").join(file);
+    fs::create_dir_all(lock_path.parent().unwrap())?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    lock.lock()?;
+
     let identity = format!("hf://{}@{}/{file}", source.repo, source.sha);
     let validate_size = |record: &ModelRecord| {
         if record.size == size {
             Ok(())
         } else {
-            Err(Error::Size { identity: identity.clone(), expected: size, actual: record.size })
+            Err(Error::Size {
+                identity: identity.clone(),
+                expected: size,
+                actual: record.size,
+            })
         }
     };
     let record = if destination.is_file() {
-        if let Some(record) = cached_record(&destination, &identity, expected)? {
-            if record.size == size {
-                progress(DownloadProgress { total: Some(size), completed: size });
-                return Ok(record);
-            }
+        if let Some(record) = cached_record(&destination, &identity, expected)?
+            && record.size == size
+        {
+            progress(DownloadProgress {
+                total: Some(size),
+                completed: size,
+            });
+            return Ok(record);
         }
         let record = register_local(&destination, &identity, expected);
         match record.and_then(|record| {
@@ -463,7 +537,10 @@ fn fetch_artifact(
             Ok(record)
         }) {
             Ok(record) => {
-                progress(DownloadProgress { total: Some(size), completed: size });
+                progress(DownloadProgress {
+                    total: Some(size),
+                    completed: size,
+                });
                 Some(record)
             }
             Err(Error::Digest { .. } | Error::Size { .. }) => None,
@@ -475,8 +552,15 @@ fn fetch_artifact(
     let record = match record {
         Some(record) => record,
         None => {
-            let encoded = file.split('/').map(projector::segment).collect::<Vec<_>>().join("/");
-            let url = format!("{}/{}/resolve/{}/{encoded}", source.hub, source.repo, source.sha);
+            let encoded = file
+                .split('/')
+                .map(projector::segment)
+                .collect::<Vec<_>>()
+                .join("/");
+            let url = format!(
+                "{}/{}/resolve/{}/{encoded}",
+                source.hub, source.repo, source.sha
+            );
             fs::create_dir_all(destination.parent().unwrap())?;
             let name = destination.file_name().unwrap().to_string_lossy();
             let tmp = destination.with_file_name(format!("{name}.partial"));
@@ -513,7 +597,10 @@ fn fetch_artifact(
             .map_err(std::io::Error::other)?
             .as_nanos(),
     };
-    fs::write(destination.with_extension("cache.json"), serde_json::to_vec(&stamp)?)?;
+    publish_cache_file(
+        &destination.with_extension("cache.json"),
+        &serde_json::to_vec(&stamp)?,
+    )?;
     Ok(record)
 }
 #[cfg(test)]

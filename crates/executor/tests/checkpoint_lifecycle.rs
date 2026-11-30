@@ -7,8 +7,8 @@ use std::path::Path;
 #[ignore = "requires the pinned external Gemma 4 GGUF and matching projector"]
 fn vision_prefill_keeps_mapping_positions_and_rejects_stale_projectors() {
     let model = std::env::var("CUSCO_TEST_MODEL").expect("CUSCO_TEST_MODEL must name Gemma 4");
-    let projector =
-        std::env::var_os("CUSCO_TEST_PROJECTOR").expect("CUSCO_TEST_PROJECTOR must name its projector");
+    let projector = std::env::var_os("CUSCO_TEST_PROJECTOR")
+        .expect("CUSCO_TEST_PROJECTOR must name its projector");
     let projector = Path::new(&projector);
     let mut executor = Executor::open(&model, 1024, 99).unwrap();
     let root = executor.active_representation().unwrap();
@@ -26,7 +26,9 @@ fn vision_prefill_keeps_mapping_positions_and_rejects_stale_projectors() {
     let prompt = "First <__cusco_image__> versus second <__cusco_image__>. Which is red?";
     executor.cancel_next_decode_for_proof();
     assert_eq!(
-        executor.prefill_images(projector, prompt, &images, 4).unwrap_err(),
+        executor
+            .prefill_images(projector, prompt, &images, 4)
+            .unwrap_err(),
         Error::Cancelled
     );
     assert_eq!(executor.context_slots().unwrap().used, 0);
@@ -34,7 +36,10 @@ fn vision_prefill_keeps_mapping_positions_and_rejects_stale_projectors() {
         .prefill_images_with_limit(projector, prompt, &images, 4, 1024)
         .unwrap();
     assert!(total > media && media > 0);
-    let position = executor.describe_representation(&vision).unwrap().represented_position;
+    let position = executor
+        .describe_representation(&vision)
+        .unwrap()
+        .represented_position;
     assert_eq!(executor.context_slots().unwrap().used as usize, position);
     assert_eq!(position, total); // Gemma 4 does not use M-RoPE.
 

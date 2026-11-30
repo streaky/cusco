@@ -106,10 +106,8 @@ impl ModelLifecycleService {
                 let changed = existing.projector != model.projector;
                 existing.projector = model.projector;
                 publish(&existing)?;
-                if changed {
-                    if let Some(installed) = self.state.lock().models.get_mut(&existing.id) {
-                        installed.projector.clone_from(&existing.projector);
-                    }
+                if changed && let Some(installed) = self.state.lock().models.get_mut(&existing.id) {
+                    installed.projector.clone_from(&existing.projector);
                 }
                 return Ok(existing);
             }

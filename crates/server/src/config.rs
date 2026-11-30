@@ -569,11 +569,12 @@ mod tests {
             let vision: VisionConfig = serde_yaml::from_str(yaml).unwrap();
             assert!(vision.projector_preference.is_empty());
         }
-        let vision: VisionConfig = serde_yaml::from_str(
-            "projector_preference: [mmproj-z.gguf, mmproj-a.gguf]",
-        )
-        .unwrap();
-        assert_eq!(vision.projector_preference, ["mmproj-z.gguf", "mmproj-a.gguf"]);
+        let vision: VisionConfig =
+            serde_yaml::from_str("projector_preference: [mmproj-z.gguf, mmproj-a.gguf]").unwrap();
+        assert_eq!(
+            vision.projector_preference,
+            ["mmproj-z.gguf", "mmproj-a.gguf"]
+        );
     }
 
     #[test]

@@ -248,7 +248,10 @@ fn eligible_devices<'a>(
         .iter()
         .filter_map(|device| {
             let effective = policy.resolve_for_model(
-                base, &device.name, physical_pci_id(&device.device_id), model_id,
+                base,
+                &device.name,
+                physical_pci_id(&device.device_id),
+                model_id,
             );
             (effective.enabled
                 && effective.allows_model(model_id)
@@ -322,9 +325,8 @@ impl ResidentEngine {
             let inventory = self.loader.accelerator_memory();
             let mut state = self.state.lock();
             let pinned_slots = state.slot_counts.get(&key).copied();
-            let eligible = eligible_devices(
-                policy, &self.config, &inventory, &model.id, pinned_slots,
-            );
+            let eligible =
+                eligible_devices(policy, &self.config, &inventory, &model.id, pinned_slots);
             if eligible.is_empty() {
                 if let Some(slots) = pinned_slots {
                     return Err(Error::State(format!(
@@ -352,7 +354,10 @@ impl ResidentEngine {
                         id,
                         Reservation {
                             card: load.card.clone(),
-                            point: Self::charged_point(load.config, Self::with_headroom(load.estimate)),
+                            point: Self::charged_point(
+                                load.config,
+                                Self::with_headroom(load.estimate),
+                            ),
                         },
                     );
                     pending.reservation = Some(id);
@@ -402,14 +407,22 @@ impl ResidentEngine {
             if let Some(control) = control {
                 control.check()?;
             }
-            let point = Self::charged_point(selected_config, Self::with_headroom(
-                Self::conservative_point(native, load.estimate),
-            ));
+            let point = Self::charged_point(
+                selected_config,
+                Self::with_headroom(Self::conservative_point(native, load.estimate)),
+            );
             self.reprice_reservation(id, point, |state| {
                 let (device, _) = state.card_usage(&load.card);
                 let (host, storage) = state.pooled_usage();
                 Self::fits_with(selected_config, point, std::iter::empty())
-                    && fits_remaining(self.config, load.device_budget, device, host, storage, point)
+                    && fits_remaining(
+                        self.config,
+                        load.device_budget,
+                        device,
+                        host,
+                        storage,
+                        point,
+                    )
             })
         };
         let loaded = self
@@ -544,7 +557,11 @@ impl ResidentEngine {
             };
             if let Ok(point) = Self::estimate_with(config, model_bytes, model_layers)
                 && (point.gpu_layers > 0 || config.gpu_layers == 0)
-                && Self::fits_with(config, Self::charged_point(config, Self::with_headroom(point)), std::iter::empty())
+                && Self::fits_with(
+                    config,
+                    Self::charged_point(config, Self::with_headroom(point)),
+                    std::iter::empty(),
+                )
             {
                 // Most offloaded layers, then the card with the most room left,
                 // then a stable device ID.

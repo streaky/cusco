@@ -476,7 +476,7 @@ pub(crate) fn lineage_prompt(
     mut resource: ResponseResource,
     owner: &str,
     family: &str,
-) -> Result<String, crate::Error> {
+) -> Result<(String, bool), crate::Error> {
     let mut lineage = Vec::new();
     for _ in 0..1024 {
         let previous = resource.previous_response_id.clone();
@@ -505,7 +505,8 @@ pub(crate) fn lineage_prompt(
                 }
                 ResponseInputItem::ImageMessage { .. } => {
                     return Err(crate::Error::BadRequest(
-                        "image_unsupported: previous_response_id cannot replay stored image inputs".into(),
+                        "image_unsupported: previous_response_id cannot replay stored image inputs"
+                            .into(),
                     ));
                 }
                 ResponseInputItem::FunctionCall {
@@ -548,12 +549,21 @@ pub(crate) fn lineage_prompt(
             }
         }
     }
-    crate::prompt::apply_chat_template(family, normalize_lineage_messages(messages))
+    let previous_was_assistant = messages.last().is_some_and(|last| last.role == "assistant");
+    let prompt =
+        crate::prompt::apply_chat_template(family, normalize_lineage_messages(family, messages))?;
+    Ok((prompt, previous_was_assistant))
 }
 
 pub(crate) fn normalize_lineage_messages(
+    family: &str,
     messages: Vec<crate::prompt::Message>,
 ) -> Vec<crate::prompt::Message> {
+    // Gemma frames consecutive assistant items as one turn without joining
+    // their content before the template trims and strips thinking per item.
+    if family == "gemma4" {
+        return messages;
+    }
     let mut normalized: Vec<crate::prompt::Message> = Vec::with_capacity(messages.len());
     for message in messages {
         if normalized
@@ -619,27 +629,49 @@ mod tests {
     }
 
     #[test]
-    fn lineage_coalesces_adjacent_assistant_items() {
-        let messages = normalize_lineage_messages(vec![
+    fn gemma_lineage_preserves_adjacent_assistant_items() {
+        let gemma_messages = vec![
             crate::prompt::Message {
-                role: "user".into(),
-                content: "question".into(),
+                role: "assistant".into(),
+                content: " first ".into(),
             },
             crate::prompt::Message {
                 role: "assistant".into(),
-                content: "answer".into(),
+                content: " second ".into(),
             },
-            crate::prompt::Message {
-                role: "assistant".into(),
-                content: r#"{"name":"lookup","arguments":{}}"#.into(),
-            },
-        ]);
+        ];
+        let prompt = crate::prompt::apply_chat_template(
+            "gemma4",
+            normalize_lineage_messages("gemma4", gemma_messages),
+        )
+        .unwrap();
+        assert_eq!(prompt, "<|turn>model\nfirstsecond<turn|>\n<|turn>model\n");
+    }
+
+    #[test]
+    fn qwen_lineage_coalesces_adjacent_assistant_items() {
+        let messages = normalize_lineage_messages(
+            "qwen35moe",
+            vec![
+                crate::prompt::Message {
+                    role: "user".into(),
+                    content: "question".into(),
+                },
+                crate::prompt::Message {
+                    role: "assistant".into(),
+                    content: "answer".into(),
+                },
+                crate::prompt::Message {
+                    role: "assistant".into(),
+                    content: r#"{"name":"lookup","arguments":{}}"#.into(),
+                },
+            ],
+        );
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].role, "assistant");
         assert_eq!(
             messages[1].content,
             "answer\n{\"name\":\"lookup\",\"arguments\":{}}"
         );
-        crate::prompt::apply_chat_template("gemma4", messages).unwrap();
     }
 }

@@ -1,21 +1,21 @@
 mod placement;
 
 use crate::{
-    EngineRequest, Error, ExecutionSession, InferenceEngine, ModelCatalog,
-    ModelRecord, SessionStep, TelemetryUnavailable,
+    EngineRequest, Error, ExecutionSession, InferenceEngine, ModelCatalog, ModelRecord,
+    SessionStep, TelemetryUnavailable,
     catalog::{
         MEASURED_EXECUTION_PROFILE_SCHEMA_MAJOR, MeasuredExecutionProfile, MeasurementSource,
     },
     gpu_policy::GpuPolicy,
-    mapped::MappedPool,
     management::GpuPlacement,
+    mapped::MappedPool,
 };
 use cusco_context_store::ModelEpoch;
 use cusco_executor::{ABI_VERSION, AcceleratorMemory, OperatingPoint};
 use cusco_physical_manager::DeviceResidencyBytes;
 use parking_lot::{Condvar, Mutex, MutexGuard};
-use placement::{LoadStart, Placement, Reservation};
 pub(crate) use placement::physical_pci_id;
+use placement::{LoadStart, Placement, Reservation};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -216,7 +216,9 @@ impl ModelLoader for NativeLoader {
         };
         let mut config = config;
         if device_id.is_none() && config.gpu_layers > 0 {
-            config.device_bytes = config.device_bytes.min(cusco_executor::free_accelerator_bytes());
+            config.device_bytes = config
+                .device_bytes
+                .min(cusco_executor::free_accelerator_bytes());
         }
         let (engine, point) = MappedPool::open(
             &model.path,
@@ -312,12 +314,17 @@ impl ResidencyState {
     }
 
     fn automatic_charges(&self) -> impl Iterator<Item = OperatingPoint> + '_ {
-        self.reservations.values().map(|reservation| reservation.point)
+        self.reservations
+            .values()
+            .map(|reservation| reservation.point)
             .chain(std::iter::once(self.spill_reservation()))
     }
 
     fn automatic_room(&self, mut config: ResidencyConfig) -> ResidencyConfig {
-        for point in self.entries.values().map(|entry| ResidentEngine::effective_point(entry))
+        for point in self
+            .entries
+            .values()
+            .map(|entry| ResidentEngine::effective_point(entry))
             .chain(self.automatic_charges())
         {
             config.device_bytes = config.device_bytes.saturating_sub(point.device_bytes);
@@ -578,22 +585,28 @@ impl ResidentEngine {
         model_bytes: u64,
         model_layers: u32,
     ) -> Result<OperatingPoint, Error> {
-        let context_bytes = effective_config.context_reserve_bytes
+        let context_bytes = effective_config
+            .context_reserve_bytes
             .checked_mul(u64::from(effective_config.slots))
-            .ok_or_else(|| Error::State("aggregate execution context reservation overflows".into()))?;
-        let gpu_layers = Self::select_gpu_layers(
-            effective_config, model_bytes, model_layers, context_bytes,
-        );
+            .ok_or_else(|| {
+                Error::State("aggregate execution context reservation overflows".into())
+            })?;
+        let gpu_layers =
+            Self::select_gpu_layers(effective_config, model_bytes, model_layers, context_bytes);
         let device_bytes = if gpu_layers == 0 {
             0
         } else {
             Self::estimate_device_bytes(model_bytes, model_layers, gpu_layers)
                 .saturating_add(context_bytes)
         };
-        let host_bytes = model_bytes.checked_add(context_bytes)
+        let host_bytes = model_bytes
+            .checked_add(context_bytes)
             .ok_or_else(|| Error::State("aggregate host residency reservation overflows".into()))?;
-        model_bytes.checked_add(Self::pool_spill_capacity(effective_config))
-            .ok_or_else(|| Error::State("aggregate storage residency reservation overflows".into()))?;
+        model_bytes
+            .checked_add(Self::pool_spill_capacity(effective_config))
+            .ok_or_else(|| {
+                Error::State("aggregate storage residency reservation overflows".into())
+            })?;
         let competent = gpu_layers == model_layers;
         if effective_config.require_competent && !competent {
             return Err(Error::State(
@@ -636,14 +649,18 @@ impl ResidentEngine {
         // Multi-slot checkpoint managers can spill independently while running.
         // Hold their aggregate storage allowance throughout pool residency.
         if config.slots > 1 {
-            config.context_reserve_bytes.saturating_mul(u64::from(config.slots))
+            config
+                .context_reserve_bytes
+                .saturating_mul(u64::from(config.slots))
         } else {
             0
         }
     }
 
     fn charged_point(config: ResidencyConfig, mut point: OperatingPoint) -> OperatingPoint {
-        point.model_bytes = point.model_bytes.saturating_add(Self::pool_spill_capacity(config));
+        point.model_bytes = point
+            .model_bytes
+            .saturating_add(Self::pool_spill_capacity(config));
         point
     }
 
@@ -691,7 +708,9 @@ impl ResidentEngine {
         }
         state.reservations.insert(id, reservation);
         if !accepted {
-            return Err(Error::State("native execution pool exceeds remaining residency capacity".into()));
+            return Err(Error::State(
+                "native execution pool exceeds remaining residency capacity".into(),
+            ));
         }
         Ok(())
     }
@@ -735,9 +754,12 @@ impl ResidentEngine {
                 };
                 let storage_room = room.storage_bytes.saturating_sub(charge.model_bytes);
                 if may_demote {
-                    if let Some((key, candidate)) = state.entries.iter()
-                        .filter(|(key, entry)| idle(entry)
-                            && !tried.contains(*key) && spill_fits(entry, storage_room))
+                    if let Some((key, candidate)) = state
+                        .entries
+                        .iter()
+                        .filter(|(key, entry)| {
+                            idle(entry) && !tried.contains(*key) && spill_fits(entry, storage_room)
+                        })
                         .min_by_key(|(key, entry)| (entry.last_used.load(Ordering::Acquire), *key))
                     {
                         tried.insert(key.clone());
@@ -749,18 +771,23 @@ impl ResidentEngine {
                 }
                 // Plan the full reclaim before removing anything. A shortage
                 // caused by active entries or pending loads cannot be evicted.
-                let mut candidates = state.entries.iter().filter(|(_, entry)| idle(entry))
+                let mut candidates = state
+                    .entries
+                    .iter()
+                    .filter(|(_, entry)| idle(entry))
                     .collect::<Vec<_>>();
-                candidates.sort_unstable_by_key(|(key, entry)| (
-                    entry.last_used.load(Ordering::Acquire), *key,
-                ));
+                candidates.sort_unstable_by_key(|(key, entry)| {
+                    (entry.last_used.load(Ordering::Acquire), *key)
+                });
                 let mut reclaimed = room;
                 let mut victims = Vec::new();
                 for (key, entry) in candidates {
                     let point = Self::effective_point(entry);
-                    reclaimed.device_bytes = reclaimed.device_bytes.saturating_add(point.device_bytes);
+                    reclaimed.device_bytes =
+                        reclaimed.device_bytes.saturating_add(point.device_bytes);
                     reclaimed.host_bytes = reclaimed.host_bytes.saturating_add(point.host_bytes);
-                    reclaimed.storage_bytes = reclaimed.storage_bytes.saturating_add(point.model_bytes);
+                    reclaimed.storage_bytes =
+                        reclaimed.storage_bytes.saturating_add(point.model_bytes);
                     victims.push(key.clone());
                     if Self::fits_with(reclaimed, charge, std::iter::empty()) {
                         break;
@@ -777,39 +804,62 @@ impl ResidentEngine {
             };
             let id = state.next_reservation;
             state.next_reservation = id.wrapping_add(1);
-            state.reservations.insert(id, Reservation { card: String::new(), point: charge });
+            state.reservations.insert(
+                id,
+                Reservation {
+                    card: String::new(),
+                    point: charge,
+                },
+            );
             pending.reservation = Some(id);
-            ResidencyConfig { gpu_layers: estimate.gpu_layers, ..room }
+            ResidencyConfig {
+                gpu_layers: estimate.gpu_layers,
+                ..room
+            }
         };
         let id = pending.reservation.unwrap();
         let mut admit = |native| {
             if let Some(control) = control {
                 control.check()?;
             }
-            let point = Self::charged_point(selected_config, Self::with_headroom(
-                Self::conservative_point(native, estimate),
-            ));
+            let point = Self::charged_point(
+                selected_config,
+                Self::with_headroom(Self::conservative_point(native, estimate)),
+            );
             self.reprice_reservation(id, point, |state| {
                 Self::fits_with(state.automatic_room(self.config), point, std::iter::empty())
             })
         };
-        let (engine, native) = self.loader.load(model, selected_config, None, &mut admit).inspect_err(|_| {
-            self.state.lock().metrics.load_failures += 1;
-        })?;
+        let (engine, native) = self
+            .loader
+            .load(model, selected_config, None, &mut admit)
+            .inspect_err(|_| {
+                self.state.lock().metrics.load_failures += 1;
+            })?;
         let measured_point = Self::conservative_point(native, estimate);
         let point = Self::with_headroom(measured_point);
         let charged = Self::charged_point(selected_config, point);
         let mut state = self.state.lock();
         let mut reservation = state.reservations.remove(&id).unwrap();
-        let failure = control.and_then(|control| control.check().err()).or_else(|| {
-            if self.config.require_competent && !point.competent {
-                return Some(Error::State("executor operating point is below the competent floor".into()));
-            }
-            if !Self::fits_with(state.automatic_room(self.config), charged, std::iter::empty()) {
-                return Some(Error::State("measured operating point exceeds residency capacity".into()));
-            }
-            self.publish_profile(model, measured_point).err()
-        });
+        let failure = control
+            .and_then(|control| control.check().err())
+            .or_else(|| {
+                if self.config.require_competent && !point.competent {
+                    return Some(Error::State(
+                        "executor operating point is below the competent floor".into(),
+                    ));
+                }
+                if !Self::fits_with(
+                    state.automatic_room(self.config),
+                    charged,
+                    std::iter::empty(),
+                ) {
+                    return Some(Error::State(
+                        "measured operating point exceeds residency capacity".into(),
+                    ));
+                }
+                self.publish_profile(model, measured_point).err()
+            });
         if let Some(error) = failure {
             reservation.point = charged;
             state.reservations.insert(id, reservation);
@@ -820,7 +870,13 @@ impl ResidentEngine {
         }
         pending.finish(&mut state);
         Ok(Self::insert_entry(
-            &mut state, key, model, engine, point, None, selected_config,
+            &mut state,
+            key,
+            model,
+            engine,
+            point,
+            None,
+            selected_config,
         ))
     }
 
@@ -886,7 +942,9 @@ impl ResidentEngine {
 
     fn retire_other_epochs(&self, model: &ModelRecord) {
         let mut state = self.state.lock();
-        state.slot_counts.retain(|(id, epoch), _| id != &model.id || *epoch == model.epoch);
+        state
+            .slot_counts
+            .retain(|(id, epoch), _| id != &model.id || *epoch == model.epoch);
         let keys = state
             .entries
             .iter()
@@ -1170,10 +1228,13 @@ impl InferenceEngine for ResidentEngine {
                     && !entry.spilling_context.load(Ordering::Acquire)
             });
         let allocations = if quiescent {
-            state.entries.values().try_fold(Vec::new(), |mut allocations, entry| {
-                allocations.extend(entry.engine.accelerator_allocations()?);
-                Ok(allocations)
-            })
+            state
+                .entries
+                .values()
+                .try_fold(Vec::new(), |mut allocations, entry| {
+                    allocations.extend(entry.engine.accelerator_allocations()?);
+                    Ok(allocations)
+                })
         } else {
             Err(TelemetryUnavailable::Busy)
         };
@@ -1246,7 +1307,9 @@ impl InferenceEngine for ResidentEngine {
         let entry = loop {
             let entry = self.load(&request.model, Some(&request.control))?;
             if slot >= entry.slots as usize {
-                return Err(Error::State(format!("execution slot {slot} is unavailable")));
+                return Err(Error::State(format!(
+                    "execution slot {slot} is unavailable"
+                )));
             }
             if self.acquire(&entry)? {
                 break entry;
@@ -2501,13 +2564,28 @@ gpu_overrides:
         split.context_reserve_bytes = 10;
         split.gpu_layers = 10;
         split.require_competent = false;
-        assert_eq!(ResidentEngine::estimate_with(split, 100, 10).unwrap().gpu_layers, 5);
+        assert_eq!(
+            ResidentEngine::estimate_with(split, 100, 10)
+                .unwrap()
+                .gpu_layers,
+            5
+        );
 
         split.gpu_layers = 3;
-        assert_eq!(ResidentEngine::estimate_with(split, 100, 10).unwrap().gpu_layers, 3);
+        assert_eq!(
+            ResidentEngine::estimate_with(split, 100, 10)
+                .unwrap()
+                .gpu_layers,
+            3
+        );
 
         split.device_bytes = 10;
-        assert_eq!(ResidentEngine::estimate_with(split, 100, 10).unwrap().gpu_layers, 0);
+        assert_eq!(
+            ResidentEngine::estimate_with(split, 100, 10)
+                .unwrap()
+                .gpu_layers,
+            0
+        );
     }
 
     #[test]

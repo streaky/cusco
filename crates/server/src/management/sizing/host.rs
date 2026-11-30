@@ -32,7 +32,10 @@ fn read_memory(
     read: impl Fn(&str) -> std::io::Result<String>,
 ) -> Option<HostMemory> {
     let kib = |name: &str| {
-        let mut fields = meminfo.lines().find_map(|line| line.strip_prefix(name))?.split_whitespace();
+        let mut fields = meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix(name))?
+            .split_whitespace();
         let n = fields.next()?.parse::<u64>().ok()?;
         (fields.next()? == "kB" && fields.next().is_none()).then_some(n.checked_mul(1024)?)
     };
@@ -41,21 +44,27 @@ fn read_memory(
     if total == 0 || available > total {
         return None;
     }
-    let mut sample = HostMemory { total, available, ceiling: total, room: available };
+    let mut sample = HostMemory {
+        total,
+        available,
+        ceiling: total,
+        room: available,
+    };
     let mut membership = None;
     for line in cgroups.lines() {
         let mut parts = line.splitn(3, ':');
         let id = parts.next()?;
         let controllers = parts.next()?;
         let path = parts.next()?;
-        if controllers.split(',').any(|controller| controller == "memory") {
+        if controllers
+            .split(',')
+            .any(|controller| controller == "memory")
+        {
             // v1 and hybrid memory accounting are not interchangeable with v2.
             return None;
         }
-        if id == "0" && controllers.is_empty() {
-            if membership.replace(path).is_some() {
-                return None;
-            }
+        if id == "0" && controllers.is_empty() && membership.replace(path).is_some() {
+            return None;
         }
     }
     let member = membership?;
@@ -63,14 +72,19 @@ fn read_memory(
     // root can hide stricter ancestors even if the mount says its root is `/`.
     const ROOT: &str = "/sys/fs/cgroup";
     let full_root = mounts.lines().any(|line| {
-        let Some((left, right)) = line.split_once(" - ") else { return false };
+        let Some((left, right)) = line.split_once(" - ") else {
+            return false;
+        };
         let mut fields = left.split_whitespace().skip(3);
         fields.next() == Some("/")
             && fields.next() == Some(ROOT)
             && right.split_whitespace().next() == Some("cgroup2")
     });
     if !full_root
-        || !read(&format!("{ROOT}/cgroup.controllers")).ok()?.split_whitespace().any(|c| c == "memory")
+        || !read(&format!("{ROOT}/cgroup.controllers"))
+            .ok()?
+            .split_whitespace()
+            .any(|c| c == "memory")
         || !matches!(read(&format!("{ROOT}/memory.max")), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     {
         return None;
@@ -95,7 +109,11 @@ fn read_memory(
         let max = limit("memory.max")?;
         let high = limit("memory.high")?;
         if let Some(limit) = max.into_iter().chain(high).min() {
-            let used = read(&format!("{path}/memory.current")).ok()?.trim().parse::<u64>().ok()?;
+            let used = read(&format!("{path}/memory.current"))
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()?;
             sample.ceiling = sample.ceiling.min(limit);
             sample.room = sample.room.min(limit.saturating_sub(used));
         }
@@ -124,7 +142,8 @@ mod tests {
                 _ => return Err(Error::from(ErrorKind::NotFound)),
             };
             Ok(value.into())
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(sample.room, 100_000);
         assert_eq!(sample.ceiling, 3_000_000);
         assert_eq!(sample.available, 16_000 * 1024);

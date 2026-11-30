@@ -640,7 +640,10 @@ gpu_overrides:
                 "unknown field",
             ),
             ("match: '*', execution: {}, enabled: false", "unknown field"),
-            ("match: '*', execution: {}, models: {allow: []}", "unknown field"),
+            (
+                "match: '*', execution: {}, models: {allow: []}",
+                "unknown field",
+            ),
             (
                 "match: '*', execution: {context_tokens: 0}",
                 "context_tokens must be nonzero",

@@ -30,7 +30,8 @@ impl AdmittedImage {
         limits.max_image_width = Some(self.width);
         limits.max_image_height = Some(self.height);
         reader.limits(limits);
-        let image = reader.decode()
+        let image = reader
+            .decode()
             .map_err(|_| VisionError::malformed("invalid image pixels"))?;
         if image.width() != self.width || image.height() != self.height {
             return Err(VisionError::malformed("decoded image dimensions changed"));
@@ -128,7 +129,10 @@ impl RequestImages {
             images: Vec::new(),
         }
     }
-    pub(crate) fn retain(self, retained_bytes: &Arc<Mutex<u64>>) -> Result<RetainedImages, VisionError> {
+    pub(crate) fn retain(
+        self,
+        retained_bytes: &Arc<Mutex<u64>>,
+    ) -> Result<RetainedImages, VisionError> {
         let bytes = self.admission.retained_bytes();
         if bytes == 0 {
             return Ok(RetainedImages::default());
@@ -154,27 +158,39 @@ impl RequestImages {
         let count = self.images.len() + 1;
         if count > config.max_images {
             return Err(VisionError::limit(
-                "images", count as u64, config.max_images as u64, "images",
+                "images",
+                count as u64,
+                config.max_images as u64,
+                "images",
             ));
         }
         let encoded = uri.split_once(',').map_or(0, |(_, payload)| payload.len());
         let total_encoded = self.encoded_bytes.saturating_add(encoded);
         if total_encoded > config.max_encoded_bytes {
             return Err(VisionError::limit(
-                "encoded_bytes", total_encoded as u64, config.max_encoded_bytes as u64, "bytes",
+                "encoded_bytes",
+                total_encoded as u64,
+                config.max_encoded_bytes as u64,
+                "bytes",
             ));
         }
         let image = self.admission.admit_data_uri(uri)?;
         let total_decoded = self.decoded_bytes.saturating_add(image.bytes.len());
         if total_decoded > config.max_decoded_bytes {
             return Err(VisionError::limit(
-                "decoded_bytes", total_decoded as u64, config.max_decoded_bytes as u64, "bytes",
+                "decoded_bytes",
+                total_decoded as u64,
+                config.max_decoded_bytes as u64,
+                "bytes",
             ));
         }
         let total_pixels = self.pixels.saturating_add(image.pixels);
         if total_pixels > config.max_total_pixels {
             return Err(VisionError::limit(
-                "total_pixels", total_pixels, config.max_total_pixels, "pixels",
+                "total_pixels",
+                total_pixels,
+                config.max_total_pixels,
+                "pixels",
             ));
         }
         self.encoded_bytes = total_encoded;
@@ -218,7 +234,11 @@ impl ImageAdmission {
         let encoded = encoded.as_bytes();
         let normalized;
         let encoded = if encoded.iter().any(u8::is_ascii_whitespace) {
-            normalized = encoded.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect::<Vec<_>>();
+            normalized = encoded
+                .iter()
+                .copied()
+                .filter(|byte| !byte.is_ascii_whitespace())
+                .collect::<Vec<_>>();
             normalized.as_slice()
         } else {
             encoded
@@ -276,7 +296,9 @@ impl ImageAdmission {
                 let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))
                     .map_err(|_| VisionError::malformed("invalid WebP image"))?;
                 if decoder.has_animation() {
-                    return Err(VisionError::unsupported("animated WebP images are unsupported"));
+                    return Err(VisionError::unsupported(
+                        "animated WebP images are unsupported",
+                    ));
                 }
                 (
                     decoder.dimensions().0,
@@ -326,7 +348,11 @@ impl ImageAdmission {
                 _ => return Err(VisionError::malformed("invalid GIF image pixels")),
             }
             match frames.next() {
-                Some(Ok(_)) => return Err(VisionError::unsupported("animated GIF images are unsupported")),
+                Some(Ok(_)) => {
+                    return Err(VisionError::unsupported(
+                        "animated GIF images are unsupported",
+                    ));
+                }
                 Some(Err(_)) => return Err(VisionError::malformed("invalid GIF image pixels")),
                 None => {}
             }
@@ -426,10 +452,38 @@ mod tests {
         let payload = STANDARD.encode(&bytes);
         let uri = format!("data:image/png;base64,{payload}");
         for (config, field, limit) in [
-            (VisionConfig { max_images: 1, ..Default::default() }, "images", 1),
-            (VisionConfig { max_encoded_bytes: payload.len(), ..Default::default() }, "encoded_bytes", payload.len() as u64),
-            (VisionConfig { max_decoded_bytes: bytes.len(), ..Default::default() }, "decoded_bytes", bytes.len() as u64),
-            (VisionConfig { max_total_pixels: 2, ..Default::default() }, "total_pixels", 2),
+            (
+                VisionConfig {
+                    max_images: 1,
+                    ..Default::default()
+                },
+                "images",
+                1,
+            ),
+            (
+                VisionConfig {
+                    max_encoded_bytes: payload.len(),
+                    ..Default::default()
+                },
+                "encoded_bytes",
+                payload.len() as u64,
+            ),
+            (
+                VisionConfig {
+                    max_decoded_bytes: bytes.len(),
+                    ..Default::default()
+                },
+                "decoded_bytes",
+                bytes.len() as u64,
+            ),
+            (
+                VisionConfig {
+                    max_total_pixels: 2,
+                    ..Default::default()
+                },
+                "total_pixels",
+                2,
+            ),
         ] {
             let mut request = RequestImages::new(config);
             request.push(&uri).unwrap();

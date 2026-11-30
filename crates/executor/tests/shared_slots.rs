@@ -14,10 +14,7 @@ fn mock_slot_starts_empty_and_keeps_its_own_cancellation() {
     let mut slot = primary.new_slot().unwrap();
     let cancel = primary.cancellation_handle();
     cancel.cancel();
-    assert_same_decode(
-        &slot.decode(&[5]).unwrap(),
-        &open().decode(&[5]).unwrap(),
-    );
+    assert_same_decode(&slot.decode(&[5]).unwrap(), &open().decode(&[5]).unwrap());
     assert_eq!(primary.decode(&[7]).unwrap_err(), Error::Cancelled);
     drop(cancel);
     drop(primary);
@@ -36,7 +33,9 @@ fn shared_slots_fill_independent_windows(device: Option<&str>) {
     let mut primary = open();
     let capacity = primary.context_slots().unwrap().total as usize;
     assert!(capacity >= 128);
-    let first_tokens = primary.tokenize(&"red sandstone ".repeat(capacity)).unwrap();
+    let first_tokens = primary
+        .tokenize(&"red sandstone ".repeat(capacity))
+        .unwrap();
     let second_tokens = primary.tokenize(&"blue ocean ".repeat(capacity)).unwrap();
     let first_tokens = &first_tokens[..capacity];
     let second_tokens = &second_tokens[..capacity];
@@ -117,7 +116,10 @@ fn shared_slots_fill_independent_windows(device: Option<&str>) {
         first.join().unwrap();
     });
     drop(primary);
-    assert_eq!(slot.operating_point().model_bytes, primary_point.model_bytes);
+    assert_eq!(
+        slot.operating_point().model_bytes,
+        primary_point.model_bytes
+    );
     assert_eq!(
         slot.accelerator_allocations()
             .unwrap()
@@ -143,6 +145,9 @@ fn shared_cpu_slots_match_independent_full_window_baselines() {
 #[ignore = "requires an external GGUF and a GPU with room for its weights and two contexts"]
 fn shared_gpu_slots_match_independent_full_window_baselines() {
     let devices = accelerator_memory();
-    let device = &devices.first().expect("a visible GPU is required").device_id;
+    let device = &devices
+        .first()
+        .expect("a visible GPU is required")
+        .device_id;
     shared_slots_fill_independent_windows(Some(device));
 }

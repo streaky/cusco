@@ -801,19 +801,18 @@ fn run_scheduler(
                     }
                 }
             }
-            SchedulerEvent::Client(command) if !shutting_down => handle_command(
-                command,
-                &mut models,
-                &mut jobs,
-                &mut policy,
-                &counters,
-            ),
+            SchedulerEvent::Client(command) if !shutting_down => {
+                handle_command(command, &mut models, &mut jobs, &mut policy, &counters)
+            }
             SchedulerEvent::Client(Command::Submit { response, .. }) => {
                 let _ = response.send(ClientMessage::Failed(Error::ShuttingDown));
             }
             SchedulerEvent::Client(_) => {}
             SchedulerEvent::SlotsResolved(model, capacity) => {
-                models.get_mut(&model).expect("resolving model exists").capacity = Some(capacity);
+                models
+                    .get_mut(&model)
+                    .expect("resolving model exists")
+                    .capacity = Some(capacity);
             }
             SchedulerEvent::SlotCompleted(completion) => handle_completion(
                 *completion,
@@ -834,7 +833,10 @@ fn spawn_slot(
     events: Sender<SchedulerEvent>,
 ) -> Result<SlotWorker, Error> {
     let (sender, receiver) = mpsc::channel::<SlotTask>();
-    let name = format!("cusco-model-slot-{}-{}-{index}", key.model_id, key.model_epoch);
+    let name = format!(
+        "cusco-model-slot-{}-{}-{index}",
+        key.model_id, key.model_epoch
+    );
     let handle = thread::Builder::new()
         .name(name)
         .spawn(move || {
@@ -849,9 +851,9 @@ fn spawn_slot(
                             let session = (|| {
                                 request.control.check()?;
                                 if resolve_slots {
-                                    let capacity =
-                                        inner.execution_slots(&request.model, &request.control)?
-                                            as usize;
+                                    let capacity = inner
+                                        .execution_slots(&request.model, &request.control)?
+                                        as usize;
                                     if capacity == 0 {
                                         return Err(Error::State(
                                             "model has no execution slots".into(),
@@ -933,14 +935,16 @@ fn dispatch_one(
             !job.in_flight
                 && models
                     .get(&job.model)
-                    .map_or(true, |model| model.available_slot(job.slot).is_some())
+                    .is_none_or(|model| model.available_slot(job.slot).is_some())
         })
     });
     let Some(selection) = selection else {
         return false;
     };
     let id = selection.id;
-    let job = jobs.get_mut(&id).expect("policy only selects retained jobs");
+    let job = jobs
+        .get_mut(&id)
+        .expect("policy only selects retained jobs");
     if !models.contains_key(&job.model) {
         models.insert(job.model.clone(), ModelWorkers::default());
     }
@@ -1654,7 +1658,10 @@ mod tests {
     fn worker_gate() -> (WorkerGate, TestGate) {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        (WorkerGate(entered_tx, release_rx), TestGate(entered_rx, release_tx))
+        (
+            WorkerGate(entered_tx, release_rx),
+            TestGate(entered_rx, release_tx),
+        )
     }
 
     impl WorkerGate {
@@ -1691,15 +1698,24 @@ mod tests {
             let (start, start_gate) = worker_gate();
             let (step, step_gate) = worker_gate();
             let (dropped, drop_rx) = mpsc::channel();
-            self.probes
-                .lock()
-                .insert(principal.into(), SlotProbe { start, step, dropped });
+            self.probes.lock().insert(
+                principal.into(),
+                SlotProbe {
+                    start,
+                    step,
+                    dropped,
+                },
+            );
             (start_gate, step_gate, drop_rx)
         }
     }
 
     impl InferenceEngine for GatedSlotsEngine {
-        fn execution_slots(&self, model: &ModelRecord, control: &RequestControl) -> Result<u32, Error> {
+        fn execution_slots(
+            &self,
+            model: &ModelRecord,
+            control: &RequestControl,
+        ) -> Result<u32, Error> {
             control.check()?;
             if model.id == "m" {
                 let gate = self.resolving.lock().take();
@@ -1713,7 +1729,10 @@ mod tests {
             }
         }
 
-        fn start_session(&self, request: EngineRequest) -> Result<Box<dyn ExecutionSession>, Error> {
+        fn start_session(
+            &self,
+            request: EngineRequest,
+        ) -> Result<Box<dyn ExecutionSession>, Error> {
             self.start_session_on_slot(request, 0)
         }
 
@@ -1723,7 +1742,12 @@ mod tests {
             slot: usize,
         ) -> Result<Box<dyn ExecutionSession>, Error> {
             let probe = self.probes.lock().remove(&request.scheduling.principal);
-            let Some(SlotProbe { start, step, dropped }) = probe else {
+            let Some(SlotProbe {
+                start,
+                step,
+                dropped,
+            }) = probe
+            else {
                 return Ok(Box::new(ImmediateSession {
                     output: EngineOutput::default(),
                 }));

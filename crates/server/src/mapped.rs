@@ -219,10 +219,20 @@ impl MappedEngine {
         device_id: Option<&str>,
         cache_residency: Arc<CacheResidency>,
     ) -> Result<Arc<Self>, Error> {
-        let (executor, model_path) = open_executor(model_path.as_ref(), n_ctx, gpu_layers, device_id)?;
+        let (executor, model_path) =
+            open_executor(model_path.as_ref(), n_ctx, gpu_layers, device_id)?;
         Self::from_executor(
-            executor, model_path, n_ctx, device_bytes, host_bytes, model_epoch, spill_dir,
-            spill_capacity, publication_interval_tokens, cache_residency, None,
+            executor,
+            model_path,
+            n_ctx,
+            device_bytes,
+            host_bytes,
+            model_epoch,
+            spill_dir,
+            spill_capacity,
+            publication_interval_tokens,
+            cache_residency,
+            None,
         )
         .map(Arc::new)
     }
@@ -410,7 +420,6 @@ impl MappedSession {
             .map_err(state_error)?;
         self.request.control.check()?;
         self.prefill.tokenization_ns = elapsed_ns(tokenization_started);
-        self.input_tokens = prompt.len();
         let total = self
             .request
             .prior_tokens
@@ -426,6 +435,7 @@ impl MappedSession {
 
         self.tokens = self.request.prior_tokens.clone();
         self.tokens.extend_from_slice(&prompt);
+        self.input_tokens = self.tokens.len();
         let sequence = PersistentTokenSequence::default().append(&self.tokens);
         let model_epoch = state.model_epoch;
         let logical_context = state.logical.create(sequence, model_epoch, ADAPTER_EPOCH);
@@ -448,7 +458,10 @@ impl MappedSession {
             let activation_started = Instant::now();
             let transfer_before = state.physical.metrics().transfer_bytes;
             activate_prefix(&mut state, logical_context, prefix.as_deref())?;
-            let source = state.executor.active_representation().map_err(state_error)?;
+            let source = state
+                .executor
+                .active_representation()
+                .map_err(state_error)?;
             self.active_mapping = Some(fork_for_request_branch(&mut state.executor, &source)?);
             self.prefill.mapping_activation_ns = elapsed_ns(activation_started);
             Ok(state
@@ -465,7 +478,7 @@ impl MappedSession {
             }
         };
         self.logical_context = Some(logical_context);
-        self.prefill.total_tokens = self.tokens.len();
+        self.prefill.total_tokens = self.input_tokens;
         self.prefill.cached_tokens = self.cached;
         self.prefill.uncached_tokens = self.evaluated_tokens;
         self.prefill.total_ns = elapsed_ns(started);
@@ -520,7 +533,9 @@ impl MappedSession {
             .iter()
             .map(|image| {
                 self.request.control.check()?;
-                image.rgb8().map_err(state_error)
+                image
+                    .rgb8()
+                    .map_err(|error| Error::BadRequest(error.to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let images = self
@@ -712,7 +727,8 @@ impl MappedSession {
             state.metrics.decoded_tokens += 1;
             self.evaluated += 1;
             if let Some(context) = self.logical_context
-                && self.evaluated
+                && self
+                    .evaluated
                     .is_multiple_of(self.profile.publication_interval_tokens)
             {
                 let snapshot = snapshot_active_mapping(
@@ -848,9 +864,15 @@ fn release_request_branch(
             .and_then(|(_, id)| state.resident.get(&id))
             .and_then(|resident| resident.native.as_ref());
         let fallback = bound.unwrap_or(&state.root);
-        state.executor.activate_mapping(fallback).map_err(state_error)?;
+        state
+            .executor
+            .activate_mapping(fallback)
+            .map_err(state_error)?;
         if bound.is_none() && binding.is_some() {
-            state.physical.release_binding(EXECUTION_SLOT).map_err(state_error)?;
+            state
+                .physical
+                .release_binding(EXECUTION_SLOT)
+                .map_err(state_error)?;
         }
     }
     *branch = None;
@@ -934,7 +956,8 @@ fn open_executor(
     gpu_layers: i32,
     device_id: Option<&str>,
 ) -> Result<(Executor, Arc<str>), Error> {
-    let path = path.to_str()
+    let path = path
+        .to_str()
         .ok_or_else(|| Error::State("model path is not UTF-8".into()))?;
     let executor = match device_id {
         Some(id) => Executor::open_on_device(path, n_ctx, gpu_layers, id)
@@ -959,9 +982,15 @@ fn add_slot_costs(
 ) -> Option<OperatingPoint> {
     let count = u64::from(count);
     Some(OperatingPoint {
-        context_bytes: primary.context_bytes.checked_add(extra.context_bytes.checked_mul(count)?)?,
-        host_bytes: primary.host_bytes.checked_add(extra.host_bytes.checked_mul(count)?)?,
-        device_bytes: primary.device_bytes.checked_add(extra.device_bytes.checked_mul(count)?)?,
+        context_bytes: primary
+            .context_bytes
+            .checked_add(extra.context_bytes.checked_mul(count)?)?,
+        host_bytes: primary
+            .host_bytes
+            .checked_add(extra.host_bytes.checked_mul(count)?)?,
+        device_bytes: primary
+            .device_bytes
+            .checked_add(extra.device_bytes.checked_mul(count)?)?,
         ..primary
     })
 }
@@ -988,30 +1017,41 @@ impl MappedPool {
         // context. Every executor is opened with the full configured window.
         let device = usize::try_from(config.device_bytes / slots).map_err(state_error)?;
         let host = usize::try_from(config.host_bytes / slots).map_err(state_error)?;
-        let spill = usize::try_from(config.context_reserve_bytes.min(
-            config.storage_bytes.saturating_sub(model_bytes) / slots,
-        )).map_err(state_error)?;
-        let (primary, model_path) = open_executor(path, config.n_ctx, config.gpu_layers, device_id)?;
+        let spill = usize::try_from(
+            config
+                .context_reserve_bytes
+                .min(config.storage_bytes.saturating_sub(model_bytes) / slots),
+        )
+        .map_err(state_error)?;
+        let (primary, model_path) =
+            open_executor(path, config.n_ctx, config.gpu_layers, device_id)?;
         let mut point = primary.operating_point();
         point.model_bytes = model_bytes;
         let fits = |point: OperatingPoint| {
-            point.device_bytes.checked_add(point.device_bytes / 20)
+            point
+                .device_bytes
+                .checked_add(point.device_bytes / 20)
                 .is_some_and(|device| device <= config.device_bytes)
                 && point.host_bytes <= config.host_bytes
         };
-        let over_budget = || Error::State(format!(
-            "mapped pool with {} execution slots exceeds residency capacity", config.slots,
-        ));
+        let over_budget = || {
+            Error::State(format!(
+                "mapped pool with {} execution slots exceeds residency capacity",
+                config.slots,
+            ))
+        };
         let extra = if config.slots > 1 {
             primary.slot_operating_point()
         } else {
             point
         };
-        let preflight = |point, remaining, admit: &mut dyn FnMut(OperatingPoint) -> Result<(), Error>| {
-            let projected = add_slot_costs(point, extra, remaining)
-                .filter(|point| fits(*point)).ok_or_else(&over_budget)?;
-            admit(projected)
-        };
+        let preflight =
+            |point, remaining, admit: &mut dyn FnMut(OperatingPoint) -> Result<(), Error>| {
+                let projected = add_slot_costs(point, extra, remaining)
+                    .filter(|point| fits(*point))
+                    .ok_or_else(&over_budget)?;
+                admit(projected)
+            };
         preflight(point, config.slots - 1, admit)?;
         let directory = spill_dir.join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&directory).map_err(state_error)?;
@@ -1032,13 +1072,20 @@ impl MappedPool {
             )
         };
         let mut slots = Vec::new();
-        slots.try_reserve_exact(config.slots as usize).map_err(state_error)?;
+        slots
+            .try_reserve_exact(config.slots as usize)
+            .map_err(state_error)?;
         slots.push(build(primary, 0)?);
         for index in 1..config.slots {
             // Recheck observed costs against the budget before each new
             // allocation in case a preceding slot cost more than predicted.
             preflight(point, config.slots - index, admit)?;
-            let executor = slots[0].state.lock().executor.new_slot().map_err(state_error)?;
+            let executor = slots[0]
+                .state
+                .lock()
+                .executor
+                .new_slot()
+                .map_err(state_error)?;
             let measured = executor.operating_point();
             let accounted = OperatingPoint {
                 context_bytes: measured.context_bytes.max(extra.context_bytes),
@@ -1047,7 +1094,8 @@ impl MappedPool {
                 ..measured
             };
             point = add_slot_costs(point, accounted, 1)
-                .filter(|point| fits(*point)).ok_or_else(&over_budget)?;
+                .filter(|point| fits(*point))
+                .ok_or_else(&over_budget)?;
             slots.push(build(executor, index)?);
         }
         Ok((Arc::new(Self { slots }), point))
@@ -1452,7 +1500,17 @@ mod tests {
         assert_eq!(three.context_bytes, 24);
         assert_eq!(three.device_bytes, 130);
         assert_eq!(three.host_bytes, 118);
-        assert!(add_slot_costs(primary, OperatingPoint { host_bytes: u64::MAX, ..extra }, 1).is_none());
+        assert!(
+            add_slot_costs(
+                primary,
+                OperatingPoint {
+                    host_bytes: u64::MAX,
+                    ..extra
+                },
+                1
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -1473,12 +1531,19 @@ mod tests {
         };
         let mut projected = None;
         let (pool, point) = MappedPool::open(
-            &model.path, config, ModelEpoch(model.epoch), model.size_bytes, &spill, None,
-            Arc::new(CacheResidency::default()), &mut |point| {
+            &model.path,
+            config,
+            ModelEpoch(model.epoch),
+            model.size_bytes,
+            &spill,
+            None,
+            Arc::new(CacheResidency::default()),
+            &mut |point| {
                 projected = Some(point);
                 Ok(())
             },
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(point.model_bytes, model.size_bytes);
         assert!(point.context_bytes >= projected.unwrap().context_bytes);
         // The deterministic executor does not expose native occupancy.
@@ -1508,10 +1573,12 @@ mod tests {
         assert_eq!(outputs[1].cached_tokens, 0);
         for (slot, output) in outputs.iter().enumerate() {
             assert_eq!(output.evaluated_tokens, prompt_tokens);
-            let mut overflow = pool.start_session_on_slot(
-                test_request(&model, "a".repeat(config.n_ctx as usize), 1, &[]),
-                slot,
-            ).unwrap();
+            let mut overflow = pool
+                .start_session_on_slot(
+                    test_request(&model, "a".repeat(config.n_ctx as usize), 1, &[]),
+                    slot,
+                )
+                .unwrap();
             assert!(matches!(
                 overflow.step(),
                 Err(Error::State(message)) if message == "request exceeds model context capacity"
@@ -1972,7 +2039,12 @@ mod tests {
         assert!(vision.step().is_err());
         drop(vision);
         assert_eq!(
-            engine.state.lock().executor.mapping_metrics().active_identity,
+            engine
+                .state
+                .lock()
+                .executor
+                .mapping_metrics()
+                .active_identity,
             text_identity
         );
         drop(text);
@@ -2174,7 +2246,9 @@ mod tests {
             .0;
         assert!(second.usage.cached_tokens >= 32);
         assert!(second.usage.evaluated_tokens < durable.native_tokens.len());
+        assert!(second.usage.cached_tokens <= second.usage.input_tokens);
         for usage in [&first.usage, &second.usage] {
+            assert_eq!(usage.input_tokens, usage.prefill.total_tokens);
             assert_eq!(usage.prefill.cached_tokens, usage.cached_tokens);
             assert_eq!(usage.prefill.uncached_tokens, usage.evaluated_tokens);
             assert_eq!(
