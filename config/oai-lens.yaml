@@ -6,10 +6,6 @@ target:
   api_key_env: CANDIDATE_API_KEY
   timeout_seconds: 120
 
-capture:
-  auth: auto
-  model: gpt-5.6-terra
-
 output:
   format: text
   report: results/oai-lens-report.json

@@ -119,7 +119,7 @@ oai-lens)
         snapshot=$(mktemp -d "${TMPDIR:-/tmp}/cusco-oai-lens.XXXXXX") || exit
         trap 'rm -rf -- "$snapshot"' EXIT
         git -C "$lens" archive "$revision" | tar -xf - -C "$snapshot" || exit
-        UV_PROJECT_ENVIRONMENT=$venv env -u PYTHONPATH -u PYTHONHOME uv sync --quiet --frozen --no-dev --python 3.12 \
+        UV_PROJECT_ENVIRONMENT=$venv env -u PYTHONPATH -u PYTHONHOME uv sync --quiet --locked --no-dev --python 3.12 \
             --project "$snapshot" --no-editable --reinstall-package oai-lens
     ) || cusco_fail "cannot prepare the pinned oai-lens environment"
     listen=$(sed -n 's/^listen:[[:space:]]*//p' config/test.yaml)
@@ -135,6 +135,8 @@ config["output"]["report"] = output_report
 Path(output_config).write_text(yaml.safe_dump(config))
 PY
     export CANDIDATE_API_KEY=${CUSCO_TEST_TOKEN:-host-test-token}
+    # The pinned long-cache fixture is about 19,500 tokens with the test model.
+    export CUSCO_TEST_CONTEXT_TOKENS=32768
     exec tools/host-test.sh python3 tools/oai-lens-gate.py \
         --report "$report" \
         --gate-report "$gate_report" \

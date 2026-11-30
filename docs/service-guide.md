@@ -159,20 +159,29 @@ revision. The gate installs from the pinned commit archive, not the live
 worktree. The upstream exchange report is written to `results/oai-lens-report.json`;
 `results/oai-lens-gate.json` records its digest, runner provenance, probe
 counts, and changes from `config/oai-lens-expectations.json`. Probe failures
-are initially advisory and leave the gate successful. A runner, configuration,
-reporting, or artifact failure is a blocking harness failure.
+listed as expected failures are advisory. A previously passing probe that now
+fails is a regression and fails the gate, as does a harness failure.
 
 Interpret advisory failures by supported contract, not just their total. File
 uploads/search, shell/container tools, encrypted reasoning replay,
 `parallel_tool_calls` and `prompt_cache_retention` are not accepted capabilities.
 Requests containing unsupported fields fail before inference; a failed cache
-probe with such a field does not measure cache behavior. Vision projection is
-unavailable at the native executor boundary. Deterministic fixture output is
-not evidence of real-model structured output or function-call behavior.
+probe with such a field does not measure cache behavior. A compatible projector
+can process inline image data URIs, but not remote URLs or uploaded file IDs.
+Deterministic fixture output is not evidence of real-model structured output
+or function-call behavior.
+The long-cache probes on both endpoints exceeded the 120-second request
+timeout with a 32,768-token window and the test config's 32-token checkpoint
+interval. Their baseline records timeouts, not incorrect answers or cache misses.
 Function parameter declarations are checked as Draft 2020-12 JSON Schemas;
 valid declarations are not restricted to the structured-generation grammar
 subset. Reclassify real-model probe output separately before claiming broader
 compatibility, without relaxing the pinned expectations.
+
+Cusco accepts `prompt_cache_key` strings longer than 64 characters, subject
+to the request-body limit. The key is an optional routing hint, not a cache
+identity. Some hosted endpoints apply a narrower limit; clients that need to
+target both should keep their keys short.
 
 For Gemma 4 text conversations, Cusco renders system and user turns separately
 and opens a `model` turn for generation. It uses the `<|turn>` and `<turn|>`
@@ -491,6 +500,19 @@ they do not allow or deny models. Placement restrictions (`enabled`,
 GPU rule. The [operator template](../config.example.yaml) shows the syntax.
 Across matching rules, GPU defaults are applied first, then model-specific
 fields in declaration order. An alias for the same model gets the same slots.
+
+To check one versus three slots with real HTTP clients, run this from the
+Cusco checkout in Bash with the test Gemma model installed. The host helpers
+set `CUSCO_SERVICE_BIN`, `LD_LIBRARY_PATH`, and the host Python venv; the
+proof starts isolated servers and does not edit the development config.
+
+```bash
+source tools/host-env.sh
+cusco_select_gpu required
+cusco_host_build
+cusco_host_python
+python3 tools/test-execution-slots.py
+```
 
 ## Known limitations
 
