@@ -19,13 +19,19 @@ CUDA = 'ggml/src/ggml-cuda'
 
 
 def graph_cpp(text):
-    reuse = '''bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
-    const auto * mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
+    for suffix, context, cache in (
+            ('', 'llama_kv_cache_context', 'mctx'),
+            ('_iswa', 'llama_kv_cache_iswa_context', 'mctx->get_base()')):
+        reuse = f'''bool llm_graph_input_attn_kv{suffix}::can_reuse(const llm_graph_params & params) {{
+    const auto * mctx = static_cast<const {context} *>(params.mctx);
 
     this->mctx = mctx;
 
     bool res = true;'''
-    text = replace(text, reuse, reuse.replace('res = true', 'res = self_page_table == mctx->get_base()->cusco_get_page_table()'))
+        text = replace(text, reuse, reuse.replace('res = true', f'res = self_page_table == {cache}->cusco_get_page_table()'))
+        build = f'    auto inp = std::make_unique<llm_graph_input_attn_kv{suffix}>(hparams, cparams, mctx_cur);'
+        cache = cache.replace('mctx', 'mctx_cur', 1)
+        text = replace(text, build, build + f'\n    inp->self_page_table = {cache}->cusco_get_page_table();')
     signature = '''                 int   il) const {
     const bool v_trans = v->nb[1] > v->nb[2];'''
     text = replace(text, signature, '''                 int   il,
@@ -42,26 +48,31 @@ def graph_cpp(text):
             cur->src[6] = write_k;
             cur->src[7] = write_v;
         }''')
-    text = replace(text, '    auto inp = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, mctx_cur);',
-                   '    auto inp = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, mctx_cur);\n'
-                   '    inp->self_page_table = mctx_cur->get_base()->cusco_get_page_table();')
-    marker = 'ggml_tensor * llm_graph_context::build_attn(\n        llm_graph_input_attn_kv_iswa * inp,'
-    head = before(text, marker)
-    tail = text[len(head):]
-    end = tail.index('\nggml_tensor * llm_graph_context::build_attn(', len(marker))
-    impl = tail[:end]
-    impl = replace(impl, '    // optionally store to KV cache\n', '''    // optionally store to KV cache
+    for suffix, store in (('', 'store to KV cache'), ('_iswa', 'optionally store to KV cache')):
+        marker = f'ggml_tensor * llm_graph_context::build_attn(\n        llm_graph_input_attn_kv{suffix} * inp,'
+        head = before(text, marker)
+        tail = text[len(head):]
+        end = tail.index('\nggml_tensor * llm_graph_context::build_attn(', len(marker))
+        impl = tail[:end]
+        impl = replace(impl, f'    // {store}\n', f'''    // {store}
     ggml_tensor * write_k = nullptr;
     ggml_tensor * write_v = nullptr;
 ''')
-    for kv in 'kv':
-        expression = f'mctx_cur->cpy_{kv}(ctx0, {kv}_cur, {kv}_idxs, il)'
-        impl = replace(impl, f'        ggml_build_forward_expand(gf, {expression});',
-                       f'        write_{kv} = {expression};\n        ggml_build_forward_expand(gf, write_{kv});')
-    impl = replace(impl, 'build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il)',
-                   'build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il,\n'
-                   '            inp->self_page_table, write_k, write_v)')
-    return head + impl + tail[end:]
+        for kv in 'kv':
+            expression = f'mctx_cur->cpy_{kv}(ctx0, {kv}_cur, {kv}_idxs, il)'
+            impl = replace(impl, f'        ggml_build_forward_expand(gf, {expression});',
+                           f'        write_{kv} = {expression};\n        ggml_build_forward_expand(gf, write_{kv});')
+        impl = replace(impl, '    ggml_tensor * q = q_cur;', '''    // An unsupported attention variant must not read a physical view.
+    // The context rejects any such unreconciled cache read before compute.
+    auto * page_table = cparams.flash_attn && !kq_b && !v_mla ? inp->self_page_table : nullptr;
+    ggml_tensor * q = q_cur;''')
+        for kv in 'kv':
+            impl = replace(impl, f'mctx_cur->get_{kv}(ctx0, il)', f'mctx_cur->get_{kv}(ctx0, il, page_table != nullptr)')
+        impl = replace(impl, 'build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il)',
+                       'build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il,\n'
+                       '            page_table, write_k, write_v)')
+        text = head + impl + tail[end:]
+    return text
 
 
 def patched_files(src):
@@ -78,13 +89,17 @@ def patched_files(src):
           ('    llama_memory_t get_memory() const;', '''    llama_memory_t get_memory() const;
     int cusco_enable_paging(uint32_t page_rows);
     llama_cusco_paging * cusco_get_paging() const { return cusco_paging.get(); }'''),
-          ('    llama_memory_ptr memory;', '    llama_memory_ptr memory;\n    std::unique_ptr<llama_cusco_paging> cusco_paging;'))
+          ('    llama_memory_ptr memory;', '''    bool cusco_schedule_paging(ggml_cgraph * gf);
+
+    llama_memory_ptr memory;
+    std::unique_ptr<llama_cusco_paging> cusco_paging;'''))
     patch('src/llama-context.cpp',
           ('int llama_context::decode(const llama_batch & batch_inp) {', '''int llama_context::decode(const llama_batch & batch_inp) {
     if (auto * path = cusco_paging.get()) {
         const bool ready = path->ready;
         path->ready = false;
-        if (!ready || !batch_inp.token || batch_inp.embd || !batch_inp.pos ||
+        if (!ready || !cparams.causal_attn || !cparams.flash_attn ||
+                !batch_inp.token || batch_inp.embd || !batch_inp.pos ||
                 batch_inp.n_tokens != static_cast<int32_t>(path->append)) {
             return -1;
         }
@@ -96,7 +111,26 @@ def patched_files(src):
             }
         }
     }
-'''))
+'''),
+          ('        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {', '''        if (cusco_paging && !cusco_schedule_paging(gf)) {
+            LLAMA_LOG_ERROR("%s: graph cannot use resident KV paging\\n", __func__);
+            res->reset();
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {'''),
+          ('''    this->n_outputs = save_n_outputs;
+
+    // initialize scheduler with the specified graph''', '''    this->n_outputs = save_n_outputs;
+
+    if (cusco_paging && (!gf || !cusco_schedule_paging(gf))) {
+        LLAMA_LOG_ERROR("%s: reserve graph cannot use resident KV paging\\n", __func__);
+        res->reset();
+        return nullptr;
+    }
+
+    // initialize scheduler with the specified graph'''))
     files['src/llama-context.cpp'] += '\n#include "cusco-paging-context.inc"\n'
     patch('src/llama-kv-cache.h',
           ('#pragma once', '#pragma once\n\n#include "cusco-paging-state.h"'),
@@ -105,6 +139,8 @@ def patched_files(src):
     friend class llama_kv_cache_context;
     llama_cusco_paging * cusco_paging = nullptr;
     bool cusco_paging_collect(llama_cusco_paging & path) const;
+    bool cusco_paging_supports(bool (*supported)(ggml_backend_dev_t, uint32_t, uint32_t, uint32_t, float),
+                               ggml_backend_dev_t dev) const;
     slot_info_vec_t cusco_paging_prepare(const std::vector<llama_ubatch> & ubatches) const;
     void cusco_paging_mask(ggml_tensor * dst, const llama_ubatch & ubatch) const;
 
@@ -112,7 +148,10 @@ def patched_files(src):
           ('    uint32_t get_n_kv() const;', '''    uint32_t get_n_kv() const;
     ggml_tensor * cusco_get_page_table() const {
         return kv->cusco_paging ? kv->cusco_paging->table : nullptr;
-    }'''))
+    }'''),
+          *((f'    ggml_tensor * get_{kv}(ggml_context * ctx, int32_t il) const;',
+             f'    ggml_tensor * get_{kv}(ggml_context * ctx, int32_t il, bool physical = false) const;')
+            for kv in 'kv'))
     patch('src/llama-kv-cache.cpp',
           ('static bool ggml_is_power_of_2', '#include "cusco-paging-cache.inc"\n\nstatic bool ggml_is_power_of_2'),
           ('llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {',
@@ -124,7 +163,7 @@ def patched_files(src):
           ('uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {',
            '''uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     if (cusco_paging) {
-        return std::min(get_size(), GGML_PAD(cusco_paging->live(), 256u));
+        return GGML_PAD(std::max(1u, cusco_paging->live()), 256u);
     }
 '''),
           ('void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {',
@@ -138,13 +177,16 @@ def patched_files(src):
           ('    kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);', '''    if (!kv->cusco_paging) {
         kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     }'''),
-          ('return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);',
-           'return kv->get_k(ctx, il, kv->cusco_paging ? kv->get_size() : n_kv, sinfos[i_cur]);'),
-          ('return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);',
-           'return kv->get_v(ctx, il, kv->cusco_paging ? kv->get_size() : n_kv, sinfos[i_cur]);'))
+          *((f'llama_kv_cache_context::get_{kv}(ggml_context * ctx, int32_t il) const {{\n'
+             f'    return kv->get_{kv}(ctx, il, n_kv, sinfos[i_cur]);',
+             f'llama_kv_cache_context::get_{kv}(ggml_context * ctx, int32_t il, bool physical) const {{\n'
+             f'    return kv->get_{kv}(ctx, il, physical ? kv->get_size() : n_kv, sinfos[i_cur]);')
+            for kv in 'kv'))
     patch('src/llama-graph.h',
-          ('class llm_graph_input_attn_kv_iswa : public llm_graph_input_i {\npublic:',
-           'class llm_graph_input_attn_kv_iswa : public llm_graph_input_i {\npublic:\n    ggml_tensor * self_page_table = nullptr;'),
+          *((f'class llm_graph_input_attn_kv{suffix} : public llm_graph_input_i {{\npublic:',
+             f'class llm_graph_input_attn_kv{suffix} : public llm_graph_input_i {{\npublic:\n'
+             '    ggml_tensor * self_page_table = nullptr;')
+            for suffix in ('', '_iswa')),
           ('''                  float   kq_scale,
                     int   il) const;
 
@@ -159,23 +201,28 @@ def patched_files(src):
 
     patch(f'{CUDA}/fattn.cu',
           ('void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {\n    ggml_cuda_set_device(ctx.device);',
-           '''#ifdef FLASH_ATTN_AVAILABLE
+           '''#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 void cusco_paged_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 #endif
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
-#ifdef FLASH_ATTN_AVAILABLE
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (dst->src[5]) {
         cusco_paged_attention(ctx, dst);
         return;
     }
 #endif'''))
     patch(f'{CUDA}/ggml-cuda.cu',
-          ('static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {',
+          ('static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {',
            '''#include "cusco-paging-backend.inc"
 
-static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {'''),
+          ('            return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);',
+           '''            return op->src[5] ? cusco_paging_supports_op(dev_ctx->device, op) :
+                ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);'''),
+          ('static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {',
+           '''static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "cusco_paging_supported") == 0) {
         return (void *)cusco_paging_supported;
     }'''))
@@ -188,7 +235,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     files.update({f'{CUDA}/{name}': text for name, text in generate(src / CUDA).items()})
     for name in ('cusco-paging.h', 'cusco-paging-state.h', 'cusco-paging-cache.inc', 'cusco-paging-context.inc'):
         files[f'src/{name}'] = (HERE / name).read_text()
-    for name in ('cusco-paged.cu', 'cusco-paging-backend.inc'):
+    for name in ('cusco-paged.cu', 'cusco-paged-kernels.cuh', 'cusco-paging-backend.inc'):
         files[f'{CUDA}/{name}'] = (HERE / name).read_text()
     return files
 

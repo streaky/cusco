@@ -6,41 +6,45 @@
 #include <algorithm>
 
 int llama_context::cusco_enable_paging(uint32_t page_rows) {
-    if (cusco_paging || page_rows != llama_cusco_paging::page_rows ||
-            model.arch != LLM_ARCH_GEMMA4 || model.devices.size() != 1 ||
+    if (cusco_paging || page_rows != llama_cusco_paging::page_rows || model.devices.size() != 1 ||
+            llama_model_has_encoder(&model) || model.hparams.n_pos_per_embd() != 1 ||
             cparams.n_seq_max != 1 || !cparams.causal_attn || !cparams.flash_attn ||
             cparams.pipeline_parallel || model.hparams.f_max_alibi_bias != 0) {
         return -1;
     }
     auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get());
-    if (!iswa) {
+    auto * base = iswa ? iswa->get_base() : dynamic_cast<llama_kv_cache *>(memory.get());
+    auto * swa = iswa ? iswa->get_swa() : nullptr;
+    if (!base) {
         return -1;
     }
-    const auto capacity = iswa->get_base()->get_size();
-    if (capacity == 0 || capacity > uint32_t(INT32_MAX) || capacity % page_rows != 0 ||
-            capacity != iswa->get_swa()->get_size()) {
+    const auto capacity = base->get_size();
+    // CUDA attention consumes a logical mask padded to its 256-row tile.
+    // Full-size SWA and full attention share the same physical row IDs.
+    if (capacity == 0 || capacity > uint32_t(INT32_MAX) || capacity % 256 != 0 ||
+            (swa && capacity != swa->get_size())) {
         return -1;
-    }
-    const auto & hp = model.hparams;
-    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
-        const auto d = hp.n_embd_head_k(il);
-        const auto heads = hp.n_head_kv(il);
-        if ((d != 256 && d != 512) || hp.n_embd_head_v(il) != d || !heads ||
-                hp.n_head(il) % heads != 0 || (d == 512 && hp.n_head(il) / heads % 4 != 0) ||
-                model.dev_layer(il) != model.devices[0].dev) {
-            return -1;
-        }
     }
     auto path = std::make_unique<llama_cusco_paging>();
-    if (!iswa->get_base()->cusco_paging_collect(*path) || !iswa->get_swa()->cusco_paging_collect(*path) ||
-            path->device != model.devices[0].dev) {
+    if (!base->cusco_paging_collect(*path) || (swa && !swa->cusco_paging_collect(*path)) ||
+            !path->device || path->device != model.devices[0].dev) {
+        return -1;
+    }
+    for (const auto & backend : backends) {
+        if (ggml_backend_get_device(backend.get()) == path->device) {
+            path->backend = backend.get();
+            break;
+        }
+    }
+    if (!path->backend) {
         return -1;
     }
     const auto reg = ggml_backend_dev_backend_reg(path->device);
-    using supported_fn = bool (*)(ggml_backend_dev_t);
+    using supported_fn = bool (*)(ggml_backend_dev_t, uint32_t, uint32_t, uint32_t, float);
     const auto supported = reinterpret_cast<supported_fn>(
             ggml_backend_reg_get_proc_address(reg, "cusco_paging_supported"));
-    if (!supported || !supported(path->device)) {
+    if (!supported || !base->cusco_paging_supports(supported, path->device) ||
+            (swa && !swa->cusco_paging_supports(supported, path->device))) {
         return -1;
     }
     path->seen.resize(capacity / page_rows);
@@ -57,10 +61,54 @@ int llama_context::cusco_enable_paging(uint32_t page_rows) {
     if (!path->buffer) {
         return -1;
     }
-    iswa->get_base()->cusco_paging = path.get();
-    iswa->get_swa()->cusco_paging = path.get();
+    base->cusco_paging = path.get();
+    if (swa) {
+        swa->cusco_paging = path.get();
+    }
     cusco_paging = std::move(path);
     return 0;
+}
+
+bool llama_context::cusco_schedule_paging(ggml_cgraph * gf) {
+    const auto & path = *cusco_paging;
+    bool paged = false;
+    const auto is_backing = [&](const ggml_tensor * src) {
+        return src && path.backing.count(src->view_src ? src->view_src : src);
+    };
+    // Audit actual backing-storage consumers, including alternate attention
+    // builders. Paged row IDs are never valid for an ordinary cache read.
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        auto * node = ggml_graph_node(gf, i);
+        if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+                node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        const bool read = node->op == GGML_OP_FLASH_ATTN_EXT && node->src[5] == path.table;
+        if (read && (!is_backing(node->src[1]) || !is_backing(node->src[2]))) {
+            return false;
+        }
+        bool write = false;
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const auto * src = node->src[j];
+            if (!is_backing(src)) {
+                continue;
+            }
+            if (node->op == GGML_OP_SET_ROWS && j == 2) {
+                write = true;
+            } else if (!(read && (j == 1 || j == 2 ||
+                    ((j == 6 || j == 7) && src->op == GGML_OP_SET_ROWS)))) {
+                return false;
+            }
+        }
+        if (read || write) {
+            if (!ggml_backend_dev_supports_op(path.device, node)) {
+                return false;
+            }
+            ggml_backend_sched_set_tensor_backend(sched.get(), node, path.backend);
+        }
+        paged |= read;
+    }
+    return paged;
 }
 
 LLAMA_API int cusco_paging_init(llama_context * ctx, uint32_t page_rows) try {

@@ -348,13 +348,14 @@ Set `CUSCO_GGML_CUDA=OFF` for an explicit CPU build without the CUDA toolkit,
 or `CUSCO_CUDA_ARCHITECTURES` to override the default `61;70` GPU architectures.
 
 **Resident KV branches (opt-in host build).** To use the page-backed text
-executor on the supported single Volta GPU / Gemma 4 E2B configuration, set
-`CUSCO_RESIDENT_KV_BRANCHES=1` when building **and** running the service. The
+executor, set `CUSCO_RESIDENT_KV_BRANCHES=1` when building **and** running
+the service. Selection is by cache and attention capabilities, not model name. The
 launcher uses Python 3 to materialize a separate, pinned llama.cpp source tree
 under the build directory; it leaves the clean checkout and default libraries
 alone. Unset the variable to return to snapshots. This mode requires full GPU
-offload and a context size divisible by 256. It does not support vision or
-spilling branches to the host or disk.
+offload on one GPU and a context size divisible by 256. It targets causal text
+decoders with ordinary or mixed sliding-window KV; recurrent and hybrid state,
+vision, and spilling branches to the host or disk are not supported.
 
 Each slot uses its configured KV context as a fixed pool of 64-token pages.
 Children read the shared prefix in place, even when it ends partway through
@@ -375,6 +376,17 @@ run with `4096 268435456 5 1024`, then `4096 268435456 5 1025` after the
 model path. The capacity check retains the source, adds a 64-token private
 tail to each child, and reports copied rows, empty rows inside allocated
 pages, and rows in wholly free pages separately.
+
+For pin reviews, run `python3 tools/llama-inventory.py > before.tsv` before
+updating the pin and again afterward into `after.tsv`; compare with
+`diff -u before.tsv after.tsv`. The tool reads the tagged Git objects from
+the host checkout (`--checkout PATH` selects another local clone). No model,
+build or GPU is required. Rows are upstream model factory entries, not every
+GGUF name. A memory route lists possible constructors, not a prediction for
+a specific file: the default selection uses recurrent/hybrid traits, sliding
+window metadata and context mode. `kv-candidate` shortlists possible cache
+layouts; it does not certify the model's actual graph, input mode, head
+geometry or hardware target. Verify resident execution with the branch proof.
 
 When `sccache` is on PATH, the launcher uses it for C, C++, CUDA, and Terrane's
 cacheable Rust compilations. It starts a host daemon on a Unix socket accessible

@@ -1,121 +1,126 @@
 #include "common.cuh"
 
-#ifdef FLASH_ATTN_AVAILABLE
-#include "convert.cuh"
-#include "mma.cuh"
-#include "vecdotq.cuh"
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "fattn-common.cuh"
 
 #include <cstdint>
 #include <cstring>
 
 namespace cusco_paged {
 
-struct cusco_page_map {
-    const uint32_t * table;
-
-    __device__ __forceinline__ uint32_t row(uint32_t logical) const {
-        // Masked padding has no physical reservation. Read a valid row so the
-        // stock multiply and softmax never consume unallocated or stale values.
-        logical = logical < table[0] ? logical : 0;
-        const auto * entries = table + 2;
-        return table[1] ? entries[logical] : (entries[logical >> 6] << 6) | (logical & 63u);
-    }
-};
-
-struct cusco_kv_rows {
-    const half2 * base;
-    cusco_page_map map;
-    uint32_t first = 0;
-
-    __device__ __forceinline__ cusco_kv_rows offset(uint32_t rows, uint32_t columns = 0) const {
-        return {base + columns, map, first + rows};
-    }
-
-    __device__ __forceinline__ const half2 * row(uint32_t i, uint32_t stride) const {
-        return base + size_t(map.row(first + i)) * stride;
-    }
-};
-
-#include "cusco-fattn-mma-f16.cuh"
-#include "cusco-fattn-tile.cuh"
-#include "cusco-fattn-vec.cuh"
 #include "cusco-fattn-selector.inc"
 
-// The pinned Volta MMA dispatch uses neither Turing's 8-query column case
-// nor the AMD-specific cases. Preserve b10273's column choices.
-template<int D, int ncols2>
-static void launch_mma(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const auto queries = dst->src[0]->ne[1];
-    if (queries <= 16/ncols2) {
-        ggml_cuda_flash_attn_ext_mma_f16_case<D, D, 16/ncols2, ncols2>(ctx, dst);
-    } else if (queries <= 32/ncols2) {
-        ggml_cuda_flash_attn_ext_mma_f16_case<D, D, 32/ncols2, ncols2>(ctx, dst);
-    } else {
-        ggml_cuda_flash_attn_ext_mma_f16_case<D, D, 64/ncols2, ncols2>(ctx, dst);
-    }
-}
-
-template<int D>
-static void launch_mma(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const auto * q = dst->src[0];
-    const auto * k = dst->src[1];
-    const auto * mask = dst->src[3];
-    const int gqa = q->ne[2] / k->ne[2];
-    float max_bias;
-    std::memcpy(&max_bias, dst->op_params + 1, sizeof(max_bias));
-    bool use_gqa = max_bias == 0.0f && mask->ne[0] % FATTN_KQ_STRIDE == 0;
-    for (const ggml_tensor * t : {q, k, static_cast<const ggml_tensor *>(dst->src[2]), mask}) {
-        for (int i = 1; i < GGML_MAX_DIMS; ++i) {
-            use_gqa &= t->nb[i] % 16 == 0;
-        }
-    }
-    if (use_gqa && gqa % 8 == 0) {
-        launch_mma<D, 8>(ctx, dst);
-    } else if (use_gqa && gqa % 4 == 0) {
-        launch_mma<D, 4>(ctx, dst);
-    } else if constexpr (D == 256) {
-        if (use_gqa && gqa % 2 == 0) {
-            launch_mma<D, 2>(ctx, dst);
-        } else {
-            launch_mma<D, 1>(ctx, dst);
-        }
-    } else {
-        GGML_ABORT("unsupported D512 Volta paging geometry");
-    }
-}
+#define DECLARE_TILE(D) void launch_tile_##D(ggml_backend_cuda_context &, ggml_tensor *);
+#define DECLARE_MMA(D)  void launch_mma_##D(ggml_backend_cuda_context &, ggml_tensor *);
+#define DECLARE_VEC(D)  void launch_vec_##D(ggml_backend_cuda_context &, ggml_tensor *);
+CUSCO_TILE_HEADS(DECLARE_TILE)
+CUSCO_MMA_HEADS(DECLARE_MMA)
+CUSCO_VEC_HEADS(DECLARE_VEC)
+#undef DECLARE_TILE
+#undef DECLARE_MMA
+#undef DECLARE_VEC
 
 } // namespace cusco_paged
 
-void cusco_paged_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    using namespace cusco_paged;
+bool cusco_paged_supports_shape(int device, uint32_t head_k, uint32_t head_v, uint32_t gqa, float softcap) {
+    const auto cc = ggml_cuda_info().devices[device].cc;
+    if (ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_PASCAL || head_k != head_v || !gqa) {
+        return false;
+    }
+    // The Volta D512 MMA specialization needs aligned GQA groups of 4 or 8.
+    if (head_k == 512 && gqa % 4 != 0) {
+        return false;
+    }
+    if (softcap != 0.0f) {
+        switch (head_k) {
+#define SUPPORT_SOFTCAP(D) case D: return true;
+            CUSCO_SOFTCAP_HEADS(SUPPORT_SOFTCAP)
+#undef SUPPORT_SOFTCAP
+            default: return false;
+        }
+    }
+    switch (head_k) {
+#define SUPPORT_HEAD(D) case D: return true;
+        CUSCO_TILE_HEADS(SUPPORT_HEAD)
+#undef SUPPORT_HEAD
+        default: return false;
+    }
+}
+
+namespace cusco_paged {
+
+using launcher = void (*)(ggml_backend_cuda_context &, ggml_tensor *);
+
+static launcher select_launch(int device, const ggml_tensor * dst) {
     const auto * q = dst->src[0];
     const auto * k = dst->src[1];
     const auto * v = dst->src[2];
     const auto * mask = dst->src[3];
     const auto * table = dst->src[5];
-    const auto d = q->ne[0];
-    GGML_ASSERT(d == 256 || d == 512);
-    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
-    GGML_ASSERT(k->ne[0] == d && v->ne[0] == d && k->ne[1] == v->ne[1]);
-    GGML_ASSERT(mask && mask->ne[0] <= k->ne[1] && mask->ne[1] == q->ne[1]);
-    GGML_ASSERT(table && table->type == GGML_TYPE_I32 && table->ne[0] == 2 + k->ne[1]);
-    GGML_ASSERT(q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1);
+    if (!q || !k || !v || !mask || !table || dst->type != GGML_TYPE_F32 ||
+            q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
+            mask->type != GGML_TYPE_F16 || table->type != GGML_TYPE_I32 ||
+            q->ne[0] != k->ne[0] || k->ne[1] != v->ne[1] || k->ne[2] <= 0 || k->ne[2] != v->ne[2] ||
+            q->ne[1] <= 0 || q->ne[2] % k->ne[2] != 0 || q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
+            mask->ne[0] <= 0 || mask->ne[0] > k->ne[1] || mask->ne[0] % FATTN_KQ_STRIDE != 0 ||
+            mask->ne[1] != q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            table->ne[0] != 2 + k->ne[1] || !ggml_is_contiguous(table) || !ggml_is_vector(table)) {
+        return nullptr;
+    }
+    for (const auto * t : {q, k, v, mask}) {
+        if (t->nb[0] != ggml_type_size(t->type)) {
+            return nullptr;
+        }
+        for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+            if (t->nb[i] % 16 != 0) {
+                return nullptr;
+            }
+        }
+    }
+    float max_bias, softcap;
+    std::memcpy(&max_bias, dst->op_params + 1, sizeof(max_bias));
+    std::memcpy(&softcap, dst->op_params + 2, sizeof(softcap));
+    if (max_bias != 0.0f || !cusco_paged_supports_shape(device, k->ne[0], v->ne[0], q->ne[2]/k->ne[2], softcap)) {
+        return nullptr;
+    }
 
-    switch (ggml_cuda_get_best_fattn_kernel(ctx.device, dst)) {
+    switch (ggml_cuda_get_best_fattn_kernel(device, dst)) {
         case BEST_FATTN_KERNEL_TILE:
-            if (d == 256) ggml_cuda_flash_attn_ext_tile_case<256, 256>(ctx, dst);
-            else          ggml_cuda_flash_attn_ext_tile_case<512, 512>(ctx, dst);
-            break;
-        case BEST_FATTN_KERNEL_VEC:
-            GGML_ASSERT(d == 256);
-            ggml_cuda_flash_attn_ext_vec_case<256, GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
+            switch (q->ne[0]) {
+#define SELECT_TILE(D) case D: return launch_tile_##D;
+                CUSCO_TILE_HEADS(SELECT_TILE)
+#undef SELECT_TILE
+            }
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
-            if (d == 256) launch_mma<256>(ctx, dst);
-            else          launch_mma<512>(ctx, dst);
+            switch (q->ne[0]) {
+#define SELECT_MMA(D) case D: return launch_mma_##D;
+                CUSCO_MMA_HEADS(SELECT_MMA)
+#undef SELECT_MMA
+            }
+            break;
+        case BEST_FATTN_KERNEL_VEC:
+            switch (q->ne[0]) {
+#define SELECT_VEC(D) case D: return launch_vec_##D;
+                CUSCO_VEC_HEADS(SELECT_VEC)
+#undef SELECT_VEC
+            }
             break;
         default:
-            GGML_ABORT("unsupported stock Volta paging attention");
+            break;
     }
+    return nullptr;
+}
+
+} // namespace cusco_paged
+
+bool cusco_paged_supports_op(int device, const ggml_tensor * dst) {
+    return cusco_paged::select_launch(device, dst) != nullptr;
+}
+
+void cusco_paged_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const auto launch = cusco_paged::select_launch(ctx.device, dst);
+    GGML_ASSERT(launch && "paged attention was not admitted by this CUDA device");
+    launch(ctx, dst);
 }
 #endif

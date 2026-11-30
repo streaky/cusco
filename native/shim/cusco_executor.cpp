@@ -579,10 +579,7 @@ static cusco_status open_executor(
         return CUSCO_BACKEND;
     }
     if (resident_requested) {
-        char arch[32]{};
-        if (llama_model_meta_val_str(shared->model.get(), "general.architecture", arch, sizeof arch) < 0
-            || std::strcmp(arch, "gemma4") != 0
-            || !llama_model_has_decoder(shared->model.get()) || llama_model_has_encoder(shared->model.get())
+        if (!llama_model_has_decoder(shared->model.get()) || llama_model_has_encoder(shared->model.get())
             || llama_model_is_recurrent(shared->model.get()) || llama_model_is_hybrid(shared->model.get())
             || (gpu_layers >= 0 && gpu_layers < llama_model_n_layer(shared->model.get()))) {
             return CUSCO_INCOMPATIBLE;

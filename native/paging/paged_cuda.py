@@ -84,13 +84,69 @@ def generate(root):
     ]:
         mma = replace(mma, old, new)
 
-    selector = (root / 'fattn.cu').read_text().split('// Best FlashAttention kernel for a specific GPU:', 1)[1]
+    dispatch = (root / 'fattn.cu').read_text()
+    switches = before(dispatch.split('#include "fattn.cuh"\n\n', 1)[1],
+                      '\nstatic void ggml_cuda_flash_attn_ext_mma_f16(')
+    switches = replace(switches, 'K->ne[1] % FATTN_KQ_STRIDE', 'mask->ne[0] % FATTN_KQ_STRIDE')
+    switches = replace(switches, 'if (cc == GGML_CUDA_CC_VOLTA)', 'if (volta_mma_available(cc))')
+    # The upstream kernel body traps below 32 total columns on Volta.
+    switches = replace(switches, 'if (Q->ne[1] <= 16/ncols2)', 'if (!volta_mma_available(cc) && Q->ne[1] <= 16/ncols2)')
+    selector = dispatch.split('// Best FlashAttention kernel for a specific GPU:', 1)[1]
     selector = before(selector, '\nsize_t ggml_cuda_flash_attn_ext_get_alloc_size')
     selector = replace(selector, 'K->ne[1]', 'mask->ne[0]', 3)
+
+    # Reuse the pinned stock template inventory, limiting the page reader to
+    # symmetric heads. Each generated list serves both admission and dispatch.
+    def symmetric_heads(kind, text):
+        return {
+            int(k) for k, v in re.findall(rf'ggml_cuda_flash_attn_ext_{kind}<\s*(\d+),\s*(\d+)', text)
+            if k == v
+        }
+    tile_dims = symmetric_heads('tile_case', (root / 'fattn-tile.cu').read_text())
+    mma_dims = symmetric_heads('mma_f16_switch_ncols2', dispatch)
+    vec_dims = {int(d) for d in re.findall(r'FATTN_VEC_CASE\(\s*(\d+),', dispatch)}
+    if not vec_dims <= tile_dims or not mma_dims <= tile_dims or not vec_dims or not mma_dims:
+        raise ValueError('unexpected b10273 symmetric FlashAttention template inventory')
+    families = [
+        ('tile', tile_dims, 'tile', 'tile_case<{d}, {d}>', ''),
+        ('mma', mma_dims, 'mma-f16', 'mma_f16_switch_ncols2<{d}, {d}>', '#include "cusco-fattn-mma-switches.inc"\n'),
+        ('vec', vec_dims, 'vec', 'vec_case<{d}, GGML_TYPE_F16, GGML_TYPE_F16>', ''),
+    ]
+    cases = ''.join(f'#define CUSCO_{name.upper()}_HEADS(X) ' + ' '.join(f'X({d})' for d in sorted(dims)) + '\n'
+                    for name, dims, *_ in families)
+    def softcap_heads(text, width):
+        guards = re.findall(r'use_logit_softcap && !\(([^)]+)\)', text)
+        if len(guards) != 1:
+            raise ValueError('unexpected b10273 FlashAttention softcap guard')
+        return {int(re.fullmatch(rf'{width} == (\d+)', term)[1])
+                for term in guards[0].split(' || ')}
+
+    # A shape is admissible only if softcap works for every family that the
+    # picker could use as the query batch grows from decode to prefill.
+    softcap_dims = (tile_dims & softcap_heads(tile, 'DV')) - (
+        (mma_dims - softcap_heads(mma, 'DKQ')) | (vec_dims - softcap_heads(vec, 'D'))
+    )
+    cases += '#define CUSCO_SOFTCAP_HEADS(X) ' + ' '.join(f'X({d})' for d in sorted(softcap_dims)) + '\n'
+    # As upstream does, split the expensive device template instantiations.
+    units = {
+        f'cusco-paged-{name}-{d}.cu': f'''#include "cusco-paged-kernels.cuh"
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+namespace cusco_paged {{
+#include "cusco-fattn-{header}.cuh"
+{extra}void launch_{name}_{d}(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {{
+    ggml_cuda_flash_attn_ext_{call.format(d=d)}(ctx, dst);
+}}
+}}
+#endif
+'''
+        for name, dims, header, call, extra in families for d in sorted(dims)
+    }
     return {
+        **units,
         'cusco-fattn-common.cuh': common,
         'cusco-fattn-mma-f16.cuh': mma,
         'cusco-fattn-tile.cuh': tile,
         'cusco-fattn-vec.cuh': vec,
-        'cusco-fattn-selector.inc': selector,
+        'cusco-fattn-mma-switches.inc': switches,
+        'cusco-fattn-selector.inc': cases + selector,
     }

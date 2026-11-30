@@ -18,10 +18,31 @@ bool llama_kv_cache::cusco_paging_collect(llama_cusco_paging & path) const {
             }
             path.device = dev;
             // Count shared layer storage exactly once, even if a model aliases tensors.
-            if (std::find(path.backing.begin(), path.backing.end(), t) == path.backing.end()) {
-                path.backing.push_back(t);
+            if (path.backing.insert(t).second) {
                 path.page_bytes += t->nb[1] * llama_cusco_paging::page_rows;
             }
+        }
+    }
+    return true;
+}
+
+bool llama_kv_cache::cusco_paging_supports(
+        bool (*supported)(ggml_backend_dev_t, uint32_t, uint32_t, uint32_t, float),
+        ggml_backend_dev_t dev) const {
+    const float softcap = hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f;
+    // Check model-layer shapes, not just backing layers: a layer may
+    // reuse another layer's cache, but still have its own query width.
+    for (const auto & entry : map_layer_ids) {
+        const auto il = entry.first;
+        const auto & layer = layers[entry.second];
+        const auto heads = hparams.n_head(il);
+        const auto heads_kv = hparams.n_head_kv(il);
+        if (!heads || !heads_kv || heads % heads_kv != 0 ||
+                layer.k->ne[0] != hparams.n_embd_k_gqa(il) ||
+                layer.v->ne[0] != hparams.n_embd_v_gqa(il) ||
+                !supported(dev, hparams.n_embd_head_k(il), hparams.n_embd_head_v(il),
+                           heads / heads_kv, softcap)) {
+            return false;
         }
     }
     return true;
@@ -58,8 +79,8 @@ void llama_kv_cache::cusco_paging_mask(ggml_tensor * dst, const llama_ubatch & u
             const auto pos = ubatch.pos[i];
             auto * row = data + size_t(i) * n;
             uint32_t first = 0;
-            // Match stock GEMMA SWA semantics, in logical position space.
-            if (n_swa) {
+            // Match stock standard SWA semantics in logical position space.
+            if (swa_type == LLAMA_SWA_TYPE_STANDARD) {
                 first = pos + 1 > n_swa ? pos + 1 - n_swa : 0;
             }
             std::fill(row, row + first, drop);

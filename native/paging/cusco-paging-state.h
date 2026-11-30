@@ -4,6 +4,7 @@
 #include "ggml-cpp.h"
 
 #include <cstdint>
+#include <unordered_set>
 #include <vector>
 
 struct llama_cusco_paging {
@@ -14,7 +15,8 @@ struct llama_cusco_paging {
     ggml_backend_buffer_ptr buffer;
     ggml_tensor * table = nullptr;
     ggml_backend_dev_t device = nullptr;
-    std::vector<const ggml_tensor *> backing;
+    ggml_backend_t backend = nullptr;
+    std::unordered_set<const ggml_tensor *> backing;
     uint64_t page_bytes = 0;
 
     // Graph input: live row count, direct-row mode, then either page IDs
