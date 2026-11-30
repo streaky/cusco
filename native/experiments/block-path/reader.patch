@@ -1,0 +1,25 @@
+--- a/llama-kv-cache.cpp
++++ b/llama-kv-cache.cpp
+@@ -1239,2 +1239,8 @@
+ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
++    // The direct reader can address the entire allocation. Keep graph geometry
++    // identical across mapped layouts; no artificially truncated tensor views.
++    if (experiment_path.pages) {
++        return get_size();
++    }
++
+     uint32_t result = 0;
+@@ -1746,5 +1752,13 @@
+         GGML_ASSERT(causal_attn && experiment_path.capacity == get_size() &&
+                 ubatch->n_seqs_unq == 1 && ubatch->seq_id_unq[0] == experiment_path.seq);
++        GGML_ASSERT(n_swa == 0 || n_swa == 512);
++        cusco_reader_bind(experiment_path.pages, experiment_path.count, experiment_path.page_size,
++                          ubatch->pos[0], ubatch->n_tokens);
++        // The stock graph still transports a mask. Its contents aren't read by
++        // our kernel; initialize it uniformly rather than walking sparse cells.
++        GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
++        memset(dst->data, 0, ggml_nbytes(dst));
++        return;
+     }
+ 
+     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));

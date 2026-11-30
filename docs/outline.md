@@ -1245,6 +1245,13 @@ ordered binding** to llama.cpp. The engine sees the complete context, executes
 against those blocks in place, and writes only to the private tail. It does
 not walk the host tree per token or concatenate the blocks into a new arena.
 
+The [GPU KV block-path experiment](../native/experiments/block-path/README.md)
+demonstrates shared physical trunks and compares masked-span, direct paged,
+and page-aware stock attention. See the experiment for the reproducible
+commands, correctness controls, measured placement costs, and limits.
+
+**Broader design considerations (not exercised by this probe):**
+
 Keep the first experiment small: one model, one card, one executing request,
 and at most three GPU-warm branch heads. This is a test bound, not a limit on
 logical children or the active context window. Bound physical residency in
