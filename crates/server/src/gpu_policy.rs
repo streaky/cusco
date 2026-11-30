@@ -69,6 +69,16 @@ pub struct GpuOverride {
     #[serde(default)]
     pub execution: GpuExecutionOverride,
     pub device_capacity: Option<ByteSize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_overrides: Vec<GpuModelOverride>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuModelOverride {
+    #[serde(rename = "match")]
+    pub pattern: String,
+    pub execution: GpuExecutionOverride,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -82,6 +92,7 @@ pub struct GpuModelRules {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GpuExecutionOverride {
+    pub slots: Option<u32>,
     pub context_tokens: Option<u32>,
     pub publication_interval_tokens: Option<usize>,
     pub gpu_layers: Option<i32>,
@@ -92,6 +103,7 @@ pub struct ResolvedGpuPolicy {
     pub matched_groups: Vec<String>,
     pub enabled: bool,
     pub models: ResolvedGpuModelRules,
+    pub slots: u32,
     pub context_tokens: u32,
     pub publication_interval_tokens: usize,
     pub gpu_layers: i32,
@@ -120,6 +132,21 @@ impl ResolvedGpuPolicy {
                 .iter()
                 .any(|pattern| matches_pattern(pattern, canonical_id))
     }
+
+    fn apply_execution(&mut self, execution: &GpuExecutionOverride) {
+        if let Some(slots) = execution.slots {
+            self.slots = slots;
+        }
+        if let Some(context_tokens) = execution.context_tokens {
+            self.context_tokens = context_tokens;
+        }
+        if let Some(interval) = execution.publication_interval_tokens {
+            self.publication_interval_tokens = interval;
+        }
+        if let Some(gpu_layers) = execution.gpu_layers {
+            self.gpu_layers = gpu_layers;
+        }
+    }
 }
 
 /// The configured per-GPU placement rules, without the daemon's other settings.
@@ -134,6 +161,7 @@ pub struct GpuPolicy {
 impl GpuPolicy {
     /// Resolves the effective policy of one GPU. `pci_id` is its physical PCI
     /// address; backend IDs that are not PCI addresses never match `pci_id`.
+    /// Execution settings are device defaults, with no model rules applied.
     pub fn resolve(
         &self,
         base: &ResidencyConfig,
@@ -160,6 +188,7 @@ impl GpuPolicy {
             matched_groups,
             enabled: true,
             models: ResolvedGpuModelRules::default(),
+            slots: base.slots,
             context_tokens: base.n_ctx,
             publication_interval_tokens: base.publication_interval_tokens,
             gpu_layers: base.gpu_layers,
@@ -178,20 +207,47 @@ impl GpuPolicy {
                     policy.models.deny.push(pattern.clone());
                 }
             }
-            if let Some(context_tokens) = rule.execution.context_tokens {
-                policy.context_tokens = context_tokens;
-            }
-            if let Some(interval) = rule.execution.publication_interval_tokens {
-                policy.publication_interval_tokens = interval;
-            }
-            if let Some(gpu_layers) = rule.execution.gpu_layers {
-                policy.gpu_layers = gpu_layers;
-            }
+            policy.apply_execution(&rule.execution);
             if let Some(device_capacity) = rule.device_capacity {
                 policy.device_capacity = device_capacity;
             }
         }
         policy
+    }
+
+    /// Apply matching model rules from the selected card's GPU overrides
+    /// after all device defaults. The ID must be the canonical catalog ID.
+    pub fn resolve_for_model(
+        &self,
+        base: &ResidencyConfig,
+        name: &str,
+        pci_id: Option<&str>,
+        canonical_id: &str,
+    ) -> ResolvedGpuPolicy {
+        let mut policy = self.resolve(base, name, pci_id);
+        for rule in &self.overrides {
+            if policy.matched_groups.binary_search(&rule.group).is_ok() {
+                for model_rule in &rule.model_overrides {
+                    if matches_pattern(&model_rule.pattern, canonical_id) {
+                        policy.apply_execution(&model_rule.execution);
+                    }
+                }
+            }
+        }
+        policy
+    }
+
+    /// With a device-only resolution, report whether any of its model rules
+    /// could request offload even if the device defaults are CPU-only.
+    pub(crate) fn has_model_offload_override(&self, device: &ResolvedGpuPolicy) -> bool {
+        device.enabled
+            && self.overrides.iter().any(|rule| {
+                device.matched_groups.binary_search(&rule.group).is_ok()
+                    && rule
+                        .model_overrides
+                        .iter()
+                        .any(|rule| rule.execution.gpu_layers.is_some_and(|layers| layers > 0))
+            })
     }
 }
 
@@ -255,17 +311,19 @@ impl DaemonConfig {
                     )?;
                 }
             }
-            if rule.execution.context_tokens == Some(0)
-                || rule.execution.publication_interval_tokens == Some(0)
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "gpu_overrides[{index}].execution context_tokens and publication_interval_tokens must be nonzero"
-                )));
-            }
-            if rule.execution.gpu_layers.is_some_and(|layers| layers < 0) {
-                return Err(ConfigError::Invalid(format!(
-                    "gpu_overrides[{index}].execution.gpu_layers must be nonnegative"
-                )));
+            validate_execution(
+                &rule.execution,
+                format_args!("gpu_overrides[{index}].execution"),
+            )?;
+            for (model_index, model_rule) in rule.model_overrides.iter().enumerate() {
+                validate_pattern(
+                    &model_rule.pattern,
+                    format_args!("gpu_overrides[{index}].model_overrides[{model_index}].match"),
+                )?;
+                validate_execution(
+                    &model_rule.execution,
+                    format_args!("gpu_overrides[{index}].model_overrides[{model_index}].execution"),
+                )?;
             }
             // Each card's cap is independent: it is neither bounded by nor
             // summed into the base `execution.device_capacity`.
@@ -277,6 +335,32 @@ impl DaemonConfig {
         }
         Ok(())
     }
+}
+
+fn validate_execution(
+    execution: &GpuExecutionOverride,
+    field: fmt::Arguments<'_>,
+) -> Result<(), ConfigError> {
+    for (name, zero) in [
+        ("slots", execution.slots == Some(0)),
+        ("context_tokens", execution.context_tokens == Some(0)),
+        (
+            "publication_interval_tokens",
+            execution.publication_interval_tokens == Some(0),
+        ),
+    ] {
+        if zero {
+            return Err(ConfigError::Invalid(format!(
+                "{field}.{name} must be nonzero"
+            )));
+        }
+    }
+    if execution.gpu_layers.is_some_and(|layers| layers < 0) {
+        return Err(ConfigError::Invalid(format!(
+            "{field}.gpu_layers must be nonnegative"
+        )));
+    }
+    Ok(())
 }
 
 fn nonblank(value: &str) -> bool {
@@ -367,6 +451,7 @@ execution:
             let policy = resolve(&config, "GPU", None);
             assert!(policy.matched_groups.is_empty());
             assert!(policy.allows_model("any-model"));
+            assert_eq!(policy.slots, 1);
             assert_eq!(policy.context_tokens, config.execution.context_tokens);
             assert_eq!(
                 policy.publication_interval_tokens,
@@ -427,6 +512,159 @@ gpu_overrides:
         let wrong_name = resolve(&config, "Other", Some("0000:ab:01.0"));
         assert_eq!(wrong_name.matched_groups, ["location"]);
         assert_eq!(wrong_name.context_tokens, config.execution.context_tokens);
+    }
+
+    #[test]
+    fn model_execution_overrides_are_partial_ordered_and_group_scoped() {
+        let config = parse(
+            "  slots: 2
+gpu_groups:
+  fleet: {match: {name: 'GPU-*'}}
+  dedicated: {match: {name: 'GPU-A'}}
+  other: {match: {name: 'GPU-B'}}
+gpu_overrides:
+  - group: dedicated
+    models: {deny: ['*Denied*']}
+    model_overrides:
+      - match: 'hf://Org/*'
+        execution: {slots: 4, context_tokens: 8192, gpu_layers: 24}
+      - match: 'hf://Org/Exact.gguf'
+        execution: {slots: 5}
+  - group: fleet
+    device_capacity: 6 GiB
+    execution: {slots: 3, context_tokens: 4096, gpu_layers: 16, publication_interval_tokens: 16}
+    model_overrides:
+      - match: 'hf://Org/Exact.gguf'
+        execution: {gpu_layers: 0, publication_interval_tokens: 7}
+  - group: other
+    execution: {slots: 1}
+    model_overrides:
+      - match: 'hf://Org/*'
+        execution: {slots: 8}
+",
+        )
+        .unwrap();
+        let rules = config.gpu_policy().unwrap();
+        let base = config.residency_config();
+        let for_model = |name, id| rules.resolve_for_model(&base, name, None, id);
+        let exact = for_model("GPU-A", "hf://Org/Exact.gguf");
+        assert_eq!(
+            (
+                exact.slots,
+                exact.context_tokens,
+                exact.gpu_layers,
+                exact.publication_interval_tokens,
+            ),
+            (5, 8192, 0, 7),
+        );
+        assert_eq!(exact.device_capacity, ByteSize(6 << 30));
+        assert!(exact.allows_model("hf://Org/Exact.gguf"));
+        let denied = for_model("GPU-A", "hf://Org/Denied.gguf");
+        assert_eq!((denied.slots, denied.gpu_layers), (4, 24));
+        assert!(!denied.allows_model("hf://Org/Denied.gguf"));
+
+        let device = rules.resolve(&base, "GPU-A", None);
+        assert!(rules.has_model_offload_override(&device));
+        assert!(!rules.has_model_offload_override(&rules.resolve(&base, "GPU-B", None)));
+        assert_eq!(
+            (device.slots, device.context_tokens, device.gpu_layers),
+            (3, 4096, 16),
+        );
+        for id in ["hf://org/Exact.gguf", "Exact.gguf"] {
+            assert_eq!(for_model("GPU-A", id), device);
+        }
+        let other = for_model("GPU-B", "hf://Org/Exact.gguf");
+        assert_eq!((other.slots, other.context_tokens), (8, 4096));
+        assert_eq!(for_model("Unmatched", "hf://Org/Exact.gguf").slots, 2);
+    }
+
+    #[test]
+    fn example_gpu_policy_parses_and_applies_its_model_rule() {
+        let example = include_str!("../../../config.example.yaml");
+        let optional_policy = example
+            .split_once("# Example (replace the two empty sections above):\n")
+            .unwrap()
+            .1
+            .split("\n\n")
+            .next()
+            .unwrap()
+            .lines()
+            .map(|line| line.strip_prefix("# ").unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let config = parse(&optional_policy).unwrap();
+        let rules = config.gpu_policy().unwrap();
+        let base = config.residency_config();
+        let policy = rules.resolve_for_model(
+            &base,
+            "Tesla PG500-16",
+            None,
+            "hf://unsloth/gemma-4-E2B-GGUF/gemma-4-E2B-it-Q3_K_M.gguf",
+        );
+        assert_eq!((policy.slots, policy.context_tokens), (3, 8192));
+        assert_eq!(rules.resolve(&base, "Tesla PG500-16", None).slots, 2);
+    }
+
+    #[test]
+    fn validates_slot_limits_and_rejects_misspelled_or_unrelated_model_fields() {
+        assert_eq!(
+            parse("  slots: 4294967295\n").unwrap().execution.slots,
+            u32::MAX
+        );
+        for slots in ["0", "-1", "4294967296", "1.5", "null"] {
+            assert!(parse(&format!("  slots: {slots}\n")).is_err(), "{slots}");
+        }
+        for slots in ["0", "-1", "4294967296", "1.5"] {
+            for fields in [
+                format!("execution: {{slots: {slots}}}"),
+                format!("model_overrides: [{{match: '*', execution: {{slots: {slots}}}}}]"),
+            ] {
+                let yaml = format!(
+                    "gpu_groups: {{g: {{match: {{name: '*'}}}}}}\n\
+                     gpu_overrides: [{{group: g, {fields}}}]\n"
+                );
+                assert!(parse(&yaml).is_err(), "{yaml}");
+            }
+        }
+        for (rule, error) in [
+            ("match: 'bad?*', execution: {}", ".match: invalid pattern"),
+            ("match: '', execution: {}", ".match: invalid pattern"),
+            ("matches: '*', execution: {}", "unknown field"),
+            ("match: '*', execution: {slot: 2}", "unknown field"),
+            (
+                "match: '*', execution: {device_capacity: 1 GiB}",
+                "unknown field",
+            ),
+            (
+                "match: '*', execution: {require_competent: true}",
+                "unknown field",
+            ),
+            ("match: '*', execution: {}, enabled: false", "unknown field"),
+            ("match: '*', execution: {}, models: {allow: []}", "unknown field"),
+            (
+                "match: '*', execution: {context_tokens: 0}",
+                "context_tokens must be nonzero",
+            ),
+            (
+                "match: '*', execution: {publication_interval_tokens: 0}",
+                "publication_interval_tokens must be nonzero",
+            ),
+            (
+                "match: '*', execution: {gpu_layers: -1}",
+                "gpu_layers must be nonnegative",
+            ),
+            ("match: '*'", "missing field `execution`"),
+        ] {
+            let yaml = format!(
+                "gpu_groups: {{g: {{match: {{name: '*'}}}}}}\n\
+                 gpu_overrides: [{{group: g, model_overrides: [{{{rule}}}]}}]\n"
+            );
+            assert!(
+                parse(&yaml).unwrap_err().to_string().contains(error),
+                "{yaml}"
+            );
+        }
+        assert!(parse("model_overrides: []\n").is_err());
     }
 
     #[test]

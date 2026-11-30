@@ -475,10 +475,27 @@ list. Duplicate model entries may appear while both connections are enabled.
 The Ollama-shaped endpoints are a management compatibility profile, not a
 second inference API.
 
+## Execution slots
+
+`execution.slots` defaults to **1**. A slot is an independent native context,
+not another copy of the model weights. `slots: 3` with `context_tokens: 32768`
+requests three full 32,768-token windows on the same placement. Budget for
+all three contexts and their working memory; Cusco does not divide one window
+by three. `server.active_requests` still limits admission across the daemon.
+
+Use `gpu_overrides[].execution` for card defaults and
+`gpu_overrides[].model_overrides` to tune particular canonical model IDs on
+the matching card. Model rules change only the execution fields they set;
+they do not allow or deny models. Placement restrictions (`enabled`,
+`models.allow`, `models.deny`) and the card's `device_capacity` stay on the
+GPU rule. The [operator template](../config.example.yaml) shows the syntax.
+Across matching rules, GPU defaults are applied first, then model-specific
+fields in declaration order. An alias for the same model gets the same slots.
+
 ## Known limitations
 
-- Each resident model currently owns one native execution slot, and the
-  workload scheduler serializes native quanta across the process.
+- Independent slots do not currently share evaluated prefix blocks. Extra
+  slots enable concurrent execution but do not promise a particular speedup.
 - Vision accepts inline images, not remote URLs, file IDs, audio, or video.
 - Hosted web search currently supports a SearXNG-compatible JSON backend only.
   Shell/container execution, page retrieval, file search, code interpretation,

@@ -264,7 +264,7 @@ pub struct Executor {
     lifetime: Arc<ExecutorLifetime>,
 }
 /// The native slot has unique ownership and all mutation requires `&mut self`.
-/// Moving that ownership between threads is safe; concurrent access is not.
+/// Distinct slots can run concurrently, even when they share model weights.
 unsafe impl Send for Executor {}
 
 /// An immutable, independently owned snapshot of one executor state.
@@ -345,7 +345,22 @@ impl Executor {
         })
     }
 
-    /// Samples this executor's non-host model, context, and compute allocations by GPU.
+    /// Creates an empty, independent context with the same full window and
+    /// placement. The new slot keeps the shared model alive independently.
+    ///
+    /// The new slot charges only its context and compute buffers. Shared
+    /// weights are charged to one slot at a time, originally the opener.
+    /// The charge transfers to a surviving slot when that slot closes.
+    pub fn new_slot(&self) -> Result<Self, Error> {
+        let raw = ffi::new_slot(self.raw)?;
+        Ok(Self {
+            raw,
+            lifetime: Arc::new(ExecutorLifetime { raw }),
+        })
+    }
+
+    /// Samples this slot's non-host allocations by GPU. Only the slot carrying
+    /// the shared weight charge reports model allocations.
     pub fn accelerator_allocations(&mut self) -> Result<Vec<AcceleratorAllocation>, Error> {
         unsafe extern "C" fn collect(
             data: *mut c_void,
@@ -410,7 +425,21 @@ impl Executor {
         String::from_utf8(bytes).map_err(|_| Error::Backend(sys::INCOMPATIBLE))
     }
     pub fn operating_point(&self) -> OperatingPoint {
-        let point = unsafe { sys::cusco_executor_operating_point(self.raw.as_ptr()) };
+        self.read_operating_point(sys::cusco_executor_operating_point)
+    }
+
+    /// Predicts the incremental cost of creating another slot without
+    /// allocating it. For an empty-context baseline, call on a fresh executor.
+    pub fn slot_operating_point(&self) -> OperatingPoint {
+        self.read_operating_point(sys::cusco_executor_slot_operating_point)
+    }
+
+    fn read_operating_point(
+        &self,
+        query: unsafe extern "C" fn(*const sys::CuscoExecutor) -> sys::OperatingPoint,
+    ) -> OperatingPoint {
+        // SAFETY: this slot is live and exclusively accessed.
+        let point = unsafe { query(self.raw.as_ptr()) };
         OperatingPoint {
             model_bytes: point.model_bytes,
             context_bytes: point.context_bytes,
@@ -675,6 +704,16 @@ mod ffi {
                 None => sys::cusco_executor_open(path.as_ptr(), n_ctx, gpu_layers, &mut raw),
             }
         })?;
+        NonNull::new(raw).ok_or(Error::Backend(3))
+    }
+
+    pub(super) fn new_slot(
+        source: NonNull<sys::CuscoExecutor>,
+    ) -> Result<NonNull<sys::CuscoExecutor>, Error> {
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the source is live, and the output is writable storage.
+        // Native code retains shared model ownership, not the source pointer.
+        status(unsafe { sys::cusco_executor_new_slot(source.as_ptr(), &mut raw) })?;
         NonNull::new(raw).ok_or(Error::Backend(3))
     }
 

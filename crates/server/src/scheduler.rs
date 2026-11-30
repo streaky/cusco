@@ -352,7 +352,7 @@ enum ClientMessage {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-struct ModelSlotKey {
+struct ModelKey {
     model_id: String,
     model_epoch: u64,
 }
@@ -371,14 +371,18 @@ enum Command {
 
 enum SchedulerEvent {
     Client(Command),
+    SlotsResolved(ModelKey, usize),
     SlotCompleted(Box<SlotCompletion>),
 }
 
 enum SlotAction {
-    Start(Box<EngineRequest>),
+    Start {
+        request: Box<EngineRequest>,
+        resolve_slots: bool,
+    },
     Step(Box<dyn ExecutionSession>),
     Finish(Box<dyn ExecutionSession>),
-    Shutdown,
+    Cancel(Box<dyn ExecutionSession>),
 }
 
 struct SlotTask {
@@ -397,20 +401,52 @@ struct SlotWorker {
     sender: Sender<SlotTask>,
     handle: thread::JoinHandle<()>,
     busy: bool,
+    bound_jobs: usize,
+}
+
+#[derive(Default)]
+struct ModelWorkers {
+    // Unknown capacity permits only slot zero to start resolving placement.
+    capacity: Option<usize>,
+    workers: Vec<SlotWorker>,
+}
+
+impl ModelWorkers {
+    fn available_slot(&self, bound: Option<usize>) -> Option<usize> {
+        if let Some(index) = bound {
+            return (!self.workers[index].busy).then_some(index);
+        }
+        let idle = self
+            .workers
+            .iter()
+            .enumerate()
+            .filter(|(_, worker)| !worker.busy)
+            .min_by_key(|(_, worker)| worker.bound_jobs);
+        if self.workers.len() < self.capacity.unwrap_or(1)
+            && idle.is_none_or(|(_, worker)| worker.bound_jobs > 0)
+        {
+            Some(self.workers.len())
+        } else {
+            idle.map(|(index, _)| index)
+        }
+    }
 }
 
 struct Job {
-    request: Option<EngineRequest>,
+    request: Option<Box<EngineRequest>>,
     session: Option<Box<dyn ExecutionSession>>,
     control: Arc<crate::RequestControl>,
     response: Sender<ClientMessage>,
     flow: FlowKey,
     scheduling: crate::SchedulingMetadata,
-    slot: ModelSlotKey,
+    model: ModelKey,
+    slot: Option<usize>,
     execution_session_id: String,
     admitted_round: u64,
     admitted_at: Instant,
     in_flight: bool,
+    waiting: bool,
+    finish_requested: bool,
     cancel_requested: bool,
 }
 
@@ -724,13 +760,13 @@ fn run_scheduler(
 ) {
     let mut policy = FairPolicy::new(config);
     let mut jobs = HashMap::<u64, Job>::new();
-    let mut slots = HashMap::<ModelSlotKey, SlotWorker>::new();
+    let mut models = HashMap::<ModelKey, ModelWorkers>::new();
     let mut shutting_down = false;
     loop {
         while dispatch_one(
             &inner,
             &events,
-            &mut slots,
+            &mut models,
             &mut jobs,
             &mut policy,
             &counters,
@@ -738,30 +774,36 @@ fn run_scheduler(
         counters
             .runnable
             .store(policy.runnable.len(), Ordering::Release);
-        if shutting_down && slots.values().all(|slot| !slot.busy) {
+        if shutting_down
+            && models
+                .values()
+                .all(|model| model.workers.iter().all(|worker| !worker.busy))
+        {
             cancel_all_jobs(&mut jobs);
-            shutdown_slots(&mut slots);
+            shutdown_models(&mut models);
             return;
         }
         let Ok(event) = receiver.recv() else {
             cancel_all_jobs(&mut jobs);
-            shutdown_slots(&mut slots);
+            shutdown_models(&mut models);
             return;
         };
         match event {
             SchedulerEvent::Client(Command::Shutdown) => {
                 shutting_down = true;
                 policy.runnable.clear();
-                for job in jobs.values_mut() {
+                for (&id, job) in &mut jobs {
                     job.control.cancel();
                     job.cancel_requested = true;
+                    stop_waiting(job, &counters);
+                    if job.session.is_some() {
+                        policy.enqueue(id, job.flow.clone(), job.admitted_round, job.admitted_at);
+                    }
                 }
             }
             SchedulerEvent::Client(command) if !shutting_down => handle_command(
                 command,
-                &inner,
-                &events,
-                &mut slots,
+                &mut models,
                 &mut jobs,
                 &mut policy,
                 &counters,
@@ -770,9 +812,12 @@ fn run_scheduler(
                 let _ = response.send(ClientMessage::Failed(Error::ShuttingDown));
             }
             SchedulerEvent::Client(_) => {}
+            SchedulerEvent::SlotsResolved(model, capacity) => {
+                models.get_mut(&model).expect("resolving model exists").capacity = Some(capacity);
+            }
             SchedulerEvent::SlotCompleted(completion) => handle_completion(
                 *completion,
-                &mut slots,
+                &mut models,
                 &mut jobs,
                 &mut policy,
                 &counters,
@@ -783,42 +828,70 @@ fn run_scheduler(
 }
 
 fn spawn_slot(
-    key: &ModelSlotKey,
+    key: ModelKey,
+    index: usize,
     inner: Arc<dyn InferenceEngine>,
     events: Sender<SchedulerEvent>,
 ) -> Result<SlotWorker, Error> {
     let (sender, receiver) = mpsc::channel::<SlotTask>();
-    let name = format!("cusco-model-slot-{}-{}", key.model_id, key.model_epoch);
+    let name = format!("cusco-model-slot-{}-{}-{index}", key.model_id, key.model_epoch);
     let handle = thread::Builder::new()
         .name(name)
         .spawn(move || {
             while let Ok(task) = receiver.recv() {
-                if matches!(task.action, SlotAction::Shutdown) {
-                    return;
-                }
                 let started = Instant::now();
                 let (result, session) =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match task.action {
-                        SlotAction::Start(request) => match inner.start_session(*request) {
-                            Ok(session) => (
-                                Ok(SessionStep::Progress(QuantumObservation::model_free(
-                                    QuantumKind::Preparation,
-                                    1,
-                                ))),
-                                Some(session),
-                            ),
-                            Err(error) => (Err(error), None),
-                        },
+                        SlotAction::Start {
+                            request,
+                            resolve_slots,
+                        } => {
+                            let session = (|| {
+                                request.control.check()?;
+                                if resolve_slots {
+                                    let capacity =
+                                        inner.execution_slots(&request.model, &request.control)?
+                                            as usize;
+                                    if capacity == 0 {
+                                        return Err(Error::State(
+                                            "model has no execution slots".into(),
+                                        ));
+                                    }
+                                    events
+                                        .send(SchedulerEvent::SlotsResolved(key.clone(), capacity))
+                                        .map_err(|_| Error::ShuttingDown)?;
+                                    request.control.check()?;
+                                }
+                                inner.start_session_on_slot(*request, index)
+                            })();
+                            match session {
+                                Ok(session) => (
+                                    Ok(SessionStep::Progress(QuantumObservation::model_free(
+                                        QuantumKind::Preparation,
+                                        1,
+                                    ))),
+                                    Some(session),
+                                ),
+                                Err(error) => (Err(error), None),
+                            }
+                        }
                         SlotAction::Step(mut session) => {
                             let result = session.step();
-                            (result, Some(session))
+                            let session = match &result {
+                                Ok(SessionStep::Progress(_) | SessionStep::Token { .. }) => {
+                                    Some(session)
+                                }
+                                _ => None,
+                            };
+                            (result, session)
                         }
                         SlotAction::Finish(mut session) => {
                             let result = session.finish().map(SessionStep::Finished);
                             (result, None)
                         }
-                        SlotAction::Shutdown => {
-                            unreachable!("shutdown tasks exit before execution")
+                        SlotAction::Cancel(session) => {
+                            drop(session);
+                            (Err(Error::Cancelled), None)
                         }
                     }))
                     .unwrap_or_else(|_| {
@@ -843,72 +916,91 @@ fn spawn_slot(
         sender,
         handle,
         busy: false,
+        bound_jobs: 0,
     })
-}
-
-fn ensure_slot<'a>(
-    key: &ModelSlotKey,
-    inner: &Arc<dyn InferenceEngine>,
-    events: &Sender<SchedulerEvent>,
-    slots: &'a mut HashMap<ModelSlotKey, SlotWorker>,
-) -> Result<&'a mut SlotWorker, Error> {
-    if !slots.contains_key(key) {
-        let worker = spawn_slot(key, inner.clone(), events.clone())?;
-        slots.insert(key.clone(), worker);
-    }
-    Ok(slots.get_mut(key).expect("slot was inserted"))
 }
 
 fn dispatch_one(
     inner: &Arc<dyn InferenceEngine>,
     events: &Sender<SchedulerEvent>,
-    slots: &mut HashMap<ModelSlotKey, SlotWorker>,
+    models: &mut HashMap<ModelKey, ModelWorkers>,
     jobs: &mut HashMap<u64, Job>,
     policy: &mut FairPolicy,
     counters: &SchedulerCounters,
 ) -> bool {
     let selection = policy.select(|id| {
         jobs.get(&id).is_some_and(|job| {
-            !job.in_flight && !slots.get(&job.slot).is_some_and(|slot| slot.busy)
+            !job.in_flight
+                && models
+                    .get(&job.model)
+                    .map_or(true, |model| model.available_slot(job.slot).is_some())
         })
     });
     let Some(selection) = selection else {
         return false;
     };
     let id = selection.id;
-    let job = jobs
-        .get_mut(&id)
-        .expect("policy only selects retained jobs");
-    let action = if let Some(request) = job.request.take() {
-        SlotAction::Start(Box::new(request))
-    } else {
-        SlotAction::Step(job.session.take().expect("started job retains session"))
-    };
-    job.in_flight = true;
-    match ensure_slot(&job.slot, inner, events, slots).and_then(|slot| {
-        slot.busy = true;
-        slot.sender
+    let job = jobs.get_mut(&id).expect("policy only selects retained jobs");
+    if !models.contains_key(&job.model) {
+        models.insert(job.model.clone(), ModelWorkers::default());
+    }
+    let model = models.get_mut(&job.model).expect("model workers exist");
+    let index = model
+        .available_slot(job.slot)
+        .expect("selected slot is available");
+    let result = (|| {
+        if index == model.workers.len() {
+            model.workers.push(spawn_slot(
+                job.model.clone(),
+                index,
+                inner.clone(),
+                events.clone(),
+            )?);
+        }
+        let worker = &mut model.workers[index];
+        if job.slot.is_none() {
+            job.slot = Some(index);
+            worker.bound_jobs += 1;
+        }
+        let (action, selection) = if let Some(request) = job.request.take() {
+            (
+                SlotAction::Start {
+                    request,
+                    resolve_slots: model.capacity.is_none(),
+                },
+                Some(selection),
+            )
+        } else {
+            let session = job.session.take().expect("started job retains session");
+            if job.cancel_requested {
+                (SlotAction::Cancel(session), None)
+            } else if job.finish_requested {
+                (SlotAction::Finish(session), None)
+            } else {
+                (SlotAction::Step(session), Some(selection))
+            }
+        };
+        worker
+            .sender
             .send(SlotTask {
                 id,
                 action,
-                selection: Some(selection),
+                selection,
             })
-            .map_err(|_| Error::State("model slot worker stopped".into()))
-    }) {
-        Ok(()) => true,
-        Err(error) => {
-            let job = jobs.remove(&id).expect("failed job exists");
-            send_terminal(job, Err(error), counters);
-            true
-        }
+            .map_err(|_| Error::State("model slot worker stopped".into()))?;
+        worker.busy = true;
+        job.in_flight = true;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        complete_job(id, Err(error), models, jobs, policy, counters);
     }
+    true
 }
 
 fn handle_command(
     command: Command,
-    inner: &Arc<dyn InferenceEngine>,
-    events: &Sender<SchedulerEvent>,
-    slots: &mut HashMap<ModelSlotKey, SlotWorker>,
+    models: &mut HashMap<ModelKey, ModelWorkers>,
     jobs: &mut HashMap<u64, Job>,
     policy: &mut FairPolicy,
     counters: &SchedulerCounters,
@@ -919,7 +1011,6 @@ fn handle_command(
             request,
             response,
         } => {
-            let request = *request;
             let flow = FlowKey {
                 principal: request.scheduling.principal.clone(),
                 class: request.scheduling.class,
@@ -927,7 +1018,7 @@ fn handle_command(
             let admitted_at = Instant::now();
             let admitted_round = policy.round;
             let scheduling = request.scheduling.clone();
-            let slot = ModelSlotKey {
+            let model = ModelKey {
                 model_id: request.model.id.clone(),
                 model_epoch: request.model.epoch,
             };
@@ -941,11 +1032,14 @@ fn handle_command(
                     response,
                     flow: flow.clone(),
                     scheduling,
-                    slot,
+                    model,
+                    slot: None,
                     execution_session_id: Uuid::new_v4().to_string(),
                     admitted_round,
                     admitted_at,
                     in_flight: false,
+                    waiting: false,
+                    finish_requested: false,
                     cancel_requested: false,
                 },
             );
@@ -953,61 +1047,27 @@ fn handle_command(
             policy.enqueue(id, flow, admitted_round, admitted_at);
         }
         Command::Continue(id) => {
-            if let Some(job) = jobs.get(&id) {
+            if let Some(job) = jobs.get_mut(&id) {
+                stop_waiting(job, counters);
                 policy.enqueue(id, job.flow.clone(), job.admitted_round, job.admitted_at);
-                counters.waiting.fetch_sub(1, Ordering::AcqRel);
             }
         }
         Command::Stop(id) => {
-            counters.waiting.fetch_sub(1, Ordering::AcqRel);
-            policy.remove(id);
             let Some(job) = jobs.get_mut(&id) else { return };
-            let Some(session) = job.session.take() else {
-                job.control.cancel();
-                job.cancel_requested = true;
-                return;
-            };
-            job.in_flight = true;
-            match ensure_slot(&job.slot, inner, events, slots) {
-                Ok(slot) => {
-                    slot.busy = true;
-                    if slot
-                        .sender
-                        .send(SlotTask {
-                            id,
-                            action: SlotAction::Finish(session),
-                            selection: None,
-                        })
-                        .is_err()
-                    {
-                        let job = jobs.remove(&id).expect("stopped job exists");
-                        send_terminal(
-                            job,
-                            Err(Error::State("model slot worker stopped".into())),
-                            counters,
-                        );
-                    }
-                }
-                Err(error) => {
-                    let job = jobs.remove(&id).expect("stopped job exists");
-                    send_terminal(job, Err(error), counters);
-                }
-            }
+            stop_waiting(job, counters);
+            job.finish_requested = true;
+            policy.enqueue(id, job.flow.clone(), job.admitted_round, job.admitted_at);
         }
         Command::Cancel(id) => {
-            let was_runnable = policy.remove(id);
+            policy.remove(id);
             let Some(job) = jobs.get_mut(&id) else { return };
             job.control.cancel();
-            if job.in_flight {
-                job.cancel_requested = true;
-            } else {
-                let job = jobs.remove(&id).expect("cancelled job exists");
-                if job.session.is_some() && !was_runnable {
-                    counters.waiting.fetch_sub(1, Ordering::AcqRel);
-                }
-                let flow = job.flow.clone();
-                send_terminal(job, Err(Error::Cancelled), counters);
-                policy.clear_if_idle(&flow, jobs);
+            job.cancel_requested = true;
+            stop_waiting(job, counters);
+            if job.session.is_some() {
+                policy.enqueue(id, job.flow.clone(), job.admitted_round, job.admitted_at);
+            } else if !job.in_flight {
+                complete_job(id, Err(Error::Cancelled), models, jobs, policy, counters);
             }
         }
         Command::Shutdown => unreachable!(),
@@ -1016,18 +1076,15 @@ fn handle_command(
 
 fn handle_completion(
     completion: SlotCompletion,
-    slots: &mut HashMap<ModelSlotKey, SlotWorker>,
+    models: &mut HashMap<ModelKey, ModelWorkers>,
     jobs: &mut HashMap<u64, Job>,
     policy: &mut FairPolicy,
     counters: &SchedulerCounters,
     diagnostics: &SchedulerDiagnostics,
 ) {
-    let Some(job) = jobs.get_mut(&completion.id) else {
-        return;
-    };
-    if let Some(slot) = slots.get_mut(&job.slot) {
-        slot.busy = false;
-    }
+    let job = jobs.get_mut(&completion.id).expect("in-flight job exists");
+    let model = models.get_mut(&job.model).expect("in-flight model exists");
+    model.workers[job.slot.expect("in-flight job is bound")].busy = false;
     job.in_flight = false;
     job.session = completion.session;
     let mut terminal = None;
@@ -1053,6 +1110,7 @@ fn handle_completion(
                 terminal = Some(Err(Error::Cancelled));
             } else {
                 counters.waiting.fetch_add(1, Ordering::AcqRel);
+                job.waiting = true;
                 wait_for_consumer = true;
             }
             observation
@@ -1093,8 +1151,8 @@ fn handle_completion(
                 principal: job.scheduling.principal.clone(),
                 class: job.scheduling.class,
                 priority_source: job.scheduling.source,
-                model_id: job.slot.model_id.clone(),
-                model_epoch: job.slot.model_epoch,
+                model_id: job.model.model_id.clone(),
+                model_epoch: job.model.model_epoch,
                 queue_age_ms: selection.queue_age_ms,
                 queue_age_rounds: selection.queue_age_rounds,
                 age_promotions: selection.promotions,
@@ -1116,13 +1174,16 @@ fn handle_completion(
         );
     }
     if let Some(result) = terminal {
-        let job = jobs.remove(&completion.id).expect("terminal job exists");
-        let flow = job.flow.clone();
-        let slot = job.slot.clone();
-        send_terminal(job, result, counters);
-        policy.clear_if_idle(&flow, jobs);
-        retire_slot_if_idle(&slot, slots, jobs);
-    } else if !wait_for_consumer {
+        if job.session.is_none() {
+            complete_job(completion.id, result, models, jobs, policy, counters);
+            return;
+        }
+        // Cancellation may race a successful quantum. Drop the session on its own worker:
+        // destruction may take residency or native locks.
+        debug_assert!(matches!(result, Err(Error::Cancelled)));
+        job.cancel_requested = true;
+    }
+    if !wait_for_consumer {
         policy.enqueue(
             completion.id,
             job.flow.clone(),
@@ -1132,22 +1193,33 @@ fn handle_completion(
     }
 }
 
-fn retire_slot_if_idle(
-    key: &ModelSlotKey,
-    slots: &mut HashMap<ModelSlotKey, SlotWorker>,
-    jobs: &HashMap<u64, Job>,
+fn stop_waiting(job: &mut Job, counters: &SchedulerCounters) {
+    if std::mem::take(&mut job.waiting) {
+        counters.waiting.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn complete_job(
+    id: u64,
+    result: Result<EngineOutput, Error>,
+    models: &mut HashMap<ModelKey, ModelWorkers>,
+    jobs: &mut HashMap<u64, Job>,
+    policy: &mut FairPolicy,
+    counters: &SchedulerCounters,
 ) {
-    if jobs.values().any(|job| &job.slot == key) {
-        return;
+    let job = jobs.remove(&id).expect("terminal job exists");
+    if let Some(model) = models.get_mut(&job.model) {
+        if let Some(index) = job.slot {
+            model.workers[index].bound_jobs -= 1;
+        }
+        if !jobs.values().any(|other| other.model == job.model) {
+            // Closing the channels lets idle workers exit without a join on the dispatch loop.
+            models.remove(&job.model);
+        }
     }
-    if let Some(slot) = slots.remove(key) {
-        let _ = slot.sender.send(SlotTask {
-            id: 0,
-            action: SlotAction::Shutdown,
-            selection: None,
-        });
-        let _ = slot.handle.join();
-    }
+    let flow = job.flow.clone();
+    send_terminal(job, result, counters);
+    policy.clear_if_idle(&flow, jobs);
 }
 
 fn cancel_all_jobs(jobs: &mut HashMap<u64, Job>) {
@@ -1157,14 +1229,12 @@ fn cancel_all_jobs(jobs: &mut HashMap<u64, Job>) {
     }
 }
 
-fn shutdown_slots(slots: &mut HashMap<ModelSlotKey, SlotWorker>) {
-    for (_, slot) in slots.drain() {
-        let _ = slot.sender.send(SlotTask {
-            id: 0,
-            action: SlotAction::Shutdown,
-            selection: None,
-        });
-        let _ = slot.handle.join();
+fn shutdown_models(models: &mut HashMap<ModelKey, ModelWorkers>) {
+    for (_, model) in models.drain() {
+        for SlotWorker { sender, handle, .. } in model.workers {
+            drop(sender);
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1573,5 +1643,214 @@ mod tests {
         assert_eq!(engine.max_active.load(Ordering::Acquire), 2);
         assert_eq!(engine.max_by_model.lock().get("a"), Some(&1));
         assert_eq!(engine.max_by_model.lock().get("b"), Some(&1));
+    }
+
+    const GATE_TIMEOUT: Duration = Duration::from_secs(2);
+    type WorkerIdentity = (usize, thread::ThreadId);
+
+    struct WorkerGate(Sender<WorkerIdentity>, Receiver<()>);
+    struct TestGate(Receiver<WorkerIdentity>, Sender<()>);
+
+    fn worker_gate() -> (WorkerGate, TestGate) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        (WorkerGate(entered_tx, release_rx), TestGate(entered_rx, release_tx))
+    }
+
+    impl WorkerGate {
+        fn park(self, slot: usize) {
+            self.0.send((slot, thread::current().id())).unwrap();
+            self.1.recv_timeout(GATE_TIMEOUT).unwrap();
+        }
+    }
+
+    impl TestGate {
+        fn wait(&self) -> WorkerIdentity {
+            self.0.recv_timeout(GATE_TIMEOUT).unwrap()
+        }
+
+        fn release(self) {
+            self.1.send(()).unwrap();
+        }
+    }
+
+    struct SlotProbe {
+        start: WorkerGate,
+        step: WorkerGate,
+        dropped: Sender<thread::ThreadId>,
+    }
+
+    #[derive(Default)]
+    struct GatedSlotsEngine {
+        resolving: Mutex<Option<WorkerGate>>,
+        probes: Mutex<HashMap<String, SlotProbe>>,
+    }
+
+    impl GatedSlotsEngine {
+        fn probe(&self, principal: &str) -> (TestGate, TestGate, Receiver<thread::ThreadId>) {
+            let (start, start_gate) = worker_gate();
+            let (step, step_gate) = worker_gate();
+            let (dropped, drop_rx) = mpsc::channel();
+            self.probes
+                .lock()
+                .insert(principal.into(), SlotProbe { start, step, dropped });
+            (start_gate, step_gate, drop_rx)
+        }
+    }
+
+    impl InferenceEngine for GatedSlotsEngine {
+        fn execution_slots(&self, model: &ModelRecord, control: &RequestControl) -> Result<u32, Error> {
+            control.check()?;
+            if model.id == "m" {
+                let gate = self.resolving.lock().take();
+                if let Some(gate) = gate {
+                    gate.park(0);
+                    control.check()?;
+                }
+                Ok(2)
+            } else {
+                Ok(1)
+            }
+        }
+
+        fn start_session(&self, request: EngineRequest) -> Result<Box<dyn ExecutionSession>, Error> {
+            self.start_session_on_slot(request, 0)
+        }
+
+        fn start_session_on_slot(
+            &self,
+            request: EngineRequest,
+            slot: usize,
+        ) -> Result<Box<dyn ExecutionSession>, Error> {
+            let probe = self.probes.lock().remove(&request.scheduling.principal);
+            let Some(SlotProbe { start, step, dropped }) = probe else {
+                return Ok(Box::new(ImmediateSession {
+                    output: EngineOutput::default(),
+                }));
+            };
+            start.park(slot);
+            Ok(Box::new(GatedSession {
+                slot,
+                worker: thread::current().id(),
+                step: Some(step),
+                dropped,
+            }))
+        }
+    }
+
+    struct GatedSession {
+        slot: usize,
+        worker: thread::ThreadId,
+        step: Option<WorkerGate>,
+        dropped: Sender<thread::ThreadId>,
+    }
+
+    impl ExecutionSession for GatedSession {
+        fn step(&mut self) -> Result<SessionStep, Error> {
+            assert_eq!(thread::current().id(), self.worker);
+            self.step.take().unwrap().park(self.slot);
+            // Return work even if cancellation arrived while parked, forcing the
+            // scheduler to dispose of the session on the worker.
+            Ok(SessionStep::Token {
+                id: self.slot as i32,
+                piece: vec![],
+                terminal_or_control: false,
+                observation: QuantumObservation::model_free(QuantumKind::Decode, 1),
+            })
+        }
+
+        fn finish(&mut self) -> Result<EngineOutput, Error> {
+            assert_eq!(thread::current().id(), self.worker);
+            Ok(EngineOutput::default())
+        }
+    }
+
+    impl Drop for GatedSession {
+        fn drop(&mut self) {
+            let _ = self.dropped.send(thread::current().id());
+        }
+    }
+
+    #[test]
+    fn same_model_slots_overlap_and_keep_worker_affinity_through_cancellation() {
+        let engine = Arc::new(GatedSlotsEngine::default());
+        let (first_start, first_step, first_drop) = engine.probe("first");
+        let (second_start, second_step, second_drop) = engine.probe("second");
+        let (third_start, third_step, third_drop) = engine.probe("third");
+        let scheduler = WorkloadScheduler::new(engine, SchedulerPolicyConfig::default()).unwrap();
+        let first_request = request(SchedulingClass::Standard, "first", 1);
+        let first_control = first_request.control.clone();
+        let first = scheduler.start_session(first_request).unwrap();
+        let first_starting = first_start.wait();
+        let mut second = scheduler
+            .start_session(request(SchedulingClass::Standard, "second", 1))
+            .unwrap();
+        let second_starting = second_start.wait();
+        assert_eq!(first_starting.0, 0);
+        assert_eq!(second_starting.0, 1);
+        assert_ne!(first_starting.1, second_starting.1);
+        first_start.release();
+        second_start.release();
+        assert_eq!(first_step.wait(), first_starting);
+        assert_eq!(second_step.wait(), second_starting);
+
+        drop(first);
+        assert!(matches!(first_control.check(), Err(Error::Cancelled)));
+        first_step.release();
+        assert_eq!(
+            first_drop.recv_timeout(GATE_TIMEOUT).unwrap(),
+            first_starting.1
+        );
+        let mut third = scheduler
+            .start_session(request(SchedulingClass::Standard, "third", 1))
+            .unwrap();
+        assert_eq!(third_start.wait(), first_starting);
+        third_start.release();
+        assert_eq!(third_step.wait(), first_starting);
+        third_step.release();
+        assert!(matches!(
+            third.step().unwrap(),
+            SessionStep::Token { id: 0, .. }
+        ));
+        third.finish().unwrap();
+        assert_eq!(
+            third_drop.recv_timeout(GATE_TIMEOUT).unwrap(),
+            first_starting.1
+        );
+        second_step.release();
+        assert!(matches!(
+            second.step().unwrap(),
+            SessionStep::Token { id: 1, .. }
+        ));
+        second.finish().unwrap();
+        assert_eq!(
+            second_drop.recv_timeout(GATE_TIMEOUT).unwrap(),
+            second_starting.1
+        );
+        assert_eq!(scheduler.status().metrics.waiting_for_consumer, 0);
+    }
+
+    #[test]
+    fn resolving_slot_capacity_does_not_block_other_models() {
+        let (resolver, resolver_gate) = worker_gate();
+        let engine = Arc::new(GatedSlotsEngine::default());
+        *engine.resolving.lock() = Some(resolver);
+        let scheduler = WorkloadScheduler::new(engine, SchedulerPolicyConfig::default()).unwrap();
+        let mut first = scheduler
+            .start_session(request(SchedulingClass::Standard, "first", 1))
+            .unwrap();
+        resolver_gate.wait();
+        let mut other = request(SchedulingClass::Standard, "other", 1);
+        other.model.id = "other".into();
+        let mut second = scheduler.start_session(other).unwrap();
+        let (done, completed) = mpsc::channel();
+        let handle = thread::spawn(move || done.send(second.step()).unwrap());
+        assert!(matches!(
+            completed.recv_timeout(GATE_TIMEOUT).unwrap().unwrap(),
+            SessionStep::Finished(_)
+        ));
+        resolver_gate.release();
+        handle.join().unwrap();
+        assert!(matches!(first.step().unwrap(), SessionStep::Finished(_)));
     }
 }

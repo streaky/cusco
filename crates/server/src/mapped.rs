@@ -125,6 +125,7 @@ struct MappedState {
     model_epoch: ModelEpoch,
     resident: HashMap<EvaluatedPrefixId, ResidentMapping>,
     spill_dir: Option<PathBuf>,
+    _spill_owner: Option<Arc<PoolSpillDirectory>>,
     spill_capacity: usize,
     spill_bytes: usize,
     metrics: MappedMetrics,
@@ -132,7 +133,7 @@ struct MappedState {
 
 pub struct MappedEngine {
     profile: ExecutionProfile,
-    model_path: String,
+    model_path: Arc<str>,
     context_capacity: usize,
     cache_residency: Arc<CacheResidency>,
     state: Arc<Mutex<MappedState>>,
@@ -218,19 +219,31 @@ impl MappedEngine {
         device_id: Option<&str>,
         cache_residency: Arc<CacheResidency>,
     ) -> Result<Arc<Self>, Error> {
+        let (executor, model_path) = open_executor(model_path.as_ref(), n_ctx, gpu_layers, device_id)?;
+        Self::from_executor(
+            executor, model_path, n_ctx, device_bytes, host_bytes, model_epoch, spill_dir,
+            spill_capacity, publication_interval_tokens, cache_residency, None,
+        )
+        .map(Arc::new)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_executor(
+        mut executor: Executor,
+        model_path: Arc<str>,
+        n_ctx: u32,
+        device_bytes: usize,
+        host_bytes: usize,
+        model_epoch: ModelEpoch,
+        spill_dir: Option<PathBuf>,
+        spill_capacity: usize,
+        publication_interval_tokens: usize,
+        cache_residency: Arc<CacheResidency>,
+        spill_owner: Option<Arc<PoolSpillDirectory>>,
+    ) -> Result<Self, Error> {
         if let Some(path) = &spill_dir {
             reset_spill_directory(path)?;
         }
-        let model_path = model_path
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| Error::State("model path is not UTF-8".into()))?
-            .to_owned();
-        let mut executor = match device_id {
-            Some(id) => Executor::open_on_device(&model_path, n_ctx, gpu_layers, id)
-                .map_err(|error| Error::State(format!("executor on GPU {id}: {error}")))?,
-            None => Executor::open(&model_path, n_ctx, gpu_layers).map_err(state_error)?,
-        };
         let capabilities = executor.capabilities();
         let profile =
             ExecutionProfile::from_capabilities(&capabilities, publication_interval_tokens)?;
@@ -246,7 +259,7 @@ impl MappedEngine {
         });
         physical.set_device_residency_publisher(cache_residency.publisher());
 
-        Ok(Arc::new(Self {
+        Ok(Self {
             profile,
             context_capacity: n_ctx as usize,
             model_path,
@@ -258,12 +271,13 @@ impl MappedEngine {
                 physical,
                 resident: HashMap::new(),
                 spill_dir,
+                _spill_owner: spill_owner,
                 spill_capacity,
                 spill_bytes: 0,
                 model_epoch,
                 metrics: MappedMetrics::default(),
             })),
-        }))
+        })
     }
 
     pub fn metrics(&self) -> MappedMetrics {
@@ -914,6 +928,177 @@ impl InferenceEngine for MappedEngine {
     }
 }
 
+fn open_executor(
+    path: &Path,
+    n_ctx: u32,
+    gpu_layers: i32,
+    device_id: Option<&str>,
+) -> Result<(Executor, Arc<str>), Error> {
+    let path = path.to_str()
+        .ok_or_else(|| Error::State("model path is not UTF-8".into()))?;
+    let executor = match device_id {
+        Some(id) => Executor::open_on_device(path, n_ctx, gpu_layers, id)
+            .map_err(|error| Error::State(format!("executor on GPU {id}: {error}")))?,
+        None => Executor::open(path, n_ctx, gpu_layers).map_err(state_error)?,
+    };
+    Ok((executor, Arc::from(path)))
+}
+
+struct PoolSpillDirectory(PathBuf);
+
+impl Drop for PoolSpillDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn add_slot_costs(
+    primary: OperatingPoint,
+    extra: OperatingPoint,
+    count: u32,
+) -> Option<OperatingPoint> {
+    let count = u64::from(count);
+    Some(OperatingPoint {
+        context_bytes: primary.context_bytes.checked_add(extra.context_bytes.checked_mul(count)?)?,
+        host_bytes: primary.host_bytes.checked_add(extra.host_bytes.checked_mul(count)?)?,
+        device_bytes: primary.device_bytes.checked_add(extra.device_bytes.checked_mul(count)?)?,
+        ..primary
+    })
+}
+
+/// Independent mapped contexts over the primary executor's shared weights.
+pub(crate) struct MappedPool {
+    slots: Vec<MappedEngine>,
+}
+
+impl MappedPool {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open(
+        path: &Path,
+        config: crate::ResidencyConfig,
+        epoch: ModelEpoch,
+        model_bytes: u64,
+        spill_dir: &Path,
+        device_id: Option<&str>,
+        cache_residency: Arc<CacheResidency>,
+        admit: &mut dyn FnMut(OperatingPoint) -> Result<(), Error>,
+    ) -> Result<(Arc<Self>, OperatingPoint), Error> {
+        let slots = u64::from(config.slots);
+        // These shares bound each slot's checkpoint manager, not its native
+        // context. Every executor is opened with the full configured window.
+        let device = usize::try_from(config.device_bytes / slots).map_err(state_error)?;
+        let host = usize::try_from(config.host_bytes / slots).map_err(state_error)?;
+        let spill = usize::try_from(config.context_reserve_bytes.min(
+            config.storage_bytes.saturating_sub(model_bytes) / slots,
+        )).map_err(state_error)?;
+        let (primary, model_path) = open_executor(path, config.n_ctx, config.gpu_layers, device_id)?;
+        let mut point = primary.operating_point();
+        point.model_bytes = model_bytes;
+        let fits = |point: OperatingPoint| {
+            point.device_bytes.checked_add(point.device_bytes / 20)
+                .is_some_and(|device| device <= config.device_bytes)
+                && point.host_bytes <= config.host_bytes
+        };
+        let over_budget = || Error::State(format!(
+            "mapped pool with {} execution slots exceeds residency capacity", config.slots,
+        ));
+        let extra = if config.slots > 1 {
+            primary.slot_operating_point()
+        } else {
+            point
+        };
+        let preflight = |point, remaining, admit: &mut dyn FnMut(OperatingPoint) -> Result<(), Error>| {
+            let projected = add_slot_costs(point, extra, remaining)
+                .filter(|point| fits(*point)).ok_or_else(&over_budget)?;
+            admit(projected)
+        };
+        preflight(point, config.slots - 1, admit)?;
+        let directory = spill_dir.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&directory).map_err(state_error)?;
+        let directory = Arc::new(PoolSpillDirectory(directory));
+        let build = |executor, index: u32| {
+            MappedEngine::from_executor(
+                executor,
+                Arc::clone(&model_path),
+                config.n_ctx,
+                device,
+                host,
+                epoch,
+                Some(directory.0.join(index.to_string())),
+                spill,
+                config.publication_interval_tokens,
+                Arc::clone(&cache_residency),
+                Some(Arc::clone(&directory)),
+            )
+        };
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(config.slots as usize).map_err(state_error)?;
+        slots.push(build(primary, 0)?);
+        for index in 1..config.slots {
+            // Recheck observed costs against the budget before each new
+            // allocation in case a preceding slot cost more than predicted.
+            preflight(point, config.slots - index, admit)?;
+            let executor = slots[0].state.lock().executor.new_slot().map_err(state_error)?;
+            let measured = executor.operating_point();
+            let accounted = OperatingPoint {
+                context_bytes: measured.context_bytes.max(extra.context_bytes),
+                host_bytes: measured.host_bytes.max(extra.host_bytes),
+                device_bytes: measured.device_bytes.max(extra.device_bytes),
+                ..measured
+            };
+            point = add_slot_costs(point, accounted, 1)
+                .filter(|point| fits(*point)).ok_or_else(&over_budget)?;
+            slots.push(build(executor, index)?);
+        }
+        Ok((Arc::new(Self { slots }), point))
+    }
+}
+
+impl InferenceEngine for MappedPool {
+    fn start_session(&self, request: EngineRequest) -> Result<Box<dyn ExecutionSession>, Error> {
+        self.start_session_on_slot(request, 0)
+    }
+
+    fn start_session_on_slot(
+        &self,
+        request: EngineRequest,
+        slot: usize,
+    ) -> Result<Box<dyn ExecutionSession>, Error> {
+        self.slots
+            .get(slot)
+            .ok_or_else(|| Error::State(format!("execution slot {slot} is unavailable")))?
+            .start_session(request)
+    }
+
+    fn demote_inactive(&self) -> Result<usize, Error> {
+        self.slots.iter().try_fold(0usize, |total, slot| {
+            Ok(total.saturating_add(slot.demote_inactive()?))
+        })
+    }
+
+    fn accelerator_allocations(
+        &self,
+    ) -> Result<Vec<cusco_executor::AcceleratorAllocation>, TelemetryUnavailable> {
+        let mut allocations = Vec::new();
+        for slot in &self.slots {
+            allocations.extend(slot.accelerator_allocations()?);
+        }
+        Ok(allocations)
+    }
+
+    fn context_slots(&self) -> Result<Option<ContextSlotOccupancy>, TelemetryUnavailable> {
+        let mut total = ContextSlotOccupancy::default();
+        for slot in &self.slots {
+            let Some(occupancy) = slot.context_slots()? else {
+                return Ok(None);
+            };
+            total.used = total.used.saturating_add(occupancy.used);
+            total.total = total.total.saturating_add(occupancy.total);
+        }
+        Ok(Some(total))
+    }
+}
+
 fn activate_prefix(
     state: &mut MappedState,
     context: LogicalContextId,
@@ -1243,6 +1428,100 @@ mod tests {
             epoch: 1,
             projector: None,
         }
+    }
+
+    #[test]
+    fn pool_costs_charge_weights_once_and_context_buffers_for_each_slot() {
+        let extra = OperatingPoint {
+            model_bytes: 0,
+            context_bytes: 8,
+            device_bytes: 10,
+            host_bytes: 6,
+            gpu_layers: 1,
+            model_layers: 1,
+            competent: true,
+        };
+        let primary = OperatingPoint {
+            model_bytes: 100,
+            device_bytes: 110,
+            host_bytes: 106,
+            ..extra
+        };
+        let three = add_slot_costs(primary, extra, 2).unwrap();
+        assert_eq!(three.model_bytes, 100);
+        assert_eq!(three.context_bytes, 24);
+        assert_eq!(three.device_bytes, 130);
+        assert_eq!(three.host_bytes, 118);
+        assert!(add_slot_costs(primary, OperatingPoint { host_bytes: u64::MAX, ..extra }, 1).is_none());
+    }
+
+    #[test]
+    fn mapped_pool_uses_independent_full_windows_and_spill_owners() {
+        let model = model();
+        let spill = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&spill).unwrap();
+        let config = crate::ResidencyConfig {
+            device_bytes: 1 << 24,
+            host_bytes: 1 << 24,
+            storage_bytes: 1 << 24,
+            context_reserve_bytes: 1 << 16,
+            n_ctx: 128,
+            slots: 2,
+            publication_interval_tokens: 16,
+            gpu_layers: 0,
+            require_competent: false,
+        };
+        let mut projected = None;
+        let (pool, point) = MappedPool::open(
+            &model.path, config, ModelEpoch(model.epoch), model.size_bytes, &spill, None,
+            Arc::new(CacheResidency::default()), &mut |point| {
+                projected = Some(point);
+                Ok(())
+            },
+        ).unwrap();
+        assert_eq!(point.model_bytes, model.size_bytes);
+        assert!(point.context_bytes >= projected.unwrap().context_bytes);
+        // The deterministic executor does not expose native occupancy.
+        assert_eq!(pool.context_slots().unwrap(), None);
+        let first = pool.slots[0].state.lock().spill_dir.clone().unwrap();
+        let second = pool.slots[1].state.lock().spill_dir.clone().unwrap();
+        assert_ne!(first, second);
+        assert!(first.is_dir() && second.is_dir());
+
+        // Both contexts can evaluate a prompt plus one generated token at
+        // the full window boundary, without seeing each other's publications.
+        let prompt_tokens = config.n_ctx as usize - 1;
+        let request = || test_request(&model, "a".repeat(prompt_tokens), 1, &[]);
+        let run = |mut session: Box<dyn ExecutionSession>| loop {
+            if let SessionStep::Finished(output) = session.step().unwrap() {
+                break output;
+            }
+        };
+        let first_session = pool.start_session_on_slot(request(), 0).unwrap();
+        let second_session = pool.start_session_on_slot(request(), 1).unwrap();
+        let outputs = std::thread::scope(|scope| {
+            let first = scope.spawn(move || run(first_session));
+            let second = scope.spawn(move || run(second_session));
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(outputs[0].cached_tokens, 0);
+        assert_eq!(outputs[1].cached_tokens, 0);
+        for (slot, output) in outputs.iter().enumerate() {
+            assert_eq!(output.evaluated_tokens, prompt_tokens);
+            let mut overflow = pool.start_session_on_slot(
+                test_request(&model, "a".repeat(config.n_ctx as usize), 1, &[]),
+                slot,
+            ).unwrap();
+            assert!(matches!(
+                overflow.step(),
+                Err(Error::State(message)) if message == "request exceeds model context capacity"
+            ));
+        }
+        assert_eq!(outputs[0].successor_tokens, outputs[1].successor_tokens);
+        assert!(pool.start_session_on_slot(request(), 2).is_err());
+        drop(pool);
+        assert!(!first.exists() && !second.exists());
+        fs::remove_dir(spill).unwrap();
     }
 
     #[test]

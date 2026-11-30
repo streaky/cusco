@@ -114,7 +114,10 @@ fn advise(
     let mut recommendations = Vec::new();
     let models = snapshot.models.iter().filter(|model| !model.retiring).map(|model| {
         let effective = model.device_id.as_ref().and_then(|id| {
-            inventory.iter().find(|device| &device.device_id == id).and_then(&policy)
+            let device = inventory.iter().find(|device| &device.device_id == id)?;
+            snapshot.policy.as_ref().map(|rules| rules.resolve_for_model(
+                &snapshot.config, &device.name, physical_pci_id(&device.device_id), &model.id,
+            ))
         });
         let (advice, context) = model_advice(model, &snapshot, effective.as_ref());
         if let Some(context) = context {
@@ -138,7 +141,7 @@ fn advise(
     recommendations.push(host_advice(&snapshot, host_memory));
     recommendations.push(Recommendation::new(
         "GPU context cache", "No independent VRAM cache setting",
-        "The executor allocates one active sequence per model when opened; inactive reusable mappings are serialized to host memory and can spill to storage. `execution.device_capacity` and its card overrides constrain admission and manager accounting; raising them neither allocates spare VRAM nor creates more GPU-resident cached sequences. For a longer active context, review `context_tokens` for the actual workload and benchmark after reloading. KV and compute buffers may both grow, so this snapshot cannot size a new window. For fewer checkpoint copies, review `publication_interval_tokens` and compare cache hits and spill activity; changing publication frequency does not expand GPU cache.",
+        "Each configured execution slot allocates its own active full-window context over the model's shared weights; inactive reusable mappings are serialized to host memory and can spill to storage. `execution.device_capacity` and its card overrides constrain admission and manager accounting; raising them does not create additional slots. Review `slots` for concurrency and `context_tokens` for the workload's required window, then sample again after reloading. KV and compute buffers can grow with both settings, so this snapshot cannot size a new slot count or window. For fewer checkpoint copies, review `publication_interval_tokens` and compare cache hits and spill activity.",
     ));
     SizingAdvice { models, recommendations }
 }
@@ -170,8 +173,8 @@ fn model_advice(
     };
     let device = model.device_id.as_deref().unwrap_or(if placed > 0 { "backend-selected device(s)" } else { "CPU / no explicit card" });
     let detail = format!(
-        "{assessment}; {device}; configured context {window} tokens. Admission charge at load: {} device (including allocator headroom), {} host, {} model/storage; {} accounted context state.{}",
-        size(point.device_bytes), size(point.host_bytes), size(point.model_bytes), size(point.context_bytes),
+        "{assessment}; {device}; configured context {window} tokens per slot, {} execution slot(s). Admission charge at load: {} device (including allocator headroom), {} host, {} model/storage; {} accounted context state.{}",
+        model.slots, size(point.device_bytes), size(point.host_bytes), size(point.model_bytes), size(point.context_bytes),
         if model.context_resident { "" } else { " Idle context has been demoted." },
     );
     let context = requested.filter(|layers| placed < (*layers).min(point.model_layers)).map(|_| {
@@ -197,7 +200,9 @@ fn device_advice(
     if policy.is_some_and(|p| !p.enabled) {
         return Recommendation::new(scope, "Disabled by policy", capacity);
     }
-    if policy.map_or(snapshot.config.gpu_layers, |p| p.gpu_layers) <= 0 {
+    let model_dependent_offload = snapshot.policy.as_ref().zip(policy)
+        .is_some_and(|(rules, device)| rules.has_model_offload_override(device));
+    if policy.map_or(snapshot.config.gpu_layers, |p| p.gpu_layers) <= 0 && !model_dependent_offload {
         return Recommendation::new(scope, "CPU placement", format!("{capacity} The effective layer setting does not request GPU offload."));
     }
     let ids = devices.iter().map(|d| d.device_id.as_str()).collect::<BTreeSet<_>>();
@@ -321,6 +326,7 @@ mod tests {
             id: id.into(),
             revision: "rev".into(),
             epoch: 1,
+            slots: 1,
             active_slots: 0,
             sessions: 0,
             retiring: false,
@@ -357,6 +363,7 @@ mod tests {
                 storage_bytes: 64 * GIB,
                 context_reserve_bytes: GIB,
                 n_ctx: 8192,
+                slots: 1,
                 publication_interval_tokens: 32,
                 gpu_layers: 16,
                 require_competent: false,
@@ -432,6 +439,29 @@ gpu_overrides:
             updated.resolve(&base, "Test device", Some(B)),
             old_policy.resolve(&base, "Test device", Some(B)),
         );
+    }
+
+    #[test]
+    fn sizing_reports_model_specific_slots_and_offload() {
+        let config: DaemonConfig = serde_yaml::from_str(&format!("{YAML}
+gpu_groups:
+  fleet: {{match: {{name: 'Test device'}}}}
+gpu_overrides:
+  - group: fleet
+    execution: {{gpu_layers: 0}}
+    model_overrides:
+      - match: model-a
+        execution: {{gpu_layers: 20, slots: 3}}
+")).unwrap();
+        let mut stats = snapshot(A);
+        stats.policy = config.gpu_policy();
+        stats.models[0].slots = 3;
+        let advice = advise(stats, vec![device(A, 16, 8)], None);
+        assert!(advice.models[0].detail.contains("Requested 20 GPU layers"));
+        assert!(advice.models[0].detail.contains("4096 tokens per slot, 3 execution slot(s)"));
+        assert!(advice.recommendations.iter().any(|r| {
+            r.scope.starts_with("Device") && r.assessment != "CPU placement"
+        }));
     }
 
     #[test]

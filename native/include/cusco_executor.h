@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define CUSCO_EXECUTOR_ABI_VERSION 20u
+#define CUSCO_EXECUTOR_ABI_VERSION 21u
 
 typedef struct cusco_executor cusco_executor;
 typedef struct cusco_representation cusco_representation;
@@ -82,9 +82,16 @@ cusco_status cusco_executor_open(const char *, uint32_t, int32_t, cusco_executor
  * or ambiguous ID fails; zero GPU layers explicitly excludes GPU backends. */
 cusco_status cusco_executor_open_on_device(
     const char *, uint32_t, int32_t, const char * device_id, cusco_executor ** out);
+/* Allocates a fresh full-window context over the source's model. The
+ * source must remain live and exclusively accessed during creation.
+ * The original slot carries the shared weight charge until it closes, when
+ * the charge transfers to a survivor. Distinct executors can run concurrently. */
+cusco_status cusco_executor_new_slot(const cusco_executor *, cusco_executor ** out);
 void cusco_executor_close(cusco_executor *);
 cusco_capabilities cusco_executor_capabilities(const cusco_executor *);
 cusco_operating_point cusco_executor_operating_point(const cusco_executor *);
+/* Incremental cost estimate for a new slot, based on this slot's buffers. */
+cusco_operating_point cusco_executor_slot_operating_point(const cusco_executor *);
 /* Reports currently free memory across visible accelerator devices. */
 uint64_t cusco_executor_free_accelerator_bytes(void);
 /* Device IDs use the backend's stable identifier (e.g. PCI bus ID), with the
@@ -96,6 +103,7 @@ typedef void (*cusco_accelerator_memory_visitor)(
 void cusco_executor_visit_accelerator_memory(cusco_accelerator_memory_visitor, void *);
 
 /* Visits the executor's currently allocated non-host buffers, grouped by GPU.
+ * Only the slot carrying the shared weight charge reports weights.
  * The caller must exclusively own the executor for this query. */
 typedef void (*cusco_accelerator_allocation_visitor)(
     void *, const char * device_id, uint64_t weights_bytes, uint64_t context_bytes,

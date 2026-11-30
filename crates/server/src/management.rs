@@ -491,6 +491,7 @@ gpu_overrides:
                 "policy": {
                     "matched_groups": ["parked"],
                     "enabled": false,
+                    "slots": 1,
                     "context_tokens": 1024,
                     "publication_interval_tokens": 16,
                     "gpu_layers": 42,

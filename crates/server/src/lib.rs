@@ -639,6 +639,25 @@ pub trait ExecutionSession: Send {
 pub trait InferenceEngine: Send + Sync {
     fn start_session(&self, request: EngineRequest) -> Result<Box<dyn ExecutionSession>, Error>;
 
+    /// Number of independently schedulable contexts for this canonical model epoch.
+    /// The scheduler calls this on a worker because it may require placement or loading.
+    fn execution_slots(&self, _model: &ModelRecord, control: &RequestControl) -> Result<u32, Error> {
+        control.check()?;
+        Ok(1)
+    }
+
+    /// Starts a session bound to the requested zero-based context index for its lifetime.
+    fn start_session_on_slot(
+        &self,
+        request: EngineRequest,
+        slot: usize,
+    ) -> Result<Box<dyn ExecutionSession>, Error> {
+        if slot != 0 {
+            return Err(Error::State("execution slot is out of range".into()));
+        }
+        self.start_session(request)
+    }
+
     fn generate(
         &self,
         request: EngineRequest,
