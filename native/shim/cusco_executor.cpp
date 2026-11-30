@@ -480,6 +480,11 @@ static cusco_status open_executor(
     }
     auto model_params = llama_model_default_params();
     model_params.n_gpu_layers = gpu_layers;
+    // Admission counts transformer blocks. llama.cpp counts the output layer
+    // as one additional layer for full offload; partial placement is rejected below.
+    if (resident_requested && gpu_layers > 0 && gpu_layers < std::numeric_limits<int32_t>::max()) {
+        ++model_params.n_gpu_layers;
+    }
     model_params.check_tensors = true;
     if (device_id || gpu_layers == 0 || resident_requested) {
         // The context uses the model's device list for backend initialization,
@@ -501,7 +506,7 @@ static cusco_status open_executor(
             || std::strcmp(arch, "gemma4") != 0
             || !llama_model_has_decoder(shared->model.get()) || llama_model_has_encoder(shared->model.get())
             || llama_model_is_recurrent(shared->model.get()) || llama_model_is_hybrid(shared->model.get())
-            || (gpu_layers >= 0 && gpu_layers <= llama_model_n_layer(shared->model.get()))) {
+            || (gpu_layers >= 0 && gpu_layers < llama_model_n_layer(shared->model.get()))) {
             return CUSCO_INCOMPATIBLE;
         }
     }

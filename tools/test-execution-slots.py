@@ -1,4 +1,5 @@
 """Real-model placement proof. Run after tools/host-env.sh's cusco_host_build and cusco_host_python."""
+import argparse
 import concurrent.futures
 import contextlib
 import json
@@ -7,6 +8,7 @@ from pathlib import Path
 import socket
 import subprocess
 import tempfile
+import itertools
 import threading
 import time
 import urllib.request
@@ -19,28 +21,36 @@ TOKEN = 'isolated-slot-proof'
 
 
 @contextlib.contextmanager
-def service(slots):
+def service(slots, *, pressure=False, log_path=None):
     with tempfile.TemporaryDirectory() as directory:
         data = Path(directory)
         (data / 'models').symlink_to(os.getenv('CUSCO_TEST_MODEL_DIR', ROOT / 'test-models'))
-        (data / 'user.yaml').write_text('models: []\n')
+        if pressure:
+            gguf = Path(os.environ['CUSCO_TEST_MODEL']).resolve(strict=True)
+            (data / 'user-models').symlink_to(gguf.parent)
+            (data / 'user.yaml').write_text(json.dumps({'models': [{'name': 'local-gemma', 'path': gguf.name}]}))
+        else:
+            (data / 'user.yaml').write_text('models: []\n')
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             port = listener.getsockname()[1]
         url = f'http://127.0.0.1:{port}'
         config = (ROOT / 'config/test.yaml').read_text().replace('127.0.0.1:18080', f'127.0.0.1:{port}')
+        if pressure:
+            config = config.replace('context_tokens: 4096', 'context_tokens: 1024').replace(
+                'diagnostics_enabled: false', 'diagnostics_enabled: true')
         config += f'''\ngpu_groups:
   cards: {{match: {{name: '*'}}}}
 gpu_overrides:
   - group: cards
     device_capacity: 28000 MiB
     model_overrides:
-      - match: 'hf://*gemma-4-E2B-*-Q3_K_M.*'
-        execution: {{slots: {slots}, publication_interval_tokens: 4096}}
+      - match: '{'local-gemma' if pressure else 'hf://*gemma-4-E2B-*-Q3_K_M.*'}'
+        execution: {{slots: {slots}, publication_interval_tokens: {64 if pressure else 4096}}}
 '''
         cfg = data / 'config.yaml'
         cfg.write_text(config)
-        with tempfile.TemporaryFile() as log:
+        with (log_path.open('w+b') if log_path else tempfile.TemporaryFile()) as log:
             process = subprocess.Popen([os.environ['CUSCO_SERVICE_BIN'], '--config', str(cfg)], stdout=log, stderr=log,
                                        env={**os.environ, 'CUSCO_BEARER_TOKEN': TOKEN})
             def request(path, payload=None):
@@ -56,7 +66,8 @@ gpu_overrides:
                         request('/health'); break
                     except OSError:
                         time.sleep(.1)
-                request('/cusco/v1/api/pull', {'model': MODEL, 'stream': False})
+                if not pressure:
+                    request('/cusco/v1/api/pull', {'model': MODEL, 'stream': False})
                 with OpenAI(base_url=url + '/openai/v1', api_key=TOKEN, max_retries=0, timeout=120) as client:
                     yield client, request
             finally:
@@ -91,6 +102,71 @@ def allocations(request):
     return tuple(sum(card[field] for card in cards) for field in ('model_bytes', 'context_bytes'))
 
 
+def pressure_stream(client, message, limit, gate=None):
+    if gate is not None:
+        gate.wait(timeout=30)
+    start = time.monotonic()
+    first = usage = None
+    pieces = []
+    with client.chat.completions.create(
+        model='local-gemma', messages=[{'role': 'user', 'content': message}],
+        temperature=0, max_completion_tokens=limit, stream=True, stream_options={'include_usage': True},
+    ) as events:
+        for event in events:
+            if event.usage is not None:
+                usage = event.usage
+            for choice in event.choices:
+                piece = choice.delta.content if choice.delta else None
+                if piece:
+                    if first is None:
+                        first = time.monotonic()
+                    pieces.append(piece)
+    end = time.monotonic()
+    assert first is not None and usage is not None
+    return ''.join(pieces), {'first_text_ms': round((first-start)*1000, 1),
+                             'elapsed_ms': round((end-start)*1000, 1),
+                             'prompt': usage.prompt_tokens,
+                             'cached': usage.prompt_tokens_details.cached_tokens}
+
+
+def resident_pressure():
+    if os.getenv('CUSCO_RESIDENT_KV_BRANCHES') != '1':
+        raise ValueError('set CUSCO_RESIDENT_KV_BRANCHES=1 and use the resident host build')
+    trunk = ' note' * 256
+    prompts = [trunk + (' ' + word) * 68 + f'\nList ten facts about {word}.' for word in ('Mars', 'Venus')]
+    with tempfile.TemporaryDirectory() as directory:
+        log = Path(directory) / 'server.log'
+        with service(1, pressure=True, log_path=log) as (client, _), concurrent.futures.ThreadPoolExecutor(2) as pool:
+            reference = [pressure_stream(client, p, 48)[0] for p in prompts]
+            assert reference[0] != reference[1], 'reference branches must be distinguishable'
+            for phase in ('warm', 'after_pressure'):
+                if phase == 'after_pressure':
+                    # More unrelated prompt rows than the entire single-slot pool.
+                    for word in (' ash', ' oak', ' elm', ' fir'):
+                        pressure_stream(client, word * 400 + '\nName this tree.', 2)
+                offset = log.stat().st_size
+                gate = threading.Barrier(2)
+                start = time.monotonic()
+                jobs = [pool.submit(pressure_stream, client, p, 48, gate) for p in prompts]
+                results = [job.result() for job in jobs]
+                elapsed = time.monotonic() - start
+                assert [text for text, _ in results] == reference, f'{phase}: branch output changed'
+                with log.open('rb') as stream_log:
+                    stream_log.seek(offset)
+                    ids = [json.loads(line)['execution_session_id'] for line in stream_log
+                           if line.startswith(b'{"type":"scheduler_decision"')]
+                switches = sum(1 for _ in itertools.groupby(ids))-1
+                assert len(set(ids)) == 2 and switches >= 2, f'{phase}: no measured A/B/A: {switches} switches'
+                metrics = [row for _, row in results]
+                print(json.dumps({'phase': phase, 'wall_ms': round(1000*elapsed, 1),
+                                  'session_switches': switches, 'streams': metrics}), flush=True)
+                if phase == 'warm':
+                    warm = [row['cached'] for row in metrics]
+                    assert min(warm) >= 256, 'shared prompt was not warm'
+                else:
+                    assert any(row['cached'] < before for row, before in zip(metrics, warm)), 'no observed eviction'
+
+
 def main():
     words = ('Mars', 'Venus', 'Jupiter')
     with service(1) as (client, request):
@@ -112,4 +188,9 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--resident-pressure', action='store_true')
+    if parser.parse_args().resident_pressure:
+        resident_pressure()
+    else:
+        main()

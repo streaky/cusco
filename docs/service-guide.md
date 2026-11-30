@@ -543,6 +543,13 @@ cusco_host_python
 python3 tools/test-execution-slots.py
 ```
 
+For the resident pressure proof, export `CUSCO_RESIDENT_KV_BRANCHES=1` before
+the host build, set `CUSCO_TEST_MODEL` to the local Gemma GGUF, and run
+`python3 tools/test-execution-slots.py --resident-pressure`. Two HTTP streams
+share one 1,024-row slot. The proof compares their text to serial references,
+checks scheduler decisions for actual interleaving, and repeats after unrelated
+prompts displace cached rows. First-text latency includes HTTP and scheduling.
+
 ## Known limitations
 
 - Independent slots do not currently share evaluated prefix blocks. Extra
