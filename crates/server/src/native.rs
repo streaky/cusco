@@ -54,6 +54,7 @@ mod deadline_tests {
                 size_bytes: 5,
                 block_count: 1,
                 epoch: 0,
+                projector: None,
             })
             .unwrap();
         server

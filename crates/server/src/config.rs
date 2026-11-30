@@ -203,6 +203,8 @@ pub struct VisionConfig {
     pub retention_capacity: ByteSize,
     #[serde(default)]
     pub metadata_allowlist: Vec<String>,
+    #[serde(default)]
+    pub projector_preference: Vec<String>,
 }
 
 impl Default for VisionConfig {
@@ -215,6 +217,7 @@ impl Default for VisionConfig {
             max_total_pixels: default_pixels(),
             retention_capacity: default_retention(),
             metadata_allowlist: vec![],
+            projector_preference: vec![],
         }
     }
 }
@@ -546,6 +549,21 @@ mod tests {
             serde_yaml::from_str(include_str!("../../../config/test.yaml")).unwrap();
         config.validate().unwrap();
     }
+
+    #[test]
+    fn projector_preferences_default_empty_and_keep_configured_order() {
+        assert!(VisionConfig::default().projector_preference.is_empty());
+        for yaml in ["{}", "projector_preference: []"] {
+            let vision: VisionConfig = serde_yaml::from_str(yaml).unwrap();
+            assert!(vision.projector_preference.is_empty());
+        }
+        let vision: VisionConfig = serde_yaml::from_str(
+            "projector_preference: [mmproj-z.gguf, mmproj-a.gguf]",
+        )
+        .unwrap();
+        assert_eq!(vision.projector_preference, ["mmproj-z.gguf", "mmproj-a.gguf"]);
+    }
+
     #[test]
     fn loads_round_tripped_configuration_and_rejects_bad_sizes() {
         for (text, bytes) in [

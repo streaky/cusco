@@ -1613,6 +1613,7 @@ mod tests {
             size_bytes: 20 * GIB,
             block_count: 40,
             epoch: 1,
+            projector: None,
         };
 
         let point = engine.estimate(&model).unwrap();
@@ -1644,6 +1645,7 @@ mod tests {
             size_bytes: bytes,
             block_count: 1,
             epoch,
+            projector: None,
         }
     }
 

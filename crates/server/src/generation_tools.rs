@@ -630,6 +630,7 @@ mod tests {
             size_bytes: 1,
             block_count: 1,
             epoch: 1,
+            projector: None,
         };
         let control = Arc::new(crate::RequestControl::new());
         let deadline = std::time::Instant::now() + Duration::from_secs(1);

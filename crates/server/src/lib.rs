@@ -233,6 +233,8 @@ pub struct ContextRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_tokens: Vec<i32>,
 }
+pub use cusco_model_registry::ProjectorRecord;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelRecord {
     pub id: String,
@@ -249,6 +251,8 @@ pub struct ModelRecord {
     pub block_count: u32,
     #[serde(default)]
     pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projector: Option<ProjectorRecord>,
 }
 #[derive(Clone, Debug)]
 struct RuntimeState {
@@ -1885,6 +1889,7 @@ mod tests {
             size_bytes: 5,
             block_count: 1,
             epoch: 0,
+            projector: None,
         })
         .unwrap();
         (s, d)
@@ -2191,6 +2196,7 @@ mod tests {
             size_bytes: 6,
             block_count: 1,
             epoch: 0,
+            projector: None,
         })
         .unwrap();
         s.alias_model("m", "stable".into()).unwrap();
@@ -3102,6 +3108,7 @@ mod tests {
                 size_bytes: 5,
                 block_count: 1,
                 epoch: 0,
+                projector: None,
             })
             .unwrap();
         let source = server
@@ -3150,6 +3157,7 @@ mod tests {
                 size_bytes: 5,
                 block_count: 1,
                 epoch: 0,
+                projector: None,
             })
             .unwrap();
         let source = server

@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use thiserror::Error;
+mod projector;
+
 pub const GEMMA_URI: &str = "hf://unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-Q3_K_M.gguf";
 #[derive(Debug, Error)]
 pub enum Error {
@@ -21,6 +23,14 @@ pub enum Error {
     InvalidMetadata(String),
     #[error("invalid Hub metadata: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("cannot resolve Hugging Face artifacts: {0}")]
+    Discovery(String),
+    #[error("artifact {identity} size differs: expected {expected}, got {actual}")]
+    Size {
+        identity: String,
+        expected: u64,
+        actual: u64,
+    },
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ModelRecord {
@@ -28,6 +38,17 @@ pub struct ModelRecord {
     pub path: PathBuf,
     pub sha256: String,
     pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projector: Option<ProjectorRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProjectorRecord {
+    pub identity: String,
+    pub path: PathBuf,
+    pub sha256: String,
+    pub size: u64,
+    pub reason: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +219,7 @@ pub fn register_local(
         path,
         sha256,
         size,
+        projector: None,
     })
 }
 fn cached_record(
@@ -230,6 +252,7 @@ fn cached_record(
         path: fs::canonicalize(path)?,
         sha256: stamp.sha256,
         size: stamp.size,
+        projector: None,
     }))
 }
 fn parse_hf(uri: &str) -> Result<(String, String, String), Error> {
@@ -244,16 +267,15 @@ fn parse_hf(uri: &str) -> Result<(String, String, String), Error> {
         .map_or((model_revision, "main"), |(model, revision)| {
             (model, revision)
         });
-    let simple_file = Path::new(file)
-        .components()
-        .all(|component| matches!(component, std::path::Component::Normal(_)))
-        && Path::new(file).components().count() == 1;
-    if org.is_empty()
-        || model.is_empty()
-        || revision.is_empty()
-        || revision.contains('/')
-        || file.is_empty()
-        || !simple_file
+    let repository_segment = |value: &str| {
+        !matches!(value, "" | "." | "..")
+            && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    };
+    if !repository_segment(org)
+        || !repository_segment(model)
+        || !repository_segment(revision)
+        || matches!(file, "" | "." | "..")
+        || file.contains(['/', '\\', '\0'])
     {
         return Err(Error::InvalidUri);
     }
@@ -357,60 +379,141 @@ fn download_resumable(
 }
 
 pub fn fetch_hf(uri: &str, cache: &Path, expected: Option<&str>) -> Result<ModelRecord, Error> {
-    fetch_hf_with_progress(uri, cache, expected, |_| {})
+    fetch_hf_with_progress(uri, cache, expected, &[], |_| {})
 }
 
 pub fn fetch_hf_with_progress(
     uri: &str,
     cache: &Path,
     expected: Option<&str>,
+    preferences: &[String],
     mut progress: impl FnMut(DownloadProgress),
+) -> Result<ModelRecord, Error> {
+    fetch_hf_from("https://huggingface.co", uri, cache, expected, preferences, &mut progress)
+}
+
+fn fetch_hf_from(
+    hub: &str,
+    uri: &str,
+    cache: &Path,
+    expected: Option<&str>,
+    preferences: &[String],
+    progress: &mut impl FnMut(DownloadProgress),
 ) -> Result<ModelRecord, Error> {
     let (repo, requested_revision, file) = parse_hf(uri)?;
     let revision = resolve_revision(&repo, &requested_revision, cache)?;
-    let dir = cache
-        .join("models")
-        .join(repo.replace('/', "--"))
-        .join(&revision);
+    let dir = cache.join("models").join(repo.replace('/', "--")).join(&revision);
     fs::create_dir_all(&dir)?;
-    let destination = dir.join(&file);
-    if destination.exists()
-        && cached_record(&destination, uri, expected)?.is_none()
-        && register_local(&destination, uri, expected).is_err()
-    {
-        fs::remove_file(&destination)?;
+    let source = projector::Revision { hub, repo: &repo, sha: &revision, dir: &dir };
+    let discovery = source.discover(&file, preferences)?;
+    let pinned = discovery.model.content()?;
+    if let (Some(expected), Some(pinned)) = (expected, pinned) {
+        if !expected.eq_ignore_ascii_case(&pinned.oid) {
+            return Err(Error::Digest { expected: expected.to_owned(), actual: pinned.oid.clone() });
+        }
     }
-    if !destination.exists() {
-        let url = format!("https://huggingface.co/{repo}/resolve/{revision}/{file}");
-        let tmp = destination.with_extension("partial");
-        download_resumable(&url, &tmp, &mut progress)?;
-        fs::rename(tmp, &destination)?;
-    } else {
-        let size = fs::metadata(&destination)?.len();
-        progress(DownloadProgress {
-            total: Some(size),
-            completed: size,
+    let mut model = fetch_artifact(
+        &source, &file, pinned.map(|entry| entry.oid.as_str()).or(expected),
+        discovery.model.size, progress,
+    )?;
+    if let Some((entry, reason)) = discovery.projector {
+        let pinned = entry.content()?.ok_or_else(|| {
+            Error::Discovery(format!("projector {} has no pinned SHA-256", entry.path))
+        })?;
+        // The established progress callback measures the model, not a second artifact.
+        let artifact = fetch_artifact(&source, &entry.path, Some(&pinned.oid), entry.size, &mut |_| {})
+            .map_err(|error| Error::Discovery(format!("projector {}: {error}", entry.path)))?;
+        model.projector = Some(ProjectorRecord {
+            identity: artifact.identity,
+            path: artifact.path,
+            sha256: artifact.sha256,
+            size: artifact.size,
+            reason: reason.to_owned(),
         });
     }
-    let identity = format!("hf://{repo}@{revision}/{file}");
-    if let Some(record) = cached_record(&destination, &identity, expected)? {
-        return Ok(record);
-    }
-    let record = register_local(&destination, &identity, expected)?;
-    let metadata = fs::metadata(&destination)?;
+    Ok(model)
+}
+
+fn fetch_artifact(
+    source: &projector::Revision<'_>,
+    file: &str,
+    expected: Option<&str>,
+    size: u64,
+    progress: &mut impl FnMut(DownloadProgress),
+) -> Result<ModelRecord, Error> {
+    let destination = source.dir.join(file);
+    let identity = format!("hf://{}@{}/{file}", source.repo, source.sha);
+    let validate_size = |record: &ModelRecord| {
+        if record.size == size {
+            Ok(())
+        } else {
+            Err(Error::Size { identity: identity.clone(), expected: size, actual: record.size })
+        }
+    };
+    let record = if destination.is_file() {
+        if let Some(record) = cached_record(&destination, &identity, expected)? {
+            if record.size == size {
+                progress(DownloadProgress { total: Some(size), completed: size });
+                return Ok(record);
+            }
+        }
+        let record = register_local(&destination, &identity, expected);
+        match record.and_then(|record| {
+            validate_size(&record)?;
+            Ok(record)
+        }) {
+            Ok(record) => {
+                progress(DownloadProgress { total: Some(size), completed: size });
+                Some(record)
+            }
+            Err(Error::Digest { .. } | Error::Size { .. }) => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    let record = match record {
+        Some(record) => record,
+        None => {
+            let encoded = file.split('/').map(projector::segment).collect::<Vec<_>>().join("/");
+            let url = format!("{}/{}/resolve/{}/{encoded}", source.hub, source.repo, source.sha);
+            fs::create_dir_all(destination.parent().unwrap())?;
+            let name = destination.file_name().unwrap().to_string_lossy();
+            let tmp = destination.with_file_name(format!("{name}.partial"));
+            let partial_size = fs::metadata(&tmp).ok().map(|metadata| metadata.len());
+            if partial_size.is_some_and(|partial_size| partial_size > size) {
+                fs::remove_file(&tmp)?;
+            }
+            if partial_size != Some(size) {
+                download_resumable(&url, &tmp, progress)?;
+            }
+            let verified = register_local(&tmp, &identity, expected).and_then(|record| {
+                validate_size(&record)?;
+                Ok(record)
+            });
+            let mut record = match verified {
+                Ok(record) => record,
+                Err(error @ (Error::Digest { .. } | Error::Size { .. })) => {
+                    fs::remove_file(&tmp)?;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+            fs::rename(&tmp, &destination)?;
+            record.path = fs::canonicalize(&destination)?;
+            record
+        }
+    };
     let stamp = CacheStamp {
         sha256: record.sha256.clone(),
         size: record.size,
-        modified_ns: metadata
+        modified_ns: fs::metadata(&destination)?
             .modified()?
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(std::io::Error::other)?
             .as_nanos(),
     };
-    fs::write(
-        destination.with_extension("cache.json"),
-        serde_json::to_vec(&stamp)?,
-    )?;
+    fs::write(destination.with_extension("cache.json"), serde_json::to_vec(&stamp)?)?;
     Ok(record)
 }
 #[cfg(test)]

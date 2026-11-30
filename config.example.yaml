@@ -206,6 +206,10 @@ scheduler:
   diagnostic_capacity: 4096
 
 vision:
+  # Hugging Face pulls: prefer the first available matching projector precision
+  # (for example [BF16, F16]). Omitted, empty, or unmatched lists defer to
+  # the Hub manifest's verified pairing; this is not an allowlist.
+  projector_preference: []
   # Maximum images admitted by one request.
   max_images: 8
   # Maximum combined size of encoded image payloads in one request.

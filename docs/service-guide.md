@@ -222,6 +222,15 @@ supports vision and tool use, but the current executor gate exercises tool use
 only; image projection remains unavailable until the native projector path
 lands.
 
+For Hub pulls, `vision.projector_preference` is an ordered list of projector
+precisions, not an allowlist. For example, `[BF16, F16]` prefers BF16 even
+when the Hub manifest pairs the model with F16. Omit the setting, set it to
+`[]`, or provide no matching precision to use the Hub manifest's projector.
+Cusco checks that the manifest names the selected language-model bytes and
+that the companion belongs to the pinned revision; it does not resolve a tie
+by repository listing order. Pull again after changing the preference.
+Fetching the companion records the pairing; it does not enable image inference.
+
 
 ## Run the unified API smoke report
 

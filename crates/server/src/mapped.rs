@@ -1114,6 +1114,7 @@ mod tests {
             size_bytes: 1,
             block_count: 1,
             epoch: 1,
+            projector: None,
         }
     }
 

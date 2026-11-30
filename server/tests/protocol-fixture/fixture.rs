@@ -214,6 +214,13 @@ pub fn open(config_path: &str) -> Result<(Server, DaemonConfig), String> {
             size_bytes: 27,
             block_count: 1,
             epoch: 0,
+            projector: Some(cusco_server::ProjectorRecord {
+                identity: "hf://fixture/model@fixture-r1/mmproj-fixture.gguf".into(),
+                path: settings.paths.models.join("projector.gguf"),
+                sha256: "projector-fixture-digest".into(),
+                size: 17,
+                reason: "manifest_fallback".into(),
+            }),
         })
         .map_err(|error| error.to_string())?;
 

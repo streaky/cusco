@@ -312,6 +312,7 @@ async fn pull_model(
     let _ = sender.send(PullProgress::Manifest).await;
     let progress = sender.clone();
     let cache = server.model_directory();
+    let preferences = server.vision.lock().projector_preference.clone();
     let fetched = tokio::task::spawn_blocking({
         let name = name.clone();
         move || {
@@ -319,6 +320,7 @@ async fn pull_model(
                 &name,
                 &cache,
                 expected.as_deref(),
+                &preferences,
                 |update| {
                     let _ = progress.blocking_send(PullProgress::Transfer {
                         completed: update.completed,
@@ -352,7 +354,7 @@ async fn pull_model(
         move || {
             let metadata =
                 cusco_model_registry::probe_gguf(&fetched.path).map_err(crate::state_err)?;
-            server.register_model_with(
+            server.lifecycle.register_pull(
                 |model| {
                     catalog
                         .publish_and_finish_operation(model, &operation)
@@ -368,6 +370,7 @@ async fn pull_model(
                     size_bytes: fetched.size,
                     block_count: metadata.block_count.unwrap_or(0),
                     epoch: 0,
+                    projector: fetched.projector,
                 },
             )
         }

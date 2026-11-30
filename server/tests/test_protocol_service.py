@@ -1090,6 +1090,11 @@ class ProtocolServiceTests(unittest.TestCase):
         status, _, shown = self.json_request("POST", "/cusco/v1/api/show", {"name": "m"})
         self.assertEqual(status, 200)
         self.assertEqual(shown["id"], "m")
+        projector = shown["projector"]
+        self.assertEqual(projector["identity"], "hf://fixture/model@fixture-r1/mmproj-fixture.gguf")
+        self.assertEqual(projector["sha256"], "projector-fixture-digest")
+        self.assertEqual(projector["reason"], "manifest_fallback")
+        self.assertEqual(next(model for model in tags["models"] if model["id"] == "m")["projector"], projector)
         status, _, copied = self.json_request(
             "POST", "/cusco/v1/api/copy", {"source": "m", "destination": "m-copy"}
         )
@@ -1099,6 +1104,7 @@ class ProtocolServiceTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(copied_model["id"], "m")
+        self.assertEqual(copied_model["projector"], projector)
         status, _, residency = self.json_request("GET", "/cusco/v1/api/ps")
         self.assertEqual(status, 200)
         self.assertIsInstance(residency["models"], list)

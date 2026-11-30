@@ -121,6 +121,7 @@ impl Daemon {
                     size_bytes: registered.size,
                     block_count: metadata.block_count.unwrap_or(0),
                     epoch: 0,
+                    projector: None,
                 },
             )?;
         }
