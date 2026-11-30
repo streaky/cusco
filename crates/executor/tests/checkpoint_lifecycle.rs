@@ -3,6 +3,17 @@ use cusco_executor::{
 };
 use std::path::Path;
 
+fn snapshot_executor(model: &str, window: u32) -> Executor {
+    Executor::open_with_requirements(
+        model,
+        window,
+        99,
+        None,
+        cusco_executor::SlotRequirements::Snapshots,
+    )
+    .unwrap()
+}
+
 #[test]
 #[ignore = "requires the pinned external Gemma 4 GGUF and matching projector"]
 fn vision_prefill_keeps_mapping_positions_and_rejects_stale_projectors() {
@@ -10,7 +21,7 @@ fn vision_prefill_keeps_mapping_positions_and_rejects_stale_projectors() {
     let projector = std::env::var_os("CUSCO_TEST_PROJECTOR")
         .expect("CUSCO_TEST_PROJECTOR must name its projector");
     let projector = Path::new(&projector);
-    let mut executor = Executor::open(&model, 1024, 99).unwrap();
+    let mut executor = snapshot_executor(&model, 1024);
     let root = executor.active_representation().unwrap();
     let prepared = executor.prepare_mapping_fork(&root).unwrap();
     let vision = executor.commit_mapping(prepared).unwrap();
@@ -79,7 +90,7 @@ fn vision_prefill_keeps_mapping_positions_and_rejects_stale_projectors() {
 fn displaced_host_round_trip_is_exact_and_transactional() {
     let model = std::env::var("CUSCO_TEST_MODEL")
         .expect("CUSCO_TEST_MODEL must name the pinned Gemma GGUF");
-    let mut executor = Executor::open(&model, 4096, 99).unwrap();
+    let mut executor = snapshot_executor(&model, 4096);
     let devices = accelerator_memory();
     let allocations = executor.accelerator_allocations().unwrap();
     assert_eq!(
@@ -192,7 +203,7 @@ fn explicit_device_restricts_weights_context_and_compute() {
 fn mapping_import_rejects_corruption_without_changing_active_state() {
     let model = std::env::var("CUSCO_TEST_MODEL")
         .expect("CUSCO_TEST_MODEL must name the pinned Gemma GGUF");
-    let mut executor = Executor::open(&model, 4096, 99).unwrap();
+    let mut executor = snapshot_executor(&model, 4096);
     let prefix = executor.tokenize("transactional mapping import").unwrap();
     executor.decode(&prefix).unwrap();
     let root = executor.active_representation().unwrap();

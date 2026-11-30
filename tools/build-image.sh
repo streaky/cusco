@@ -26,8 +26,8 @@ fi
 [[ -n $tag && $tag != *[[:space:]]* ]] || cusco_fail "expected one image tag, got: $tag"
 
 # Always rebuild, so the image matches the current checkout rather than paths
-# inherited from the caller. The image shares the development build, including
-# its CUDA architectures (run-host.trn default, or CUSCO_CUDA_ARCHITECTURES).
+# inherited from the caller. The launcher selects the native build, including
+# the CUDA architectures and paging defaults, and honors caller overrides.
 unset CUSCO_SERVICE_BIN CUSCO_NATIVE_LIB_DIR CUSCO_LLAMA_LIB_DIR
 cusco_host_build
 

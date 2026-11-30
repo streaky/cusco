@@ -186,7 +186,10 @@ async function build-host built-service throws throwable; entries ref list of en
     backend = setting; entries, 'CUSCO_GGML_CUDA', 'ON'
     if backend != 'ON' and backend != 'OFF'
         fail; 'CUSCO_GGML_CUDA must be ON or OFF'
-    paging = setting; entries, 'CUSCO_RESIDENT_KV_BRANCHES', '0'
+    paging-default string = '0'
+    if backend == 'ON'
+        paging-default = '1'
+    paging = setting; entries, 'CUSCO_RESIDENT_KV_BRANCHES', paging-default
     if paging != '0' and paging != '1'
         fail; 'CUSCO_RESIDENT_KV_BRANCHES must be 0 or 1'
     if paging == '1' and backend != 'ON'

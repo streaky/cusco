@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define CUSCO_EXECUTOR_ABI_VERSION 22u
+#define CUSCO_EXECUTOR_ABI_VERSION 23u
 
 typedef struct cusco_executor cusco_executor;
 typedef struct cusco_representation cusco_representation;
@@ -83,6 +83,11 @@ cusco_status cusco_executor_open(const char *, uint32_t, int32_t, cusco_executor
  * or ambiguous ID fails; zero GPU layers explicitly excludes GPU backends. */
 cusco_status cusco_executor_open_on_device(
     const char *, uint32_t, int32_t, const char * device_id, cusco_executor ** out);
+/* A null device ID uses default placement. Set require_snapshots for image
+ * prefill or portable checkpoints; forced residency then fails with CUSCO_INCOMPATIBLE. */
+cusco_status cusco_executor_open_with_requirements(
+    const char *, uint32_t, int32_t, const char * device_id, uint32_t require_snapshots,
+    cusco_executor ** out);
 /* Allocates a fresh full-window context over the source's model. The
  * source must remain live and exclusively accessed during creation.
  * The original slot carries the shared weight charge until it closes, when

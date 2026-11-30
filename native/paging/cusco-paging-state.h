@@ -28,6 +28,9 @@ struct llama_cusco_paging {
     uint32_t prefix = 0;
     uint32_t append = 0;
     bool ready = false;
+    bool validating = false;
+
+    struct unsupported_graph {};
 
     uint32_t live() const { return host_table[0]; }
     uint32_t row(uint32_t logical) const {

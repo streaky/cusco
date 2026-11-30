@@ -4,31 +4,32 @@
 #include "llama-kv-cache-iswa.h"
 
 #include <algorithm>
+#include <new>
 
-int llama_context::cusco_enable_paging(uint32_t page_rows) {
+cusco_paging_status llama_context::cusco_enable_paging(uint32_t page_rows) {
     if (cusco_paging || page_rows != llama_cusco_paging::page_rows || model.devices.size() != 1 ||
             llama_model_has_encoder(&model) || model.hparams.n_pos_per_embd() != 1 ||
             cparams.n_seq_max != 1 || !cparams.causal_attn || !cparams.flash_attn ||
             cparams.pipeline_parallel || model.hparams.f_max_alibi_bias != 0) {
-        return -1;
+        return CUSCO_PAGING_INCOMPATIBLE;
     }
     auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get());
     auto * base = iswa ? iswa->get_base() : dynamic_cast<llama_kv_cache *>(memory.get());
     auto * swa = iswa ? iswa->get_swa() : nullptr;
     if (!base) {
-        return -1;
+        return CUSCO_PAGING_INCOMPATIBLE;
     }
     const auto capacity = base->get_size();
     // CUDA attention consumes a logical mask padded to its 256-row tile.
     // Full-size SWA and full attention share the same physical row IDs.
     if (capacity == 0 || capacity > uint32_t(INT32_MAX) || capacity % 256 != 0 ||
             (swa && capacity != swa->get_size())) {
-        return -1;
+        return CUSCO_PAGING_INCOMPATIBLE;
     }
     auto path = std::make_unique<llama_cusco_paging>();
     if (!base->cusco_paging_collect(*path) || (swa && !swa->cusco_paging_collect(*path)) ||
             !path->device || path->device != model.devices[0].dev) {
-        return -1;
+        return CUSCO_PAGING_INCOMPATIBLE;
     }
     for (const auto & backend : backends) {
         if (ggml_backend_get_device(backend.get()) == path->device) {
@@ -37,7 +38,7 @@ int llama_context::cusco_enable_paging(uint32_t page_rows) {
         }
     }
     if (!path->backend) {
-        return -1;
+        return CUSCO_PAGING_BACKEND;
     }
     const auto reg = ggml_backend_dev_backend_reg(path->device);
     using supported_fn = bool (*)(ggml_backend_dev_t, uint32_t, uint32_t, uint32_t, float);
@@ -45,28 +46,35 @@ int llama_context::cusco_enable_paging(uint32_t page_rows) {
             ggml_backend_reg_get_proc_address(reg, "cusco_paging_supported"));
     if (!supported || !base->cusco_paging_supports(supported, path->device) ||
             (swa && !swa->cusco_paging_supports(supported, path->device))) {
-        return -1;
+        return CUSCO_PAGING_INCOMPATIBLE;
     }
     path->seen.resize(capacity / page_rows);
     path->segments.resize(path->seen.size());
     path->host_table.resize(size_t(capacity) + llama_cusco_paging::table_header);
     path->meta.reset(ggml_init({ggml_tensor_overhead(), nullptr, true}));
     if (!path->meta) {
-        return -1;
+        return CUSCO_PAGING_NOMEM;
     }
     path->table = ggml_new_tensor_1d(path->meta.get(), GGML_TYPE_I32, path->host_table.size());
     ggml_set_name(path->table, "cusco_kv_page_table");
     path->buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(
             path->meta.get(), ggml_backend_dev_buffer_type(path->device)));
     if (!path->buffer) {
-        return -1;
+        return CUSCO_PAGING_NOMEM;
     }
     base->cusco_paging = path.get();
     if (swa) {
         swa->cusco_paging = path.get();
     }
     cusco_paging = std::move(path);
-    return 0;
+    // The initial scheduler reservation used ordinary KV operations. Rebuild
+    // the token-generation and worst-case prompt graphs with paging attached
+    // and audit their actual operators, layout, and backend before publishing.
+    cusco_paging->validating = true;
+    sched_need_reserve = true;
+    sched_reserve();
+    cusco_paging->validating = false;
+    return CUSCO_PAGING_OK;
 }
 
 bool llama_context::cusco_schedule_paging(ggml_cgraph * gf) {
@@ -111,10 +119,14 @@ bool llama_context::cusco_schedule_paging(ggml_cgraph * gf) {
     return paged;
 }
 
-LLAMA_API int cusco_paging_init(llama_context * ctx, uint32_t page_rows) try {
-    return ctx ? ctx->cusco_enable_paging(page_rows) : -1;
+LLAMA_API cusco_paging_status cusco_paging_init(llama_context * ctx, uint32_t page_rows) try {
+    return ctx ? ctx->cusco_enable_paging(page_rows) : CUSCO_PAGING_INCOMPATIBLE;
+} catch (const llama_cusco_paging::unsupported_graph &) {
+    return CUSCO_PAGING_INCOMPATIBLE;
+} catch (const std::bad_alloc &) {
+    return CUSCO_PAGING_NOMEM;
 } catch (...) {
-    return -1;
+    return CUSCO_PAGING_BACKEND;
 }
 
 LLAMA_API uint32_t cusco_paging_page_count(llama_context * ctx) {

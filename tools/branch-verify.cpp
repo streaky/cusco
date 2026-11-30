@@ -73,8 +73,9 @@ class Run {
 public:
     Run(const Options & opts, Mode mode) : mode(mode), positions{0} {
         if (mode != Mode::stock) {
-            require(setenv("CUSCO_RESIDENT_KV_BRANCHES", mode == Mode::resident ? "1" : "0", 1) == 0,
-                    "setting resident opt-in failed");
+            const int rc = mode == Mode::resident ? unsetenv("CUSCO_RESIDENT_KV_BRANCHES")
+                                                  : setenv("CUSCO_RESIDENT_KV_BRANCHES", "0", 1);
+            require(rc == 0, "setting branch selection policy failed");
             cusco_executor * raw = nullptr;
             check(cusco_executor_open_on_device(opts.model, opts.rows, -1, opts.device, &raw), "cusco open");
             executor.reset(raw);

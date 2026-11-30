@@ -114,6 +114,7 @@ class HostLauncherPinTests(unittest.TestCase):
         self.env = dict(os.environ, CUSCO_GGML_CUDA='OFF', TERRANE_SCCACHE='0',
                         GIT_ALLOW_PROTOCOL='file', GIT_CONFIG_NOSYSTEM='1',
                         GIT_CONFIG_GLOBAL=os.devnull)
+        self.env.pop('CUSCO_RESIDENT_KV_BRANCHES', None)
         terrane = shutil.which('terrane')
         self.assertIsNotNone(terrane, 'the host launcher tests require terrane on PATH')
         self.env['TEST_REAL_TERRANE'] = str(Path(terrane).resolve())
@@ -140,7 +141,7 @@ esac
         (upstream / 'CMakeLists.txt').write_text('''cmake_minimum_required(VERSION 3.16)
 project(pin_fixture NONE)
 configure_file(pin.txt bin/pin.txt COPYONLY)
-add_custom_target(llama)
+add_custom_target(mtmd)
 ''')
         sources = self.root / 'target' / 'llama-src'
         sources.mkdir(parents=True)
@@ -158,6 +159,16 @@ add_custom_target(llama)
 project(shim_fixture NONE)
 configure_file("${LLAMA_BUILD_DIR}/bin/pin.txt" libcusco_executor.a COPYONLY)
 add_custom_target(cusco_executor)
+''')
+        paging = native / 'paging'
+        paging.mkdir()
+        (paging / 'prepare.py').write_text('''from pathlib import Path
+import shutil
+import sys
+
+source, overlay = map(Path, sys.argv[1:])
+shutil.copytree(source, overlay, ignore=shutil.ignore_patterns('.git'), dirs_exist_ok=True)
+(overlay / 'paging-prepared').touch()
 ''')
 
     def git(self, cwd, *args):
@@ -188,6 +199,47 @@ add_custom_target(cusco_executor)
         self.assertNotEqual(first[1], second[1])
         self.assertEqual((first[0] / 'pin.txt').read_text(), 'pin-a\n')
         self.assertEqual(first[1].read_text(), 'pin-a\n')
+
+    def test_paging_defaults_follow_backend_and_explicit_overrides(self):
+        self.pin.write_text('pin-a\n')
+        cases = (
+            (None, None, 'ON', '1'),
+            ('ON', '0', 'ON', '0'),
+            ('ON', '1', 'ON', '1'),
+            ('OFF', None, 'OFF', '0'),
+            ('OFF', '0', 'OFF', '0'),
+        )
+        for setting, paging, backend, expected in cases:
+            with self.subTest(backend=setting, paging=paging):
+                for key, value in (('CUSCO_GGML_CUDA', setting),
+                                   ('CUSCO_RESIDENT_KV_BRANCHES', paging)):
+                    if value is None:
+                        self.env.pop(key, None)
+                    else:
+                        self.env[key] = value
+                result = self.build()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = dict(line.split('=', 1) for line in result.stdout.splitlines())
+                native = Path(report['CUSCO_NATIVE_LIB_DIR'])
+                llama = Path(report['CUSCO_LLAMA_LIB_DIR']).parent
+                self.assertEqual(native.parent, llama.parent)
+                self.assertEqual(native.parent.parent.name, 'host-' + backend)
+                self.assertEqual(native.parent.name.endswith('-resident'), expected == '1')
+                self.assertIn(f'GGML_CUDA:UNINITIALIZED={backend}\n',
+                              (llama / 'CMakeCache.txt').read_text())
+                self.assertIn(f'CUSCO_RESIDENT_KV_BRANCHES:UNINITIALIZED={expected}\n',
+                              (native / 'CMakeCache.txt').read_text())
+                source = (native.parent / 'source' if expected == '1'
+                          else self.root / 'target' / 'llama-src' / 'pin-a')
+                self.assertIn(f'CMAKE_HOME_DIRECTORY:INTERNAL={source}\n',
+                              (llama / 'CMakeCache.txt').read_text())
+                self.assertEqual((source / 'paging-prepared').exists(), expected == '1')
+
+        self.env['CUSCO_RESIDENT_KV_BRANCHES'] = '1'
+        result = self.build()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('resident KV branches require the CUDA backend', result.stderr)
 
     def test_dirty_pinned_checkout_is_rejected_before_configuration(self):
         tag = 'pin-a'

@@ -125,6 +125,14 @@ unsafe extern "C" {
         device_id: *const c_char,
         out: *mut *mut CuscoExecutor,
     ) -> c_int;
+    pub fn cusco_executor_open_with_requirements(
+        path: *const c_char,
+        n_ctx: c_uint,
+        gpu_layers: c_int,
+        device_id: *const c_char,
+        require_snapshots: c_uint,
+        out: *mut *mut CuscoExecutor,
+    ) -> c_int;
     pub fn cusco_executor_new_slot(
         source: *const CuscoExecutor,
         out: *mut *mut CuscoExecutor,

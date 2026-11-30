@@ -10,7 +10,6 @@ use crate::{
     management::GpuPlacement,
     mapped::MappedPool,
 };
-use cusco_context_store::ModelEpoch;
 use cusco_executor::{ABI_VERSION, AcceleratorMemory, OperatingPoint};
 use cusco_physical_manager::DeviceResidencyBytes;
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -221,9 +220,8 @@ impl ModelLoader for NativeLoader {
                 .min(cusco_executor::free_accelerator_bytes());
         }
         let (engine, point) = MappedPool::open(
-            &model.path,
+            model,
             config,
-            ModelEpoch(model.epoch),
             model_bytes,
             &self.spill_dir,
             device_id,
@@ -1393,6 +1391,7 @@ mod tests {
     use super::*;
     use crate::MappedEngine;
     use crate::{DeterministicEngine, FrontierControl, RequestControl, SchedulingMetadata};
+    use cusco_context_store::ModelEpoch;
     use std::{path::PathBuf, sync::Barrier, thread};
 
     struct FixtureLoader {

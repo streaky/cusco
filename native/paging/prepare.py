@@ -87,7 +87,7 @@ def patched_files(src):
     patch('src/llama-context.h',
           ('#pragma once', '#pragma once\n\n#include "cusco-paging-state.h"'),
           ('    llama_memory_t get_memory() const;', '''    llama_memory_t get_memory() const;
-    int cusco_enable_paging(uint32_t page_rows);
+    cusco_paging_status cusco_enable_paging(uint32_t page_rows);
     llama_cusco_paging * cusco_get_paging() const { return cusco_paging.get(); }'''),
           ('    llama_memory_ptr memory;', '''    bool cusco_schedule_paging(ggml_cgraph * gf);
 
@@ -125,6 +125,9 @@ def patched_files(src):
     // initialize scheduler with the specified graph''', '''    this->n_outputs = save_n_outputs;
 
     if (cusco_paging && (!gf || !cusco_schedule_paging(gf))) {
+        if (cusco_paging->validating && gf) {
+            throw llama_cusco_paging::unsupported_graph{};
+        }
         LLAMA_LOG_ERROR("%s: reserve graph cannot use resident KV paging\\n", __func__);
         res->reset();
         return nullptr;

@@ -359,9 +359,17 @@ impl Default for SamplingConfig {
     }
 }
 
+/// Snapshot operations (including image prefill and portable checkpoints) must
+/// remain available for the lifetime of a slot if required at open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SlotRequirements {
+    Text,
+    Snapshots,
+}
+
 impl Executor {
     pub fn open(path: &str, n_ctx: u32, gpu_layers: i32) -> Result<Self, Error> {
-        Self::open_with_device(path, n_ctx, gpu_layers, None)
+        Self::open_with_requirements(path, n_ctx, gpu_layers, None, SlotRequirements::Text)
     }
 
     /// Opens with GPU backends restricted to the given inventory ID.
@@ -372,18 +380,35 @@ impl Executor {
         gpu_layers: i32,
         device_id: &str,
     ) -> Result<Self, Error> {
-        let device_id = CString::new(device_id).map_err(|_| Error::InvalidDeviceId)?;
-        Self::open_with_device(path, n_ctx, gpu_layers, Some(&device_id))
+        Self::open_with_requirements(
+            path,
+            n_ctx,
+            gpu_layers,
+            Some(device_id),
+            SlotRequirements::Text,
+        )
     }
 
-    fn open_with_device(
+    /// Selects a compatible slot without changing process-wide settings.
+    pub fn open_with_requirements(
         path: &str,
         n_ctx: u32,
         gpu_layers: i32,
-        device_id: Option<&CStr>,
+        device_id: Option<&str>,
+        requirements: SlotRequirements,
     ) -> Result<Self, Error> {
         let path = CString::new(path).map_err(|_| Error::InvalidPath)?;
-        let raw = ffi::open(&path, n_ctx, gpu_layers, device_id)?;
+        let device_id = device_id
+            .map(CString::new)
+            .transpose()
+            .map_err(|_| Error::InvalidDeviceId)?;
+        let raw = ffi::open(
+            &path,
+            n_ctx,
+            gpu_layers,
+            device_id.as_deref(),
+            requirements == SlotRequirements::Snapshots,
+        )?;
         Ok(Self {
             raw,
             lifetime: Arc::new(ExecutorLifetime { raw }),
@@ -750,21 +775,20 @@ mod ffi {
         n_ctx: u32,
         gpu_layers: i32,
         device_id: Option<&CStr>,
+        require_snapshots: bool,
     ) -> Result<NonNull<sys::CuscoExecutor>, Error> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: the path and optional device ID are NUL-terminated and out
         // points to writable storage. Native code does not retain the strings.
         status(unsafe {
-            match device_id {
-                Some(id) => sys::cusco_executor_open_on_device(
-                    path.as_ptr(),
-                    n_ctx,
-                    gpu_layers,
-                    id.as_ptr(),
-                    &mut raw,
-                ),
-                None => sys::cusco_executor_open(path.as_ptr(), n_ctx, gpu_layers, &mut raw),
-            }
+            sys::cusco_executor_open_with_requirements(
+                path.as_ptr(),
+                n_ctx,
+                gpu_layers,
+                device_id.map_or(std::ptr::null(), CStr::as_ptr),
+                u32::from(require_snapshots),
+                &mut raw,
+            )
         })?;
         NonNull::new(raw).ok_or(Error::Backend(3))
     }

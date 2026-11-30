@@ -347,12 +347,12 @@ archive's content so native-only edits trigger relinking.
 Set `CUSCO_GGML_CUDA=OFF` for an explicit CPU build without the CUDA toolkit,
 or `CUSCO_CUDA_ARCHITECTURES` to override the default `61;70` GPU architectures.
 
-**Resident KV branches (opt-in host build).** To use the page-backed text
-executor, set `CUSCO_RESIDENT_KV_BRANCHES=1` when building **and** running
-the service. Selection is by cache and attention capabilities, not model name. The
-launcher uses Python 3 to materialize a separate, pinned llama.cpp source tree
-under the build directory; it leaves the clean checkout and default libraries
-alone. Unset the variable to return to snapshots. This mode requires full GPU
+**Resident KV branches (automatic on CUDA).** With `CUSCO_RESIDENT_KV_BRANCHES`
+unset, the launcher builds paging support and the service selects it for eligible
+text models. Incompatible configurations, including models registered with an
+image projector, retain the snapshot executor. Set `0` to use snapshots even
+when paging is available, or `1` to require paging and reject incompatible
+loads. CPU builds use snapshots. Resident execution requires full GPU
 offload on one GPU and a context size divisible by 256. It targets causal text
 decoders with ordinary or mixed sliding-window KV; recurrent and hybrid state,
 vision, and spilling branches to the host or disk are not supported.

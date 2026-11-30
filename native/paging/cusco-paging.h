@@ -13,9 +13,16 @@ typedef struct cusco_page_segment {
     uint32_t start; // logical row mapped to physical offset zero in page
 } cusco_page_segment;
 
-// Opt in on a new, empty Gemma 4 context. Return 0 on success, -1 on unsupported
-// contexts or invalid arguments. This ABI is implemented by the pinned overlay.
-int cusco_paging_init(struct llama_context * ctx, uint32_t page_rows);
+typedef enum cusco_paging_status {
+    CUSCO_PAGING_OK,
+    CUSCO_PAGING_INCOMPATIBLE,
+    CUSCO_PAGING_NOMEM,
+    CUSCO_PAGING_BACKEND,
+} cusco_paging_status;
+
+// Validate and reserve paged decode graphs on a new, empty context.
+// On failure the caller must discard the context.
+cusco_paging_status cusco_paging_init(struct llama_context * ctx, uint32_t page_rows);
 uint32_t cusco_paging_page_count(struct llama_context * ctx);
 uint64_t cusco_paging_page_bytes(struct llama_context * ctx);
 

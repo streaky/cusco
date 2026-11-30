@@ -287,7 +287,7 @@ impl MappedEngine {
         cache_residency: Arc<CacheResidency>,
     ) -> Result<Arc<Self>, Error> {
         let (executor, model_path) =
-            open_executor(model_path.as_ref(), n_ctx, gpu_layers, device_id)?;
+            open_executor(model_path.as_ref(), n_ctx, gpu_layers, device_id, false)?;
         Self::from_executor(
             executor,
             model_path,
@@ -1041,15 +1041,22 @@ fn open_executor(
     n_ctx: u32,
     gpu_layers: i32,
     device_id: Option<&str>,
+    require_images: bool,
 ) -> Result<(Executor, Arc<str>), Error> {
     let path = path
         .to_str()
         .ok_or_else(|| Error::State("model path is not UTF-8".into()))?;
-    let executor = match device_id {
-        Some(id) => Executor::open_on_device(path, n_ctx, gpu_layers, id)
-            .map_err(|error| Error::State(format!("executor on GPU {id}: {error}")))?,
-        None => Executor::open(path, n_ctx, gpu_layers).map_err(state_error)?,
+    let requirements = if require_images {
+        cusco_executor::SlotRequirements::Snapshots
+    } else {
+        cusco_executor::SlotRequirements::Text
     };
+    let executor =
+        Executor::open_with_requirements(path, n_ctx, gpu_layers, device_id, requirements)
+            .map_err(|error| match device_id {
+                Some(id) => Error::State(format!("executor on GPU {id}: {error}")),
+                None => state_error(error),
+            })?;
     Ok((executor, Arc::from(path)))
 }
 
@@ -1089,9 +1096,8 @@ pub(crate) struct MappedPool {
 impl MappedPool {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
-        path: &Path,
+        model: &crate::ModelRecord,
         config: crate::ResidencyConfig,
-        epoch: ModelEpoch,
         model_bytes: u64,
         spill_dir: &Path,
         device_id: Option<&str>,
@@ -1109,8 +1115,13 @@ impl MappedPool {
                 .min(config.storage_bytes.saturating_sub(model_bytes) / slots),
         )
         .map_err(state_error)?;
-        let (primary, model_path) =
-            open_executor(path, config.n_ctx, config.gpu_layers, device_id)?;
+        let (primary, model_path) = open_executor(
+            &model.path,
+            config.n_ctx,
+            config.gpu_layers,
+            device_id,
+            model.projector.is_some(),
+        )?;
         let mut point = primary.operating_point();
         point.model_bytes = model_bytes;
         let fits = |point: OperatingPoint| {
@@ -1149,7 +1160,7 @@ impl MappedPool {
                 config.n_ctx,
                 device,
                 host,
-                epoch,
+                ModelEpoch(model.epoch),
                 Some(directory.0.join(index.to_string())),
                 spill,
                 config.publication_interval_tokens,
@@ -1622,9 +1633,8 @@ mod tests {
         };
         let mut projected = None;
         let (pool, point) = MappedPool::open(
-            &model.path,
+            &model,
             config,
-            ModelEpoch(model.epoch),
             model.size_bytes,
             &spill,
             None,
@@ -1934,7 +1944,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the resident CUDA build, opt-in and pinned external Gemma GGUF"]
+    #[ignore = "requires CUDA and the pinned external Gemma GGUF"]
     fn resident_pool_reclaims_idle_prefixes_without_changing_continuations() {
         let path =
             std::env::var("CUSCO_TEST_MODEL").expect("CUSCO_TEST_MODEL must name the Gemma GGUF");

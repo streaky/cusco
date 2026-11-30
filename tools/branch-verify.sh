@@ -8,7 +8,6 @@ fi
 [[ -f "$1" ]] || cusco_fail "GGUF file not found: $1"
 [[ ${CUSCO_GPU_DEVICE_ID:-0} != all ]] || cusco_fail "branch verification requires exactly one GPU"
 cusco_select_gpu required
-export CUSCO_RESIDENT_KV_BRANCHES=1
 cusco_host_build
 cmake --build "$CUSCO_NATIVE_LIB_DIR" --target cusco_branch_verify >&2
 exec "$CUSCO_NATIVE_LIB_DIR/cusco_branch_verify" "$@"

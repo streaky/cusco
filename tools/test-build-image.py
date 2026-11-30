@@ -45,6 +45,7 @@ class BuildImageTests(unittest.TestCase):
                      "-o", self.root / "fixture service")
         self.script(self.root / "run-host.trn", r'''[ "$#" -eq 1 ]
 [ "$1" = --build-only ]
+printf '%s\n' "${CUSCO_GGML_CUDA-unset}" "${CUSCO_RESIDENT_KV_BRANCHES-unset}" > "$HOST_BUILD_ENV"
 base=$PWD
 printf '%s\n' "CUSCO_SERVICE_BIN=$base/fixture service" \
     "CUSCO_NATIVE_LIB_DIR=$base/native build" "CUSCO_LLAMA_LIB_DIR=$base/llama build/bin"
@@ -57,6 +58,7 @@ printf '%s\n' "CUSCO_SERVICE_BIN=$base/fixture service" \
             "HOME": str(Path.home()),
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "BUILD_ARGS": str(self.outside / "build-args"),
+            "HOST_BUILD_ENV": str(self.outside / "host-build-env"),
             "REAL_DOCKER": shutil.which("docker") or "",
         }
         self.script(self.bin / "docker", r'''case "$1" in
@@ -87,6 +89,15 @@ esac
             b"build", b"-f", os.fsencode(self.root / "Dockerfile"), b"-t",
             expected_tag.encode(), os.fsencode(self.context), b"",
         ])
+        self.assertEqual(Path(self.env["HOST_BUILD_ENV"]).read_text().splitlines(), [
+            self.env.get("CUSCO_GGML_CUDA", "unset"),
+            self.env.get("CUSCO_RESIDENT_KV_BRANCHES", "unset"),
+        ])
+
+    def test_explicit_build_overrides_are_forwarded(self):
+        self.env.update(CUSCO_GGML_CUDA="OFF", CUSCO_RESIDENT_KV_BRANCHES="0")
+        tag = "local/cusco-server:overrides-fixture"
+        self.build(tag, tag)
 
     def test_stages_system_toolkit_but_not_non_system_driver_from_spaced_checkout(self):
         self.env["REAL_LDD"] = shutil.which("ldd") or ""
