@@ -2,8 +2,8 @@
 set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/host-env.sh"
 
-if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
-    cusco_fail "usage: tools/branch-verify.sh MODEL.gguf CONTEXT SNAPSHOT_BUDGET_BYTES [ROUNDS]"
+if [ "$#" -lt 3 ] || [ "$#" -gt 5 ]; then
+    cusco_fail "usage: tools/branch-verify.sh MODEL.gguf CONTEXT SNAPSHOT_BUDGET_BYTES [ROUNDS [PREFIX_TOKENS]]"
 fi
 [[ -f "$1" ]] || cusco_fail "GGUF file not found: $1"
 [[ ${CUSCO_GPU_DEVICE_ID:-0} != all ]] || cusco_fail "branch verification requires exactly one GPU"

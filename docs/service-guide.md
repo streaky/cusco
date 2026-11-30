@@ -368,6 +368,11 @@ GPU (`CUSCO_GPU_DEVICE_ID`) to compare fork correctness, resume latency, and
 warm capacity with snapshots and stock sequence sharing. The third argument
 is the **host archive** budget for the snapshot control; it is not extra GPU
 capacity for either resident mode.
+Pass the exact fork position after the round count to compare alignment:
+run with `4096 268435456 5 1024`, then `4096 268435456 5 1025` after the
+model path. The capacity check retains the source, adds a 64-token private
+tail to each child, and reports copied rows, empty rows inside allocated
+pages, and rows in wholly free pages separately.
 
 When `sccache` is on PATH, the launcher uses it for C, C++, CUDA, and Terrane's
 cacheable Rust compilations. It starts a host daemon on a Unix socket accessible
