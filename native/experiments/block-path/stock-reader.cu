@@ -1,5 +1,6 @@
 // Private b10273 stock attention on the PG500 (sm_70). Only global K/V
 // fetches use these row views; mask indices and all reductions remain logical.
+#include "block-path.h"
 #include "common.cuh"
 
 #include <algorithm>

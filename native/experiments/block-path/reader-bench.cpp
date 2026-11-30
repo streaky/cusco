@@ -1,3 +1,4 @@
+#include "block-path.h"
 #include "ggml-backend.h"
 #include "llama.h"
 
@@ -13,12 +14,8 @@
 #include <stdexcept>
 #include <vector>
 
-extern "C" void cusco_experiment_path(const unsigned *, unsigned, unsigned);
-extern "C" unsigned long long cusco_reader_calls();
-extern "C" void cusco_reader_audit(bool);
-
 namespace {
-constexpr int page = 64, chunk = 256, singles = 32, rounds = 3;
+constexpr int page = 64, chunk = 256, singles = 32;
 constexpr const char * layouts[] = {"packed", "compact-shuffled", "sparse-shuffled"};
 using Clock = std::chrono::steady_clock;
 using Pages = std::vector<unsigned>;
@@ -201,7 +198,8 @@ void measure(const char * file) {
         trial(ctx.get(), chunk, vocab, layers, unbound, "stock", -1);
         trial(ctx.get(), chunk, vocab, layers, paths[0], "packed", -1);
         Logits reference;
-        for (int round = 0; round < 4; ++round) {
+        constexpr int stock_paging_rounds = 4;
+        for (int round = 0; round < stock_paging_rounds; ++round) {
             for (int slot = 0; slot < 4; ++slot) {
                 const int mode = (slot + round) % 4;
                 const char * layout = mode ? layouts[mode-1] : "stock";
@@ -233,7 +231,8 @@ void measure(const char * file) {
         trial(ctx.get(), chunk, vocab, layers, paths[0], "packed", -1);
 
         Logits packed;
-        for (int round = 0; round < rounds; ++round) {
+        constexpr int direct_reader_rounds = 3;
+        for (int round = 0; round < direct_reader_rounds; ++round) {
             for (int slot = 0; slot < 3; ++slot) {
                 const int mode = (slot + round) % 3;
                 auto logits = trial(ctx.get(), trunk, vocab, layers, paths[mode], layouts[mode], round);

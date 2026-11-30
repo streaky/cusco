@@ -3,8 +3,8 @@
 thread_local bool audit_reader = false;
 thread_local unsigned audited = 0;
 
-void audit_attention(const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
-                     const ggml_tensor * out, cudaStream_t stream) {
+static void audit_attention(const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
+                            const ggml_tensor * out, cudaStream_t stream) {
     const int d = k->ne[0];
     const int query = reader.tokens - 1, end = reader.start + reader.tokens;
     if (end < 768) return; // Exercise the sliding lower bound as well as the causal upper bound.

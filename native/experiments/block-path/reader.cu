@@ -1,5 +1,6 @@
 // Private Gemma4 experiment: the bind and CUDA submission run on the same host
 // thread, with one device, no graph capture and a completed decode before rebind.
+#include "block-path.h"
 #include "ggml-cuda/common.cuh"
 #include <math_constants.h>
 
@@ -82,7 +83,7 @@ struct tensor_view {
     }
 };
 
-tensor_view view(const ggml_tensor * t) {
+static tensor_view view(const ggml_tensor * t) {
     return {static_cast<const char *>(t->data), t->nb[1], t->nb[2]};
 }
 
@@ -261,7 +262,7 @@ void launch(ggml_backend_cuda_context & ctx, cudaStream_t stream, const attentio
     CUDA_CHECK(cudaGetLastError());
 }
 
-bool aligned_view(const ggml_tensor * t, size_t scalar, size_t pair) {
+static bool aligned_view(const ggml_tensor * t, size_t scalar, size_t pair) {
     return t && t->data && t->ne[3] == 1 && t->nb[0] == scalar &&
            reinterpret_cast<uintptr_t>(t->data) % pair == 0 && t->nb[1] % pair == 0 && t->nb[2] % pair == 0;
 }

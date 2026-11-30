@@ -1,5 +1,6 @@
 """Generate private b10273 CUDA headers for the stock-arithmetic page reader."""
 from pathlib import Path
+import re
 
 
 def _replace(text, old, new, count=1):
@@ -48,7 +49,6 @@ def prepare_stock_reader(src: Path, work: Path) -> Path:
         if v_expr_count == 2:
             k_expr = '(const half2  *) (K + nb13*sequence + nb12*z_KV)'
             v_expr = '(const half2 *) (V + nb23*sequence + nb22*z_KV)'
-        import re
         for name in ['K', 'V']:
             text, count = re.subn(rf'const half2 +\* {name}_h2( += )', rf'const cusco_kv_rows {name}_h2\1', text)
             if count != v_expr_count:

@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import tempfile
 
+from stock_reader import prepare_stock_reader
+
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -41,6 +43,10 @@ def main():
         parser.error('requires the clean pinned llama.cpp checkout')
     build = ROOT / f'target/host-ON/{tag}-{revision}/llama'
     libs = build / 'bin'
+
+    def recipe(target):
+        return shlex.split(output('ninja', '-C', build, '-t', 'commands', '-s', target))
+
     def library_link(name, dest):
         target = (libs / name).resolve(strict=True).name
         link = recipe(f'bin/{target}')
@@ -51,9 +57,6 @@ def main():
         return link
 
     stock_obj = 'src/CMakeFiles/llama.dir/llama-kv-cache.cpp.o'
-
-    def recipe(target):
-        return shlex.split(output('ninja', '-C', build, '-t', 'commands', '-s', target))
 
     def compile_object(target, source, obj, *flags):
         cmd = recipe(target)
@@ -84,7 +87,6 @@ def main():
             cu_src = HERE / 'reader.cu'
             cuda_flags = []
             if args.stock_reader:
-                from stock_reader import prepare_stock_reader
                 generated = prepare_stock_reader(src, work)
                 cu_src = HERE / 'stock-reader.cu'
                 cuda_flags = ['-I', generated, '-I', src / 'ggml/src/ggml-cuda']
@@ -109,8 +111,13 @@ def main():
         env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join([tmp, str(libs), os.environ.get('LD_LIBRARY_PATH', '')]).rstrip(':'))
         if reader:
             env['GGML_CUDA_DISABLE_GRAPHS'] = '1'
-        subprocess.run([proof, model, *sweep], env=env, check=True)
+        try:
+            status = subprocess.run([proof, model, *sweep], env=env).returncode
+        except KeyboardInterrupt:
+            return 130
+        # subprocess represents signal exits as negative signal numbers.
+        return status if status >= 0 else 128 - status
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

@@ -1,3 +1,4 @@
+#include "block-path.h"
 #include "ggml-backend.h"
 #include "llama.h"
 
@@ -9,9 +10,9 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
-extern "C" void cusco_experiment_path(const unsigned *, unsigned, unsigned);
 namespace {
 constexpr int page = 64, chunk = 256, singles = 32;
 using Clock = std::chrono::steady_clock;
@@ -151,7 +152,10 @@ void measure(const char * file, bool sweep, bool gaps) {
 int main(int argc,char **argv) {
     const bool sweep = argc == 3 && std::strcmp(argv[2],"--page-sweep") == 0;
     const bool gaps = argc == 3 && std::strcmp(argv[2],"--gap-sweep") == 0;
-    if (argc != 2 && !sweep && !gaps) return 2;
+    if (argc != 2 && !sweep && !gaps) {
+        std::fprintf(stderr, "usage: %s MODEL.gguf [--page-sweep | --gap-sweep]\n", argv[0]);
+        return 2;
+    }
     // Keep proof validation enabled; suppress per-batch diagnostic I/O for timing.
     llama_log_set([](ggml_log_level level,const char * text,void *) { if (level >= GGML_LOG_LEVEL_WARN && level != GGML_LOG_LEVEL_CONT) std::fputs(text,stderr); },nullptr);
     try { measure(argv[1],sweep,gaps); llama_backend_free(); return 0; }

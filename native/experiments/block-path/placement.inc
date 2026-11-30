@@ -1,8 +1,6 @@
 // Included only in the experiment's private copy of llama-kv-cache.cpp.
+#include "block-path.h"
 #include "ggml-backend.h"
-#ifdef CUSCO_EXPERIMENT_PAGED_READER
-extern "C" void cusco_reader_bind(const unsigned *, unsigned, unsigned, int, int);
-#endif
 
 namespace {
 

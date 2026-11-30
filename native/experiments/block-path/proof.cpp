@@ -1,3 +1,4 @@
+#include "block-path.h"
 #include "ggml-backend.h"
 #include "llama.h"
 
@@ -10,8 +11,6 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-
-extern "C" void cusco_experiment_path(const unsigned * pages, unsigned count, unsigned page_size);
 
 namespace {
 
