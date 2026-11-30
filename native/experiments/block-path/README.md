@@ -4,7 +4,7 @@ Can Cusco tell llama.cpp **which GPU pages form a model context**, rather than r
 
 ## What is a path?
 
-A path lists GPU page IDs **in token order, not address order**. In the [branch proof](proof.cpp), A binds `[6, 2, 8]` and B binds `[6, 2, 4]`. With eight-token pages, both read tokens 0–15 from pages 6 and 2; A writes its continuation to page 8, B to page 4. Only A owns the trunk by llama.cpp sequence ID. B must see those rows through its supplied path, without replaying or copying the trunk. The proof alternates branches and compares them with independent stock decodes on the same physical layout: 48 positions × 262,144 logits matched exactly.
+A path lists GPU page IDs **in token order, not address order**. In the [branch proof](proof.cpp), A binds `[6, 2, 8]` and B binds `[6, 2, 4]`. With eight-token pages, both read tokens 0–15 from pages 6 and 2; A writes its continuation to page 8, B to page 4. Only A owns the trunk by llama.cpp sequence ID. B must see those rows through its supplied path, without replaying or copying the trunk. Each branch must agree with its independent same-layout stock reference within the proof's absolute-plus-relative tolerance and have the same top token. The observed maximum error across 48 positions × 262,144 logits was zero; this proof does not require bit equality.
 
 These are groups of addressable KV cells, **not** Cusco's `publication_interval_tokens`. That setting controls when the production executor attempts to save a sequence snapshot. Here, storage is already resident; the problem is how attention finds it. Nothing is evicted to host RAM.
 
@@ -14,12 +14,14 @@ Tesla PG500-216 (Volta, sm_70), Gemma 4 E2B IT Q3_K_M, F16 KV, pinned llama.cpp 
 
 | KV layout | 1K prefill (ms) | 1K decode (ms/token) | 4K prefill (ms) | 4K decode (ms/token) |
 |---|---:|---:|---:|---:|
-| Unmodified stock | 234.7 | 9.08 | 1,085.8 | 8.98 |
+| Stock (unbound) | 234.7 | 9.08 | 1,085.8 | 8.98 |
 | Page table, packed in order | 236.2 | 9.16 | 1,081.1 | 9.14 |
 | Pages shuffled, compact | 236.2 | 9.17 | 1,082.8 | 9.15 |
 | Pages shuffled, 4× address span | 236.4 | 9.17 | 1,084.6 | 9.16 |
 
-At 4K, scattered pages added about **0.18 ms/token** versus stock and showed no meaningful prefill penalty in this run. Don't read the slightly lower prefill medians as a speedup. The [driver](reader-bench.cpp) checks that mapped calls reached all 35 attention layers, then compares the **entire vocabulary** at the last prefill and decode positions: 32 trials, 60 bit-for-bit comparisons passed. This measures the reader, not time to resume a branch through Cusco or how many branches fit under memory pressure.
+At 4K the packed, bound path cost about **0.16 ms/token** over the unbound stock path in the same private libraries. Scattering those pages across 4× the space added only **another 0.02 ms/token**. Don't read the slightly lower prefill medians as a speedup. Bound timings include host checks absent from stock: for each ubatch, both caches walk the logical prefix and scan their full cell capacity. The scan costs the same across bound layouts, but these timings do not separate host validation from GPU page lookup.
+
+The [driver](reader-bench.cpp) checks that mapped calls reached all 35 attention layers, then compares the **entire vocabulary** at the last prefill and decode positions: 32 trials, 60 bit-for-bit comparisons passed. This measures the native path, not time to resume a branch through Cusco or how many branches fit under memory pressure.
 
 ## Why the reader matters
 
@@ -30,7 +32,7 @@ At 4K, scattered pages added about **0.18 ms/token** versus stock and showed no 
 
 ## Reproduce
 
-Run from the Cusco checkout on Linux with the CUDA toolchain (`nvcc` on `PATH`), CMake/Ninja, `patch`, Python 3, and a local Gemma GGUF. The optimized reader targets the pinned Volta/Gemma kernels, not arbitrary GPUs or model shapes. Build the CUDA host artifacts first. The [runner](run.py) uses the clean pinned llama.cpp checkout and its existing object files to relink private libraries in a temporary directory; it does not patch the vendor tree or replace the service libraries.
+Run from the Cusco checkout on Linux with a CUDA-enabled `./run-host.trn --build-only` host build, CMake/Ninja, `patch`, Python 3, and a local Gemma GGUF. The [runner](run.py) reuses the compiler recorded in the host build's Ninja recipe; it does not look up `nvcc` on `PATH`. It uses the clean pinned llama.cpp checkout and existing objects to relink private libraries in a temporary directory, without replacing the service libraries. The optimized reader targets the pinned Volta/Gemma kernels, not arbitrary GPUs or model shapes.
 
 ```sh
 export CUDA_VISIBLE_DEVICES=0
@@ -42,5 +44,21 @@ python3 "$runner" --stock-reader "$model"  # Optimized reader: stock parity and 
 ```
 
 For the comparisons that led to the optimized reader, use the same runner and model with `--benchmark` (stock sharing/replay vs. spaced pages), `--page-sweep` (same rows, different page sizes), `--gap-sweep` (one midpoint hole of varying width), or `--reader-benchmark` (first direct reader; known stock-parity failure on decode). The runner prints timing and correctness records; redirect stdout and stderr to retain a run. Raw measurement logs are local artifacts, not distributed fixtures.
+
+### Measurement provenance
+
+The quoted runs were made on 2026-11-30 while the experiments were under development. The branch proof was captured in `27f9ddd`; the later modes and final measured source were committed together in `456ff09`. In particular, the **before-cache** measurement was an intermediate working tree, not a separate commit. To repeat a row, use `python3 "$runner" MODE "$model"` with the mode below (omit `MODE` for the branch proof). The last column identifies the local run under `results/`.
+
+| Measurement | Mode | Run |
+|---|---|---|
+| Branch visibility and observed zero error | default | `block-path-dfPpY3/proof.log` |
+| Spacing, warm fork and replay | `--benchmark` | `block-cost-Dr0oBs/measure.log` |
+| Fixed physical rows, different page sizes | `--page-sweep` | `page-sweep-DVFjiS/run.log` |
+| One gap at the midpoint | `--gap-sweep` | `gap-sweep-ciyu1a/run.log` |
+| First direct reader, including failed stock parity | `--reader-benchmark` | `paged-reader-Zah6yH/run.log` |
+| Stock kernels before device-type caching | `--stock-reader` | `stock-reader-clN3jZ/run.log` |
+| Stock kernels after caching (headline table) | `--stock-reader` | `stock-device-cache-z5QpIK/run.log` |
+
+The patched reader indexes full backing allocations beyond the logical tensor view. A production integration would need an operation that exposes page-table dependencies to the scheduler; this private patch does not establish those semantics.
 
 The [block-tree design outline](../../../docs/outline.md#proposed-first-proof-bind-an-intact-path-through-a-shared-block-tree) describes the larger goal. A production allocator, branch switching through the scheduler under a fixed VRAM budget, and host spill/restore are outside this experiment.
