@@ -183,9 +183,6 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "cusco_paging_supported") == 0) {
         return (void *)cusco_paging_supported;
-    }
-    if (strcmp(name, "cusco_paging_copy_rows") == 0) {
-        return (void *)cusco_paging_copy_rows;
     }'''))
     patch('ggml/src/ggml-cpu/ggml-cpu.cpp',
           ('static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {',

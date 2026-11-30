@@ -3,6 +3,8 @@
 #include "ggml-alloc.h"
 #include "llama-kv-cache-iswa.h"
 
+#include <algorithm>
+
 int llama_context::cusco_enable_paging(uint32_t page_rows) {
     if (cusco_paging || page_rows != llama_cusco_paging::page_rows ||
             model.arch != LLM_ARCH_GEMMA4 || model.devices.size() != 1 ||
@@ -38,13 +40,12 @@ int llama_context::cusco_enable_paging(uint32_t page_rows) {
     using supported_fn = bool (*)(ggml_backend_dev_t);
     const auto supported = reinterpret_cast<supported_fn>(
             ggml_backend_reg_get_proc_address(reg, "cusco_paging_supported"));
-    path->copy_rows = reinterpret_cast<llama_cusco_paging::copy_rows_fn>(
-            ggml_backend_reg_get_proc_address(reg, "cusco_paging_copy_rows"));
-    if (!supported || !supported(path->device) || !path->copy_rows) {
+    if (!supported || !supported(path->device)) {
         return -1;
     }
     path->seen.resize(capacity / page_rows);
-    path->host_table.resize(1 + path->seen.size());
+    path->segments.resize(path->seen.size());
+    path->host_table.resize(size_t(capacity) + llama_cusco_paging::table_header);
     path->meta.reset(ggml_init({ggml_tensor_overhead(), nullptr, true}));
     if (!path->meta) {
         return -1;
@@ -78,30 +79,54 @@ LLAMA_API uint64_t cusco_paging_page_bytes(llama_context * ctx) {
     return path ? path->page_bytes : 0;
 }
 
-LLAMA_API int cusco_paging_bind(llama_context * ctx, const uint32_t * pages, uint32_t page_count,
+LLAMA_API int cusco_paging_bind(llama_context * ctx, const cusco_page_segment * segments, uint32_t page_count,
                               uint32_t prefix_rows, uint32_t append_rows) {
     auto * path = ctx ? ctx->cusco_get_paging() : nullptr;
     if (!path) {
         return -1;
     }
     path->ready = false;
-    const uint64_t live = uint64_t(prefix_rows) + append_rows;
+    const uint64_t total = uint64_t(prefix_rows) + append_rows;
     constexpr uint32_t page = llama_cusco_paging::page_rows;
-    if (!pages || append_rows == 0 || append_rows > ctx->n_ubatch() ||
-            live > ctx->n_ctx_seq() || page_count > path->seen.size() ||
-            page_count != (live + page - 1) / page) {
+    constexpr uint32_t header = llama_cusco_paging::table_header;
+    if (!segments || !page_count || append_rows == 0 || append_rows > ctx->n_ubatch() ||
+            total > ctx->n_ctx_seq() || total > path->host_table.size() - header ||
+            page_count > path->seen.size() || segments[0].start != 0) {
         return -1;
     }
+    const uint32_t live = static_cast<uint32_t>(total);
     uint32_t checked = 0;
-    while (checked < page_count && pages[checked] < path->seen.size() && !path->seen[pages[checked]]) {
-        path->seen[pages[checked++]] = 1;
+    uint32_t common = 0;
+    bool direct = false;
+    for (; checked < page_count; ++checked) {
+        const auto & segment = segments[checked];
+        const auto end = checked + 1 < page_count ? segments[checked + 1].start : live;
+        if (segment.page >= path->seen.size() || path->seen[segment.page] ||
+                end > live || end <= segment.start || end - segment.start > page) {
+            break;
+        }
+        path->seen[segment.page] = 1;
+        direct |= segment.start != checked * page;
+        if (common == checked && common < path->segment_count &&
+                segment.start == path->segments[common].start && segment.page == path->segments[common].page) {
+            ++common;
+        }
     }
     const bool valid = checked == page_count;
     while (checked) {
-        path->seen[pages[--checked]] = 0;
+        path->seen[segments[--checked].page] = 0;
     }
     if (!valid) {
         return -1;
+    }
+
+    uint32_t unchanged = 0;
+    if (direct && path->host_table[1]) {
+        // An unchanged segment can gain or lose rows at its end when the
+        // next segment starts at a different position, or the path ends.
+        const auto old_end = common < path->segment_count ? path->segments[common].start : path->live();
+        const auto new_end = common < page_count ? segments[common].start : live;
+        unchanged = std::min(old_end, new_end);
     }
 
     // Decode may return with attention and output transfers still in flight.
@@ -111,23 +136,38 @@ LLAMA_API int cusco_paging_bind(llama_context * ctx, const uint32_t * pages, uin
     path->prefix = prefix_rows;
     path->append = append_rows;
     path->host_table[0] = live;
-    std::memcpy(path->host_table.data() + 1, pages, page_count * sizeof(*pages));
-    ggml_backend_tensor_set(path->table, path->host_table.data(), 0, (size_t(page_count) + 1) * sizeof(*pages));
-    path->ready = true;
-    return 0;
-}
-
-LLAMA_API int cusco_paging_copy(llama_context * ctx, uint32_t from_page, uint32_t to_page,
-                               uint32_t live_rows, uint64_t * copied_bytes) {
-    auto * path = ctx ? ctx->cusco_get_paging() : nullptr;
-    constexpr uint32_t page = llama_cusco_paging::page_rows;
-    if (!path || !copied_bytes || from_page == to_page || from_page >= path->seen.size() ||
-            to_page >= path->seen.size() || live_rows == 0 || live_rows >= page) {
-        return -1;
+    path->host_table[1] = direct;
+    auto * entries = path->host_table.data() + header;
+    const auto upload = [&](size_t first, size_t end) {
+        ggml_backend_tensor_set(path->table, path->host_table.data() + first,
+                                first * sizeof(uint32_t), (end - first) * sizeof(uint32_t));
+    };
+    if (direct) {
+        // Start at the last matching segment: it may have grown even if
+        // its descriptor (start and page) was unchanged.
+        for (uint32_t i = common && unchanged ? common - 1 : 0; i < page_count; ++i) {
+            const auto & segment = segments[i];
+            const auto end = i + 1 < page_count ? segments[i + 1].start : live;
+            for (uint32_t row = std::max(segment.start, unchanged); row < end; ++row) {
+                entries[row] = segment.page * page + (row - segment.start);
+            }
+        }
+        if (unchanged == 0) {
+            upload(0, size_t(header) + live);
+        } else {
+            upload(0, header);
+            if (unchanged < live) {
+                upload(size_t(header) + unchanged, size_t(header) + live);
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < page_count; ++i) {
+            entries[i] = segments[i].page;
+        }
+        upload(0, size_t(header) + page_count);
     }
-    ctx->synchronize();
-    path->copy_rows(path->device, path->backing.data(), path->backing.size(),
-                    from_page * page, to_page * page, live_rows);
-    *copied_bytes = path->page_bytes / page * live_rows;
+    std::copy(segments + common, segments + page_count, path->segments.begin() + common);
+    path->segment_count = page_count;
+    path->ready = true;
     return 0;
 }

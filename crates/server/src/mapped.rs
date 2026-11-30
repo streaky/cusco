@@ -327,7 +327,7 @@ impl MappedEngine {
         let mut profile =
             ExecutionProfile::from_capabilities(&capabilities, publication_interval_tokens)?;
         if let Some(stats) = &pages {
-            // Do not force a private tail copy just to publish a checkpoint.
+            // Prefer full pages so published prefixes leave no unused tail rows.
             profile.publication_interval_tokens = publication_interval_tokens
                 .checked_next_multiple_of(stats.page_size as usize)
                 .ok_or_else(|| {

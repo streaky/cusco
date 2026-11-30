@@ -357,9 +357,11 @@ offload and a context size divisible by 256. It does not support vision or
 spilling branches to the host or disk.
 
 Each slot uses its configured KV context as a fixed pool of 64-token pages.
-Prefixes share resident pages. Appending to a shared partial page copies only
-its live rows; switching branches does not restore a sequence snapshot. The
-server rounds its publication interval **up** to a whole page in this mode.
+Children read the shared prefix in place, even when it ends partway through
+a page. The first write after a fork starts a private page at row zero if the
+tail is shared. Descendants retain the pages they read when a parent is
+released. Switching branches does not restore a sequence snapshot. The server
+rounds its publication interval **up** to a whole page in this mode.
 Under pressure it discards idle leaf checkpoints before retrying the append;
 live requests and the ancestors they need stay pinned.
 

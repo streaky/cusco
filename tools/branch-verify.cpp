@@ -193,6 +193,11 @@ public:
         return CUSCO_OK;
     }
 
+    void release_inactive(int id) {
+        require(executor && active != id, "release requires an inactive executor mapping");
+        reps.at(id).reset();
+    }
+
     void reset_branches() {
         activate(0);
         if (executor) {
@@ -262,6 +267,7 @@ std::vector<int32_t> inputs(int id, int count) {
 struct Oracle {
     Row prefix;
     std::vector<Row> continuations;
+    Row nested;
 };
 
 constexpr int prefill_batch = 256;
@@ -286,6 +292,14 @@ Oracle cold_oracle(Run & stock, const Options & opts, const std::vector<int32_t>
             oracle.continuations[2 * i + (id == B)].assign(out.data, out.data + out.size);
         }
     }
+    stock.clear_stock();
+    Output out;
+    prefill(stock, prefix, out);
+    const auto parent = inputs(A, 1);
+    const auto child = inputs(B, 2);
+    check(stock.decode(parent.data(), 1, out), "nested oracle parent");
+    for (const auto token : child) check(stock.decode(&token, 1, out), "nested oracle child");
+    oracle.nested.assign(out.data, out.data + out.size);
     stock.clear_stock();
     return oracle;
 }
@@ -366,18 +380,17 @@ void trace(Run & run, Mode mode, const Options & opts, const std::vector<int32_t
     if (mode == Mode::resident) {
         const auto done = run.stats();
         const uint64_t bytes_per_page = done.bytes_per_page;
-        const auto partial = prefix.size() % page;
-        const auto private_pages = [partial](size_t n) { return (partial + n + page - 1) / page; };
+        const auto private_pages = [](size_t n) { return (n + page - 1) / page; };
         require(bytes_per_page > 0 && bytes_per_page % page == 0
-                && done.cow_copies == (partial ? 2u : 0u) && done.cow_bytes == 2 * partial * (bytes_per_page / page)
-                && done.shared_pages == prefix.size() / page
+                && done.cow_copies == 0 && done.cow_bytes == 0
+                && done.shared_pages == forked.used_pages
                 && done.used_pages == forked.used_pages + private_pages(a.size()) + private_pages(b.size())
                 && done.peak_pages <= done.capacity_pages && done.mapped_decodes == forked.mapped_decodes + continuation.size()
                 && run.fork_bytes() == 0, "resident COW, sharing, budget or mapped decode accounting mismatch");
         std::printf("sharing mode=%s shared_pages_at_fork=%u shared_pages_after_writes=%u shared_kv_payload_bytes=%llu"
                     " page_kv_payload_bytes=%llu cow_copies=%llu cow_bytes=%llu mapped_decodes=%llu peak_pages=%u\n",
                     name(mode), forked.shared_pages, done.shared_pages,
-                    static_cast<unsigned long long>(done.shared_pages * bytes_per_page),
+                    static_cast<unsigned long long>(prefix.size() * (bytes_per_page / page)),
                     static_cast<unsigned long long>(bytes_per_page), static_cast<unsigned long long>(done.cow_copies),
                     static_cast<unsigned long long>(done.cow_bytes), static_cast<unsigned long long>(done.mapped_decodes),
                     done.peak_pages);
@@ -394,6 +407,32 @@ void trace(Run & run, Mode mode, const Options & opts, const std::vector<int32_t
     if (mode != Mode::stock) {
         require(max_abs <= 0.10 && max_rms <= 0.01, "Cusco branch logits diverged from fresh-prefill oracle");
     }
+}
+
+void nested_release(Run & run, const Options & opts, const Row & expected) {
+    run.reset_branches();
+    Output out;
+    const auto parent = inputs(A, 1);
+    const auto child = inputs(B, 2);
+    check(run.fork(0, A), "fork parent");
+    run.activate(A);
+    check(run.decode(parent.data(), 1, out), "append partial parent");
+    check(run.fork(A, B), "fork nested child");
+    run.activate(B);
+    check(run.decode(child.data(), 1, out), "append nested child");
+    run.release_inactive(A);
+    // Exercise reclamation and a different mapping before resuming the child.
+    run.activate(0);
+    check(run.fork(0, 3), "fork sibling");
+    run.activate(3);
+    const auto sibling = inputs(3, 1);
+    check(run.decode(sibling.data(), 1, out), "write sibling");
+    run.activate(B);
+    check(run.decode(&child[1], 1, out), "resume nested child after parent release");
+    run.verify_position(opts.prefix() + 3);
+    require(out.size == expected.size() && std::equal(expected.begin(), expected.end(), out.data),
+            "nested child logits changed after releasing its parent");
+    std::printf("nested_release prefix_tokens=%d compared_logits=%zu exact=1\n", opts.prefix(), out.size);
 }
 
 void capacity(Run & run, Mode mode, const Options & opts) {
@@ -437,15 +476,14 @@ void capacity(Run & run, Mode mode, const Options & opts) {
                 name(mode), opts.rows, opts.prefix(), tail, id - 1, limit);
     if (mode == Mode::resident) {
         const auto stats = run.stats();
-        const unsigned partial = opts.prefix() % page;
         const unsigned trunk_pages = (opts.prefix() + page - 1) / page;
-        const unsigned branch_pages = (partial + tail + page - 1) / page;
+        const unsigned branch_pages = (tail + page - 1) / page;
         const uint64_t occupied_rows = opts.prefix() + uint64_t(id - 1) * tail;
         const uint64_t copied_rows = (stats.cow_bytes - cow_before) / (stats.bytes_per_page / page);
         require(stats.peak_pages <= stats.capacity_pages
                 && stats.used_pages == trunk_pages + branch_pages * unsigned(id - 1)
                 && stats.capacity_pages - stats.used_pages < branch_pages
-                && copied_rows == uint64_t(id - 1) * partial,
+                && copied_rows == 0,
                 "resident warm branch count does not match the exhausted physical pool");
         std::printf(" capacity_pages=%u used_pages_at_stop=%u peak_pages=%u private_pages_per_branch=%u",
                     stats.capacity_pages, stats.used_pages, stats.peak_pages, branch_pages);
@@ -478,6 +516,7 @@ void verify(const Options & opts) {
             passed = false;
             continue;
         }
+        if (mode == Mode::resident) nested_release(run, opts, oracle.nested);
         capacity(run, mode, opts);
     }
     require(passed, "one or more independent branch traces failed");

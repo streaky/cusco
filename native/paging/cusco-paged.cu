@@ -17,7 +17,8 @@ struct cusco_page_map {
         // Masked padding has no physical reservation. Read a valid row so the
         // stock multiply and softmax never consume unallocated or stale values.
         logical = logical < table[0] ? logical : 0;
-        return (table[1 + (logical >> 6)] << 6) | (logical & 63u);
+        const auto * entries = table + 2;
+        return table[1] ? entries[logical] : (entries[logical >> 6] << 6) | (logical & 63u);
     }
 };
 
@@ -98,7 +99,7 @@ void cusco_paged_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
     GGML_ASSERT(k->ne[0] == d && v->ne[0] == d && k->ne[1] == v->ne[1]);
     GGML_ASSERT(mask && mask->ne[0] <= k->ne[1] && mask->ne[1] == q->ne[1]);
-    GGML_ASSERT(table && table->type == GGML_TYPE_I32 && table->ne[0] == 1 + k->ne[1] / 64);
+    GGML_ASSERT(table && table->type == GGML_TYPE_I32 && table->ne[0] == 2 + k->ne[1]);
     GGML_ASSERT(q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1);
 
     switch (ggml_cuda_get_best_fattn_kernel(ctx.device, dst)) {
