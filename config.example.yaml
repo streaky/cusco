@@ -114,6 +114,8 @@ execution:
 # Within one allow list any pattern suffices; across rules every allow list
 # must match. An omitted allow list adds no restriction; an empty one denies
 # all models. A deny match or enabled: false cannot be reversed by later rules.
+# CUDA cards below compute capability 6.1 (sm_61), or whose capability
+# cannot be determined, are disabled even with no GPU rules configured.
 # Each card's device_capacity is independent and may exceed the base value;
 # it is clamped to the card's physical memory. Host and storage capacity stay
 # daemon-wide. A policy requires a visible GPU even for a gpu_layers: 0

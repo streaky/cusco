@@ -1,7 +1,20 @@
 use crate::config::{ByteSize, ConfigError};
 use crate::{DaemonConfig, ResidencyConfig};
+use cusco_executor::AcceleratorMemory;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
+
+// Hard CUDA placement floor, applied before operator rules. An operator can
+// disable additional GPUs but cannot enable a CUDA device below this floor.
+pub(crate) const MIN_CUDA_COMPUTE_CAPABILITY: (u32, u32) = (6, 1);
+
+// The inventory reserves None for non-CUDA backends; a failed CUDA query
+// reports (0, 0), which must fail the floor too.
+pub(crate) fn supports_gpu_placement(device: &AcceleratorMemory) -> bool {
+    device
+        .cuda_compute_capability
+        .is_none_or(|capability| capability >= MIN_CUDA_COMPUTE_CAPABILITY)
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -11,6 +11,7 @@ target_include_directories(cusco_executor PUBLIC include PRIVATE
     "${LLAMA_SOURCE_DIR}/include" "${LLAMA_SOURCE_DIR}/src" "${LLAMA_SOURCE_DIR}/ggml/include"
     "${LLAMA_SOURCE_DIR}/tools/mtmd")
 target_link_libraries(cusco_executor PUBLIC "${LLAMA_LIBRARY}" "${MTMD_LIBRARY}")
+target_link_libraries(cusco_executor PRIVATE ${CMAKE_DL_LIBS})
 if(CUSCO_RESIDENT_KV_BRANCHES)
     target_compile_definitions(cusco_executor PRIVATE CUSCO_RESIDENT_KV_BRANCHES=1)
     find_library(GGML_LIBRARY ggml PATHS "${LLAMA_BUILD_DIR}/bin" REQUIRED NO_DEFAULT_PATH)

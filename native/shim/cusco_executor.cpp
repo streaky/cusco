@@ -12,6 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -33,6 +36,79 @@ static bool is_gpu(ggml_backend_dev_t device) {
 
 static const char * stable_device_id(const ggml_backend_dev_props & props) {
     return props.device_id && *props.device_id ? props.device_id : props.name;
+}
+
+struct accelerator_capability {
+    bool cuda = false;
+    uint32_t major = 0;
+    uint32_t minor = 0;
+};
+
+static accelerator_capability cuda_capability(ggml_backend_dev_t device, const char * pci_id) {
+    const auto registry = ggml_backend_dev_backend_reg(device);
+    if (!registry || strcmp(ggml_backend_reg_name(registry), "CUDA") != 0) {
+        return {};
+    }
+    accelerator_capability capability{true, 0, 0};
+#if defined(__linux__)
+    // The pinned CUDA backend exposes its physical PCI identity, but no SM query.
+    // Load the driver only for CUDA devices; CPU builds need no CUDA headers or libraries.
+    struct cuda_driver {
+        using init_fn = int (*)(unsigned int);
+        using device_by_pci_fn = int (*)(int *, const char *);
+        using attribute_fn = int (*)(int *, int, int);
+
+        void * library = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        device_by_pci_fn device_by_pci = nullptr;
+        attribute_fn attribute = nullptr;
+
+        cuda_driver() {
+            if (!library) {
+                return;
+            }
+            const auto init = reinterpret_cast<init_fn>(dlsym(library, "cuInit"));
+            if (init && init(0) == 0) {
+                device_by_pci = reinterpret_cast<device_by_pci_fn>(
+                    dlsym(library, "cuDeviceGetByPCIBusId"));
+                attribute = reinterpret_cast<attribute_fn>(dlsym(library, "cuDeviceGetAttribute"));
+            }
+        }
+    };
+    if (!pci_id || !*pci_id) {
+        return capability;
+    }
+    static const cuda_driver driver;
+    if (!driver.device_by_pci || !driver.attribute) {
+        return capability;
+    }
+    // b10273 appends "-v<N>" to the physical PCI ID for split virtual devices.
+    char physical_pci_id[32];
+    if (const char * suffix = strrchr(pci_id, '-');
+        suffix && suffix[1] == 'v' && suffix[2] &&
+        suffix[2 + strspn(suffix + 2, "0123456789")] == '\0') {
+        const auto length = static_cast<size_t>(suffix - pci_id);
+        if (length == 0 || length >= sizeof(physical_pci_id)) {
+            return capability;
+        }
+        memcpy(physical_pci_id, pci_id, length);
+        physical_pci_id[length] = '\0';
+        pci_id = physical_pci_id;
+    }
+    // CUDA Driver API CUdevice_attribute values.
+    constexpr int compute_capability_major = 75;
+    constexpr int compute_capability_minor = 76;
+    int cuda_device = 0, major = 0, minor = 0;
+    if (driver.device_by_pci(&cuda_device, pci_id) == 0 &&
+        driver.attribute(&major, compute_capability_major, cuda_device) == 0 &&
+        driver.attribute(&minor, compute_capability_minor, cuda_device) == 0 &&
+        major > 0 && minor >= 0) {
+        capability.major = static_cast<uint32_t>(major);
+        capability.minor = static_cast<uint32_t>(minor);
+    }
+#else
+    (void)pci_id;
+#endif
+    return capability;
 }
 
 static ggml_backend_dev_t find_accelerator(const char * id) {
@@ -262,7 +338,9 @@ void cusco_executor_visit_accelerator_memory(
         ggml_backend_dev_props props{};
         ggml_backend_dev_get_props(device, &props);
         const char * name = props.description && *props.description ? props.description : props.name;
-        visit(data, stable_device_id(props), name, props.memory_total, props.memory_free);
+        const auto capability = cuda_capability(device, props.device_id);
+        visit(data, stable_device_id(props), name, props.memory_total, props.memory_free,
+              capability.cuda, capability.major, capability.minor);
     }
 }
 

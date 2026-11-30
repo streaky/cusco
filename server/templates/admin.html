@@ -196,9 +196,13 @@
         card.append(heading);
         if (placement?.status !== 'effective') {
           const summary = document.createElement('p');
-          summary.textContent = placement?.status === 'backend_automatic'
-            ? 'Backend automatic (no GPU placement policy configured).'
-            : 'GPU placement policy is unavailable.';
+          if (placement?.status === 'backend_automatic') {
+            summary.textContent = 'Backend automatic (no GPU placement policy configured).';
+          } else if (placement?.status === 'compatibility_filtered') {
+            summary.textContent = 'Eligible for automatic placement. Unsupported GPUs are excluded.';
+          } else {
+            summary.textContent = 'GPU placement policy is unavailable.';
+          }
           card.append(summary);
           return;
         }

@@ -52,6 +52,8 @@ pub struct AcceleratorMemory {
     pub name: String,
     pub total_bytes: u64,
     pub free_bytes: u64,
+    /// CUDA SM major/minor; `None` for other backends and `(0, 0)` if unavailable.
+    pub cuda_compute_capability: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +74,9 @@ pub fn accelerator_memory() -> Vec<AcceleratorMemory> {
         name: *const c_char,
         total_bytes: u64,
         free_bytes: u64,
+        is_cuda: u32,
+        cuda_major: u32,
+        cuda_minor: u32,
     ) {
         // SAFETY: the synchronous native visitor receives our exclusive vector
         // pointer and supplies NUL-terminated strings valid for this call.
@@ -81,6 +86,7 @@ pub fn accelerator_memory() -> Vec<AcceleratorMemory> {
                 name: CStr::from_ptr(name).to_string_lossy().into_owned(),
                 total_bytes,
                 free_bytes,
+                cuda_compute_capability: (is_cuda != 0).then_some((cuda_major, cuda_minor)),
             });
         }
     }

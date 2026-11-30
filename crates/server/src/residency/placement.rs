@@ -3,7 +3,10 @@
 //! remain daemon-wide.
 
 use super::{ResidencyConfig, ResidencyState, ResidentEngine, ResidentModel, spill_fits};
-use crate::{Error, ModelRecord, RequestControl, ResolvedGpuPolicy, gpu_policy::GpuPolicy};
+use crate::{
+    Error, ModelRecord, RequestControl, ResolvedGpuPolicy,
+    gpu_policy::{GpuPolicy, supports_gpu_placement},
+};
 use cusco_executor::{AcceleratorMemory, OperatingPoint};
 use std::{
     cmp::Reverse,
@@ -246,6 +249,7 @@ fn eligible_devices<'a>(
     }
     let mut eligible = inventory
         .iter()
+        .filter(|device| supports_gpu_placement(device))
         .filter_map(|device| {
             let effective = policy.resolve_for_model(
                 base,

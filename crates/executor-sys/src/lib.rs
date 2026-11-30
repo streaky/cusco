@@ -107,7 +107,7 @@ pub const CONTEXT_LIMIT: i32 = 8;
 pub const RESIDENT_POOL_FULL: i32 = 9;
 
 pub type AcceleratorMemoryVisitor =
-    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u64, u64);
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u64, u64, u32, u32, u32);
 pub type AcceleratorAllocationVisitor =
     unsafe extern "C" fn(*mut c_void, *const c_char, u64, u64, u64);
 

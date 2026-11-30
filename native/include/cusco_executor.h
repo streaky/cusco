@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define CUSCO_EXECUTOR_ABI_VERSION 21u
+#define CUSCO_EXECUTOR_ABI_VERSION 22u
 
 typedef struct cusco_executor cusco_executor;
 typedef struct cusco_representation cusco_representation;
@@ -98,9 +98,11 @@ uint64_t cusco_executor_free_accelerator_bytes(void);
 /* Device IDs use the backend's stable identifier (e.g. PCI bus ID), with the
  * backend device name as fallback. Counters are reported as-is: zero total can
  * indicate an unavailable reading, and iGPUs can report shared system memory.
+ * is_cuda is 0 for other backends; CUDA devices with no reading report 0.0.
  * Visitors run synchronously; strings are borrowed for the call only. */
 typedef void (*cusco_accelerator_memory_visitor)(
-    void *, const char * device_id, const char * name, uint64_t total_bytes, uint64_t free_bytes);
+    void *, const char * device_id, const char * name, uint64_t total_bytes, uint64_t free_bytes,
+    uint32_t is_cuda, uint32_t cuda_major, uint32_t cuda_minor);
 void cusco_executor_visit_accelerator_memory(cusco_accelerator_memory_visitor, void *);
 
 /* Visits the executor's currently allocated non-host buffers, grouped by GPU.

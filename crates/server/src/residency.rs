@@ -6,7 +6,7 @@ use crate::{
     catalog::{
         MEASURED_EXECUTION_PROFILE_SCHEMA_MAJOR, MeasuredExecutionProfile, MeasurementSource,
     },
-    gpu_policy::GpuPolicy,
+    gpu_policy::{GpuPolicy, supports_gpu_placement},
     management::GpuPlacement,
     mapped::MappedPool,
 };
@@ -552,11 +552,52 @@ impl ResidentEngine {
         bytes.min(u128::from(u64::MAX)) as u64
     }
 
-    fn estimate(&self, model: &ModelRecord) -> Result<OperatingPoint, Error> {
-        let mut effective_config = self.config;
-        if let Some(free_bytes) = self.loader.free_accelerator_bytes() {
-            effective_config.device_bytes = effective_config.device_bytes.min(free_bytes);
+    fn automatic_config(&self) -> (ResidencyConfig, Option<String>) {
+        let mut config = self.config;
+        if config.gpu_layers != 0 {
+            let inventory = self.loader.accelerator_memory();
+            if inventory
+                .iter()
+                .any(|device| !supports_gpu_placement(device))
+            {
+                // Unrestricted backend placement could select the excluded
+                // CUDA device. Bind one eligible device instead, and do not
+                // estimate offload against the other devices' memory.
+                let selected = inventory
+                    .into_iter()
+                    .filter(|device| {
+                        supports_gpu_placement(device)
+                            && device.total_bytes > 0
+                            && !device.device_id.is_empty()
+                    })
+                    .max_by(|a, b| {
+                        a.free_bytes
+                            .min(a.total_bytes)
+                            .cmp(&b.free_bytes.min(b.total_bytes))
+                            .then_with(|| b.device_id.cmp(&a.device_id))
+                    });
+                if let Some(device) = selected {
+                    config.device_bytes = config
+                        .device_bytes
+                        .min(device.free_bytes.min(device.total_bytes));
+                    return (config, Some(device.device_id));
+                }
+                config.gpu_layers = 0;
+                config.device_bytes = 0;
+                return (config, None);
+            }
         }
+        if let Some(free_bytes) = self.loader.free_accelerator_bytes() {
+            config.device_bytes = config.device_bytes.min(free_bytes);
+        }
+        (config, None)
+    }
+
+    fn estimate(
+        &self,
+        model: &ModelRecord,
+        effective_config: ResidencyConfig,
+    ) -> Result<OperatingPoint, Error> {
         if let Some(profile) = self.cached_profile(model)?
             && profile.device_bytes <= effective_config.device_bytes
         {
@@ -731,7 +772,9 @@ impl ResidentEngine {
             LoadStart::Reuse(entry) => return Ok(entry),
             LoadStart::Pending(pending) => pending,
         };
-        let estimate = self.estimate(model)?;
+        let (effective_config, device_id) = self.automatic_config();
+        let estimate = self.estimate(model, effective_config)?;
+        let device_id = device_id.filter(|_| estimate.gpu_layers != 0);
         let charge = Self::charged_point(self.config, Self::with_headroom(estimate));
         let exhausted = || Error::State("residency capacity is exhausted".into());
         if !Self::fits_with(self.config, charge, std::iter::empty()) {
@@ -813,6 +856,11 @@ impl ResidentEngine {
             );
             pending.reservation = Some(id);
             ResidencyConfig {
+                device_bytes: if device_id.is_some() {
+                    room.device_bytes.min(effective_config.device_bytes)
+                } else {
+                    room.device_bytes
+                },
                 gpu_layers: estimate.gpu_layers,
                 ..room
             }
@@ -832,7 +880,7 @@ impl ResidentEngine {
         };
         let (engine, native) = self
             .loader
-            .load(model, selected_config, None, &mut admit)
+            .load(model, selected_config, device_id.as_deref(), &mut admit)
             .inspect_err(|_| {
                 self.state.lock().metrics.load_failures += 1;
             })?;
@@ -1206,6 +1254,11 @@ impl InferenceEngine for ResidentEngine {
     }
 
     fn gpu_placement(&self, device: &AcceleratorMemory) -> GpuPlacement {
+        if !supports_gpu_placement(device) {
+            let mut disabled = GpuPolicy::default().resolve(&self.config, &device.name, None);
+            disabled.enabled = false;
+            return GpuPlacement::Effective(disabled);
+        }
         let Some(policy) = &self.policy else {
             return GpuPlacement::BackendAutomatic;
         };
@@ -1744,7 +1797,9 @@ mod tests {
             projector: None,
         };
 
-        let point = engine.estimate(&model).unwrap();
+        let point = engine
+            .estimate(&model, engine.automatic_config().0)
+            .unwrap();
 
         assert_eq!(point.gpu_layers, 1);
         assert!(point.device_bytes <= 5 * GIB);
@@ -1857,6 +1912,105 @@ mod tests {
             name: name.into(),
             total_bytes: 1000,
             free_bytes,
+            cuda_compute_capability: None,
+        }
+    }
+
+    struct DefaultCudaLoader {
+        inventory: Vec<AcceleratorMemory>,
+        loads: Mutex<Vec<(Option<String>, ResidencyConfig)>>,
+    }
+
+    impl ModelLoader for DefaultCudaLoader {
+        fn load(
+            &self,
+            model: &ModelRecord,
+            config: ResidencyConfig,
+            device_id: Option<&str>,
+            admit: AdmitLoad<'_>,
+        ) -> Result<(Arc<dyn InferenceEngine>, OperatingPoint), Error> {
+            self.loads
+                .lock()
+                .push((device_id.map(str::to_owned), config));
+            let mut measured = point(model.size_bytes);
+            if config.gpu_layers == 0 {
+                measured.device_bytes = 0;
+                measured.gpu_layers = 0;
+                measured.competent = false;
+            }
+            admit(measured)?;
+            Ok((Arc::new(DeterministicEngine), measured))
+        }
+
+        fn accelerator_memory(&self) -> Vec<AcceleratorMemory> {
+            self.inventory.clone()
+        }
+
+        fn free_accelerator_bytes(&self) -> Option<u64> {
+            Some(1_000)
+        }
+    }
+
+    fn cuda_device(id: &str, capability: (u32, u32), free_bytes: u64) -> AcceleratorMemory {
+        AcceleratorMemory {
+            cuda_compute_capability: Some(capability),
+            ..policy_device(id, "CUDA", free_bytes)
+        }
+    }
+
+    #[test]
+    fn default_cuda_placement_never_routes_offload_to_unsupported_devices() {
+        let old = cuda_device("old", (6, 0), 1_000);
+        let unknown = cuda_device("unknown", (0, 0), 999);
+        let boundary = cuda_device("boundary", (6, 1), 300);
+        let modern = cuda_device("modern", (8, 0), 200);
+        for (inventory, layers, expected) in [
+            (
+                vec![
+                    old.clone(),
+                    unknown.clone(),
+                    boundary.clone(),
+                    modern.clone(),
+                ],
+                1,
+                (Some("boundary"), 1, 300),
+            ),
+            (
+                vec![old.clone(), modern.clone()],
+                1,
+                (Some("modern"), 1, 200),
+            ),
+            (
+                vec![old.clone(), policy_device("other", "Non-CUDA", 250)],
+                1,
+                (Some("other"), 1, 250),
+            ),
+            (vec![old.clone(), unknown], 1, (None, 0, 1_000)),
+            (vec![boundary, modern.clone()], 1, (None, 1, 1_000)),
+            (vec![old.clone()], 0, (None, 0, 1_000)),
+            (vec![old.clone(), modern], -1, (None, 0, 1_000)),
+            (vec![old], -1, (None, 0, 1_000)),
+        ] {
+            let loader = Arc::new(DefaultCudaLoader {
+                inventory,
+                loads: Mutex::new(Vec::new()),
+            });
+            let engine = ResidentEngine::with_loader(
+                ResidencyConfig {
+                    gpu_layers: layers,
+                    require_competent: false,
+                    ..config(1_000)
+                },
+                loader.clone(),
+            );
+            engine.load(&model("model", "r", 1, 100), None).unwrap();
+            let loads = loader.loads.lock();
+            assert_eq!(loads.len(), 1);
+            let (device, config) = &loads[0];
+            assert_eq!(
+                (device.as_deref(), config.gpu_layers, config.device_bytes),
+                expected
+            );
         }
     }
 
@@ -1902,6 +2056,36 @@ gpu_overrides:
             .iter_mut()
             .find(|rule| rule.group == group)
             .unwrap()
+    }
+
+    #[test]
+    fn configured_cuda_placement_cannot_enable_a_card_below_the_floor() {
+        const PREFERRED: &str = "0000:01:00.0";
+        const ALTERNATE: &str = "0000:02:00.0";
+        let old = AcceleratorMemory {
+            cuda_compute_capability: Some((6, 0)),
+            ..policy_device(PREFERRED, "preferred", 1_000)
+        };
+        let boundary = AcceleratorMemory {
+            cuda_compute_capability: Some((6, 1)),
+            ..policy_device(ALTERNATE, "Tesla PG500-B", 150)
+        };
+        let loader = Arc::new(PolicyLoader::default());
+        *loader.devices.lock() = vec![old.clone()];
+        let mut engine = policy_engine(loader.clone());
+        policy_override(&mut engine, "preferred").enabled = Some(true);
+        let record = model("gemma-floor", "no-mapping", 1, 100);
+
+        assert!(matches!(
+            engine.gpu_placement(&old),
+            GpuPlacement::Effective(policy) if !policy.enabled && policy.matched_groups.is_empty()
+        ));
+        assert!(engine.load(&record, None).is_err());
+        assert!(loader.loads.lock().is_empty());
+
+        *loader.devices.lock() = vec![old, boundary];
+        engine.load(&record, None).unwrap();
+        assert_eq!(loader.loads.lock()[0].0, ALTERNATE);
     }
 
     #[test]

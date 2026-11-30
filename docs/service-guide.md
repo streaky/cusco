@@ -521,6 +521,13 @@ requests three full 32,768-token windows on the same placement. Budget for
 all three contexts and their working memory; Cusco does not divide one window
 by three. `server.active_requests` still limits admission across the daemon.
 
+Cusco requires compute capability **6.1 (`sm_61`) or later** for CUDA
+placement. Older CUDA cards and cards whose CUDA capability cannot be read
+remain visible in the inventory but are disabled, even without operator
+rules. `enabled: true` cannot override this floor. Meeting it makes a card
+eligible for placement; it is not a claim that every model or kernel has
+been verified on that architecture.
+
 Use `gpu_overrides[].execution` for card defaults and
 `gpu_overrides[].model_overrides` to tune particular canonical model IDs on
 the matching card. Model rules change only the execution fields they set;

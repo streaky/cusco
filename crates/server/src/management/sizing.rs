@@ -5,7 +5,7 @@ mod host;
 
 use crate::{
     InferenceEngine, ResidencyConfig, ResidentModelStatus, ResolvedGpuPolicy, TelemetryUnavailable,
-    gpu_policy::{GpuPolicy, parse_pci_id},
+    gpu_policy::{GpuPolicy, MIN_CUDA_COMPUTE_CAPABILITY, parse_pci_id, supports_gpu_placement},
     residency::physical_pci_id,
 };
 use cusco_executor::{AcceleratorAllocation, AcceleratorMemory};
@@ -117,6 +117,10 @@ fn advise(
     inventory: Vec<AcceleratorMemory>,
     host_memory: Option<host::HostMemory>,
 ) -> SizingAdvice {
+    let compatibility_filtered = snapshot.policy.is_none()
+        && inventory
+            .iter()
+            .any(|device| !supports_gpu_placement(device));
     let mut cards = BTreeMap::<_, Vec<_>>::new();
     for device in &inventory {
         cards
@@ -148,6 +152,9 @@ fn advise(
         .map(|model| {
             let effective = model.device_id.as_ref().and_then(|id| {
                 let device = inventory.iter().find(|device| &device.device_id == id)?;
+                if !supports_gpu_placement(device) {
+                    return None;
+                }
                 snapshot.policy.as_ref().map(|rules| {
                     rules.resolve_for_model(
                         &snapshot.config,
@@ -176,6 +183,15 @@ fn advise(
     }
     for (&card, devices) in &cards {
         let first = devices[0];
+        if devices.iter().any(|device| !supports_gpu_placement(device)) {
+            let (major, minor) = MIN_CUDA_COMPUTE_CAPABILITY;
+            recommendations.push(Recommendation::new(
+                format!("Device · {} ({card})", first.name),
+                "Unsupported CUDA architecture",
+                format!("CUDA placement requires compute capability {major}.{minor} or newer. Operator overrides cannot enable this card."),
+            ));
+            continue;
+        }
         let effective = policy(first);
         let consistent = devices.iter().all(|device| policy(device) == effective)
             && parse_pci_id(card).is_none_or(|identity| physical_ids[&identity] == 1);
@@ -184,6 +200,7 @@ fn advise(
             devices,
             effective.as_ref(),
             consistent,
+            compatibility_filtered,
             cards.len(),
             &snapshot,
         ));
@@ -283,6 +300,7 @@ fn device_advice(
     devices: &[&AcceleratorMemory],
     policy: Option<&ResolvedGpuPolicy>,
     consistent: bool,
+    compatibility_filtered: bool,
     card_count: usize,
     snapshot: &SizingSnapshot,
 ) -> Recommendation {
@@ -310,6 +328,15 @@ fn device_advice(
             scope,
             "CPU placement",
             format!("{capacity} The effective layer setting does not request GPU offload."),
+        );
+    }
+    if compatibility_filtered {
+        return Recommendation::new(
+            scope,
+            "Compatibility-filtered placement",
+            format!(
+                "{capacity} Default placement binds one eligible device and retains an aggregate admission budget. No global capacity change is suggested from this card."
+            ),
         );
     }
     let ids = devices
@@ -584,6 +611,7 @@ mod tests {
             name: "Test device".into(),
             total_bytes: total_gib * GIB,
             free_bytes: free_gib * GIB,
+            cuda_compute_capability: None,
         }
     }
 
@@ -628,6 +656,36 @@ version: 1
 paths: {database: db, models: models, spill: spill, user_models: local, user_config: user.yaml}
 execution: { device_capacity: 8 GiB, host_capacity: 8 GiB, storage_capacity: 64 GiB, context_reserve: 1 GiB }
 ";
+
+    #[test]
+    fn sizing_keeps_unsupported_cuda_cards_visible_without_suggesting_capacity() {
+        let advice = advise(
+            snapshot(B),
+            vec![
+                AcceleratorMemory {
+                    cuda_compute_capability: Some((6, 0)),
+                    ..device(A, 16, 10)
+                },
+                AcceleratorMemory {
+                    cuda_compute_capability: Some((6, 1)),
+                    ..device(B, 16, 10)
+                },
+            ],
+            None,
+        );
+        for (id, assessment) in [
+            (A, "Unsupported CUDA architecture"),
+            (B, "Compatibility-filtered placement"),
+        ] {
+            let card = advice
+                .recommendations
+                .iter()
+                .find(|r| r.scope.ends_with(&format!("({id})")))
+                .unwrap();
+            assert_eq!(card.assessment, assessment);
+            assert!(card.yaml.is_none());
+        }
+    }
 
     #[test]
     fn virtual_shares_count_once_and_policy_snippet_preserves_existing_rules() {
