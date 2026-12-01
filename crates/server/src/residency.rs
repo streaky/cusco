@@ -296,6 +296,7 @@ struct ResidentModel {
     engine: Arc<dyn InferenceEngine>,
     point: OperatingPoint,
     placement: Option<Placement>,
+    gpu_bound: bool,
     slots: u32,
     spill_capacity: u64,
     active: AtomicUsize,
@@ -574,6 +575,24 @@ impl ResidentEngine {
         let numerator = u128::from(model_bytes) * u128::from(gpu_layers);
         let bytes = numerator.div_ceil(u128::from(model_layers));
         bytes.min(u128::from(u64::MAX)) as u64
+    }
+
+    fn unbound_projector_can_use_gpu(&self, model_id: &str, inventory: &[AcceleratorMemory]) -> bool {
+        // Check the sole visible GPU, not the sole eligible device after filtering:
+        // mtmd cannot target a device when the model has no binding.
+        let [device] = inventory else {
+            return false;
+        };
+        match &self.policy {
+            Some(policy) => {
+                placement::resolve_eligible_gpu(policy, &self.config, device, model_id).is_some()
+            }
+            None => {
+                supports_gpu_placement(device)
+                    && device.total_bytes > 0
+                    && !device.device_id.is_empty()
+            }
+        }
     }
 
     fn automatic_config(&self) -> (ResidencyConfig, Option<String>) {
@@ -1089,6 +1108,7 @@ impl ResidentEngine {
             point,
             None,
             selected_config,
+            device_id.is_some(),
         ))
     }
 
@@ -1100,6 +1120,7 @@ impl ResidentEngine {
         point: OperatingPoint,
         placement: Option<Placement>,
         config: ResidencyConfig,
+        gpu_bound: bool,
     ) -> Arc<ResidentModel> {
         state.clock = state.clock.wrapping_add(1);
         let last_used = state.clock;
@@ -1108,6 +1129,7 @@ impl ResidentEngine {
             engine,
             point,
             placement,
+            gpu_bound,
             slots: config.slots,
             spill_capacity: Self::pool_spill_capacity(config),
             active: AtomicUsize::new(0),
@@ -1536,7 +1558,7 @@ impl InferenceEngine for ResidentEngine {
 
     fn start_session_on_slot(
         &self,
-        request: EngineRequest,
+        mut request: EngineRequest,
         slot: usize,
     ) -> Result<Box<dyn ExecutionSession>, Error> {
         let entry = loop {
@@ -1550,6 +1572,14 @@ impl InferenceEngine for ResidentEngine {
                 break entry;
             }
         };
+        // Configured placement always binds a device already admitted by policy,
+        // even at zero text layers; native selection must honor that binding.
+        if request.projector_use_gpu && !entry.gpu_bound {
+            request.projector_use_gpu = self.unbound_projector_can_use_gpu(
+                &request.model.id,
+                &self.loader.accelerator_memory(),
+            );
+        }
         let started = entry.engine.start_session_on_slot(request, slot);
         match started {
             Ok(inner) => {
@@ -2148,6 +2178,7 @@ mod tests {
     struct DefaultCudaLoader {
         inventory: Vec<AcceleratorMemory>,
         loads: Mutex<Vec<(Option<String>, ResidencyConfig)>>,
+        engine: Arc<dyn InferenceEngine>,
     }
 
     impl ModelLoader for DefaultCudaLoader {
@@ -2168,7 +2199,7 @@ mod tests {
                 measured.competent = false;
             }
             admit(measured)?;
-            Ok((Arc::new(DeterministicEngine), measured))
+            Ok((self.engine.clone(), measured))
         }
 
         fn accelerator_memory(&self) -> Vec<AcceleratorMemory> {
@@ -2223,6 +2254,7 @@ mod tests {
             let loader = Arc::new(DefaultCudaLoader {
                 inventory,
                 loads: Mutex::new(Vec::new()),
+                engine: Arc::new(DeterministicEngine),
             });
             let engine = ResidentEngine::with_loader(
                 ResidencyConfig {
@@ -2241,6 +2273,68 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn cpu_text_projection_requires_one_supported_visible_gpu() {
+        struct RecordingEngine(Mutex<Vec<bool>>);
+
+        impl InferenceEngine for RecordingEngine {
+            fn start_session(
+                &self,
+                request: EngineRequest,
+            ) -> Result<Box<dyn ExecutionSession>, Error> {
+                self.0.lock().push(request.projector_use_gpu);
+                DeterministicEngine.start_session(request)
+            }
+        }
+
+        let old = cuda_device("old", (6, 0), 1_000);
+        let boundary = cuda_device("boundary", (6, 1), 1_000);
+        for (inventory, prefers_gpu, expected) in [
+            (vec![], true, false),
+            (vec![old.clone()], true, false),
+            (vec![cuda_device("unknown", (0, 0), 1_000)], true, false),
+            (vec![boundary.clone(), old], true, false),
+            (vec![boundary.clone()], false, false),
+            (vec![boundary], true, true),
+        ] {
+            let recorder = Arc::new(RecordingEngine(Mutex::new(Vec::new())));
+            let loader = Arc::new(DefaultCudaLoader {
+                inventory,
+                loads: Mutex::new(Vec::new()),
+                engine: recorder.clone(),
+            });
+            let engine = ResidentEngine::with_loader(
+                ResidencyConfig {
+                    gpu_layers: 0,
+                    require_competent: false,
+                    ..config(1_000)
+                },
+                loader,
+            );
+            let record = model("vision-model", "r", 1, 100);
+            let mut request = test_request(&record, "test", 1, Arc::new(RequestControl::new()));
+            request.projector_use_gpu = prefers_gpu;
+            engine.start_session_on_slot(request, 0).unwrap();
+            assert_eq!(recorder.0.lock().as_slice(), &[expected]);
+        }
+    }
+
+    #[test]
+    fn unbound_projector_honors_configured_gpu_policy() {
+        let engine = policy_engine(Arc::new(PolicyLoader::default()));
+        let device = |id, name| AcceleratorMemory {
+            cuda_compute_capability: Some((6, 1)),
+            ..policy_device(id, name, 1_000)
+        };
+        let disabled = device("0000:00:00.0", "disabled");
+        assert!(!engine.unbound_projector_can_use_gpu("gemma-vision", &[disabled]));
+        let preferred = device("0000:01:00.0", "preferred");
+        assert!(
+            !engine.unbound_projector_can_use_gpu("denied-model", std::slice::from_ref(&preferred))
+        );
+        assert!(engine.unbound_projector_can_use_gpu("gemma-vision", &[preferred]));
     }
 
     fn policy_engine(loader: Arc<PolicyLoader>) -> Arc<ResidentEngine> {

@@ -1355,6 +1355,13 @@ static bool projector_can_use_gpu(ggml_backend_dev_t selected) {
             return false;
         }
     }
+    ggml_backend_dev_props props{};
+    ggml_backend_dev_get_props(selected, &props);
+    const auto capability = cuda_capability(selected, props.device_id);
+    if (capability.cuda &&
+        (capability.major < 6 || (capability.major == 6 && capability.minor < 1))) {
+        return false;
+    }
     if (const char * name = std::getenv("MTMD_BACKEND_DEVICE")) {
         if (ggml_backend_dev_by_name(name) != selected) {
             return false;

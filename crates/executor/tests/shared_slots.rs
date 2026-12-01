@@ -74,7 +74,8 @@ fn shared_slots_fill_independent_windows(device: Option<&str>) {
         assert!(buffers.gpu.compute > 0);
         // The pinned backend keeps input weights on CPU even at full offload.
         assert!(buffers.non_gpu.model > 0);
-        assert!(!primary_point.competent);
+        assert_eq!(buffers.non_gpu.context, 0);
+        assert!(primary_point.competent);
     }
     let incremental = primary.slot_operating_point();
     let mut slot = primary.new_slot().unwrap();

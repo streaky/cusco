@@ -18,7 +18,7 @@ if(CUSCO_RESIDENT_KV_BRANCHES)
     find_library(GGML_BASE_LIBRARY ggml-base PATHS "${LLAMA_BUILD_DIR}/bin" REQUIRED NO_DEFAULT_PATH)
     add_executable(cusco_branch_verify EXCLUDE_FROM_ALL ../tools/branch-verify.cpp)
     target_include_directories(cusco_branch_verify PRIVATE
-        "${LLAMA_SOURCE_DIR}/include" "${LLAMA_SOURCE_DIR}/ggml/include")
+        "${LLAMA_SOURCE_DIR}/include" "${LLAMA_SOURCE_DIR}/src" "${LLAMA_SOURCE_DIR}/ggml/include")
     target_link_libraries(cusco_branch_verify PRIVATE cusco_executor "${GGML_LIBRARY}" "${GGML_BASE_LIBRARY}")
 endif()
 install(TARGETS cusco_executor ARCHIVE DESTINATION lib)

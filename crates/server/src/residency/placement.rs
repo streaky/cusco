@@ -332,6 +332,24 @@ struct EligibleDevice<'a> {
     shares: u64,
 }
 
+pub(super) fn resolve_eligible_gpu(
+    policy: &GpuPolicy,
+    base: &ResidencyConfig,
+    device: &AcceleratorMemory,
+    model_id: &str,
+) -> Option<ResolvedGpuPolicy> {
+    if !supports_gpu_placement(device) || device.total_bytes == 0 || device.device_id.is_empty() {
+        return None;
+    }
+    let effective = policy.resolve_for_model(
+        base,
+        &device.name,
+        physical_pci_id(&device.device_id),
+        model_id,
+    );
+    (effective.enabled && effective.allows_model(model_id)).then_some(effective)
+}
+
 fn eligible_devices<'a>(
     policy: &GpuPolicy,
     base: &ResidencyConfig,
@@ -347,24 +365,15 @@ fn eligible_devices<'a>(
     }
     let mut eligible = inventory
         .iter()
-        .filter(|device| supports_gpu_placement(device))
         .filter_map(|device| {
-            let effective = policy.resolve_for_model(
-                base,
-                &device.name,
-                physical_pci_id(&device.device_id),
-                model_id,
-            );
-            (effective.enabled
-                && effective.allows_model(model_id)
-                && slots.is_none_or(|slots| slots <= effective.slots)
-                && device.total_bytes > 0
-                && !device.device_id.is_empty())
-            .then(|| EligibleDevice {
-                device,
-                effective,
-                shares: shares[card_of(&device.device_id)],
-            })
+            let effective = resolve_eligible_gpu(policy, base, device, model_id)?;
+            slots
+                .is_none_or(|slots| slots <= effective.slots)
+                .then(|| EligibleDevice {
+                    device,
+                    effective,
+                    shares: shares[card_of(&device.device_id)],
+                })
         })
         .collect::<Vec<_>>();
     // An explicit zero-layer card is used only when no card offers offload.
@@ -665,6 +674,7 @@ impl ResidentEngine {
                         reclaimable_device_bytes: native.device_bytes,
                     }),
                     selected_config,
+                    true,
                 ))
             }
             Err(error) => {

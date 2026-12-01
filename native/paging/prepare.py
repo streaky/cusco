@@ -100,6 +100,13 @@ def patched_files(src):
     llama_memory_ptr memory;
     std::unique_ptr<llama_cusco_paging> cusco_paging;'''))
     patch('src/llama-context.cpp',
+          ('    if (model.hparams.no_alloc) {\n        for (size_t i = 0; i < backends.size(); ++i) {',
+           '''    if (cusco_paging && cusco_paging->buffer) {
+        auto * buffer = cusco_paging->buffer.get();
+        ret[ggml_backend_buffer_get_type(buffer)].context += ggml_backend_buffer_get_size(buffer);
+    }
+    if (model.hparams.no_alloc) {
+        for (size_t i = 0; i < backends.size(); ++i) {'''),
           ('int llama_context::decode(const llama_batch & batch_inp) {', '''int llama_context::decode(const llama_batch & batch_inp) {
     if (auto * path = cusco_paging.get()) {
         const bool ready = path->ready;

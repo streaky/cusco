@@ -1,5 +1,6 @@
 #include "cusco_executor.h"
 #include "ggml-backend.h"
+#include "llama-context.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -135,6 +136,32 @@ public:
         cp.n_seq_max = 1;
         cp.swa_full = true;
         cp.kv_unified = true;
+        if (opts.automatic == Mode::resident) {
+            auto resident_params = cp;
+            resident_params.offload_kqv = true;
+            resident_params.type_k = resident_params.type_v = GGML_TYPE_F16;
+            resident_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            std::unique_ptr<llama_context, decltype(&llama_free)> resident(
+                    llama_init_from_model(model.get(), resident_params), llama_free);
+            require(bool(resident), "resident accounting context open failed");
+            const auto before = llama_get_memory_breakdown(resident.get());
+            require(cusco_paging_init(resident.get(), page) == CUSCO_PAGING_OK,
+                    "enabling paging for memory accounting failed");
+            const auto * path = resident->cusco_get_paging();
+            require(path && path->buffer, "resident page table buffer missing");
+            auto * buffer = path->buffer.get();
+            const auto type = ggml_backend_buffer_get_type(buffer);
+            const auto bytes = ggml_backend_buffer_get_size(buffer);
+            const auto baseline = before.find(type);
+            const auto baseline_bytes = baseline != before.end() ? baseline->second.context : 0;
+            const auto after = llama_get_memory_breakdown(resident.get());
+            const auto entry = after.find(type);
+            require(bytes > 0 && ggml_backend_buft_get_device(type) == selected &&
+                    !ggml_backend_buft_is_host(type) && entry != after.end() &&
+                    entry->second.context == baseline_bytes + bytes,
+                    "GPU context breakdown must increase by the resident page table buffer size");
+            std::printf("resident_page_table context_bytes_added=%zu\n", bytes);
+        }
         ctx.reset(llama_init_from_model(model.get(), cp));
         require(bool(ctx) && llama_n_ctx(ctx.get()) == unsigned(opts.rows), "stock context budget mismatch");
         vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
