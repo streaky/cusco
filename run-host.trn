@@ -251,6 +251,7 @@ async function build-host built-service throws throwable; entries ref list of en
     if backend == 'ON'
         # The supported local architectures; release builds override the list.
         configure.append; '-DCMAKE_CUDA_ARCHITECTURES=' + (setting; entries, 'CUSCO_CUDA_ARCHITECTURES', '61;70')
+    # Reconfigure after preparing the overlay: upstream globs CUDA sources.
     await command; 'cmake', move configure, settings
     await command; 'cmake', (list; '--build', llama, '--target', 'mtmd'), settings
     await command; 'cmake', (list; '-S', 'native', '-B', shim, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', c-launcher, cxx-launcher, '-DLLAMA_SOURCE_DIR=' + source, '-DLLAMA_BUILD_DIR=' + llama, '-DCUSCO_RESIDENT_KV_BRANCHES=' + paging), settings

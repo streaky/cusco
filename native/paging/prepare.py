@@ -16,6 +16,12 @@ from paged_cuda import before, generate, replace
 PIN = 'a6aa6f5450eaad18b3c86631b5c3fff330f5a46e'  # b10273
 HERE = Path(__file__).resolve().parent
 CUDA = 'ggml/src/ggml-cuda'
+# These prefixes in the two output directories belong to the overlay, including
+# outputs from older runs that predate pruning.
+GENERATED_PREFIXES = {
+    'src': ('cusco-paging-', 'cusco-paging.'),
+    CUDA: ('cusco-paged-', 'cusco-paged.', 'cusco-paging-', 'cusco-fattn-'),
+}
 
 
 def graph_cpp(text):
@@ -261,6 +267,30 @@ def put(root, name, data, mode):
         Path(temp).unlink(missing_ok=True)
 
 
+def generated_path(name):
+    directory, _, leaf = name.rpartition('/')
+    return leaf.startswith(GENERATED_PREFIXES.get(directory, ()))
+
+
+def prune_generated(root, current):
+    stale = []
+    for directory in GENERATED_PREFIXES:
+        parent = root / directory
+        if parent.resolve() != parent:
+            raise ValueError(f'refusing a symlink in the overlay: {parent}')
+        if not parent.exists():
+            continue
+        for dest in parent.iterdir():
+            name = dest.relative_to(root).as_posix()
+            if name in current or not generated_path(name):
+                continue
+            if not stat.S_ISREG(dest.lstat().st_mode):
+                raise ValueError(f'refusing a nonregular stale overlay path: {dest}')
+            stale.append(dest)
+    for dest in stale:
+        dest.unlink()
+
+
 def prepare(source, overlay):
     source = source.resolve(strict=True)
     if overlay.is_symlink():
@@ -277,17 +307,22 @@ def prepare(source, overlay):
         raise ValueError('requires the clean b10273 llama.cpp checkout')
     files = patched_files(source)
     entries = git('ls-tree', '-rz', PIN).split(b'\0')[:-1]
+    tracked = set()
     for entry in entries:
         meta, raw_name = entry.split(b'\t', 1)
         git_mode, kind, _ = meta.split()
         name = os.fsdecode(raw_name)
         if kind != b'blob' or git_mode not in (b'100644', b'100755'):
             raise ValueError(f'unexpected nonregular tracked path in b10273: {name}')
+        tracked.add(name)
         text = files.pop(name, None)
         data = (source / name).read_bytes() if text is None else text.encode()
         put(overlay, name, data, 0o755 if git_mode == b'100755' else 0o644)
     for name, text in files.items():
+        if not generated_path(name):
+            raise ValueError(f'generated file outside the overlay namespace: {name}')
         put(overlay, name, text.encode(), 0o644)
+    prune_generated(overlay, tracked | files.keys())
 
 
 if __name__ == '__main__':

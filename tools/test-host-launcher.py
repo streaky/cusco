@@ -118,6 +118,7 @@ class HostLauncherPinTests(unittest.TestCase):
         terrane = shutil.which('terrane')
         self.assertIsNotNone(terrane, 'the host launcher tests require terrane on PATH')
         self.env['TEST_REAL_TERRANE'] = str(Path(terrane).resolve())
+        self.env['TEST_PAGING_GENERATOR'] = str(ROOT / 'native' / 'paging')
 
         # Run the real launcher, Git and CMake. Only the separate Terrane service
         # build is replaced so no toolchain install, fetch or daemon is needed.
@@ -141,10 +142,16 @@ esac
         (upstream / 'CMakeLists.txt').write_text('''cmake_minimum_required(VERSION 3.16)
 project(pin_fixture NONE)
 configure_file(pin.txt bin/pin.txt COPYONLY)
+file(GLOB cuda_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/ggml/src/ggml-cuda"
+     "ggml/src/ggml-cuda/*.cu")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bin/cuda-sources.txt" "${cuda_sources}")
 add_custom_target(mtmd)
 ''')
         sources = self.root / 'target' / 'llama-src'
         sources.mkdir(parents=True)
+        cuda = upstream / 'ggml/src/ggml-cuda'
+        cuda.mkdir(parents=True)
+        (cuda / 'cusco-paged-upstream.cu').touch()
         for tag in ('pin-a', 'pin-b'):
             (upstream / 'pin.txt').write_text(tag + '\n')
             self.git(upstream, 'add', '.')
@@ -163,12 +170,20 @@ add_custom_target(cusco_executor)
         paging = native / 'paging'
         paging.mkdir()
         (paging / 'prepare.py').write_text('''from pathlib import Path
-import shutil
+import os
+import subprocess
 import sys
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ['TEST_PAGING_GENERATOR'])
+import prepare
+
 source, overlay = map(Path, sys.argv[1:])
-shutil.copytree(source, overlay, ignore=shutil.ignore_patterns('.git'), dirs_exist_ok=True)
-(overlay / 'paging-prepared').touch()
+prepare.PIN = subprocess.check_output(['git', '-C', source, 'rev-parse', 'HEAD']).decode().strip()
+unit = Path('paging-unit.txt')
+name = unit.read_text().strip() if unit.exists() else 'cusco-paged-fixture-64.cu'
+prepare.patched_files = lambda _: {f'{prepare.CUDA}/{name}': '// generated\\n'}
+prepare.prepare(source, overlay)
 ''')
 
     def git(self, cwd, *args):
@@ -233,13 +248,55 @@ shutil.copytree(source, overlay, ignore=shutil.ignore_patterns('.git'), dirs_exi
                           else self.root / 'target' / 'llama-src' / 'pin-a')
                 self.assertIn(f'CMAKE_HOME_DIRECTORY:INTERNAL={source}\n',
                               (llama / 'CMakeCache.txt').read_text())
-                self.assertEqual((source / 'paging-prepared').exists(), expected == '1')
+                self.assertEqual((source / 'ggml/src/ggml-cuda/cusco-paged-fixture-64.cu').exists(),
+                                 expected == '1')
 
         self.env['CUSCO_RESIDENT_KV_BRANCHES'] = '1'
         result = self.build()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, '')
         self.assertIn('resident KV branches require the CUDA backend', result.stderr)
+
+    def test_removed_overlay_units_disappear_from_incremental_cmake_glob(self):
+        self.pin.write_text('pin-a\n')
+        self.env['CUSCO_GGML_CUDA'] = 'ON'
+        first = self.build()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        report = dict(line.split('=', 1) for line in first.stdout.splitlines())
+        libraries = Path(report['CUSCO_LLAMA_LIB_DIR'])
+        cuda = libraries.parents[1] / 'source' / 'ggml/src/ggml-cuda'
+        inventory = libraries / 'cuda-sources.txt'
+        kept = {'cusco-paged-upstream.cu'}
+        self.assertEqual(set(inventory.read_text().split(';')),
+                         kept | {'cusco-paged-fixture-64.cu'})
+
+        # Include an obsolete file from an overlay created before pruning.
+        (cuda / 'cusco-paged-legacy-128.cu').touch()
+        (cuda / 'unrelated.cu').touch()
+        (self.root / 'paging-unit.txt').write_text('cusco-paged-fixture-256.cu\n')
+        second = self.build()
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(first.stdout, second.stdout)
+        self.assertFalse((cuda / 'cusco-paged-fixture-64.cu').exists())
+        self.assertFalse((cuda / 'cusco-paged-legacy-128.cu').exists())
+        self.assertEqual(set(inventory.read_text().split(';')),
+                         kept | {'cusco-paged-fixture-256.cu', 'unrelated.cu'})
+
+    def test_overlay_prune_refuses_stale_symlink(self):
+        source = self.root / 'target' / 'llama-src' / 'pin-a'
+        overlay = self.root / 'overlay'
+        cuda = overlay / 'ggml/src/ggml-cuda'
+        cuda.mkdir(parents=True)
+        target = source / 'pin.txt'
+        stale = cuda / 'cusco-paged-legacy-128.cu'
+        stale.symlink_to(target)
+        result = subprocess.run(
+            ['python3', self.root / 'native/paging/prepare.py', source, overlay],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('refusing a nonregular stale overlay path', result.stderr)
+        self.assertTrue(stale.is_symlink())
+        self.assertEqual(target.read_text(), 'pin-a\n')
 
     def test_dirty_pinned_checkout_is_rejected_before_configuration(self):
         tag = 'pin-a'
