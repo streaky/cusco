@@ -1743,6 +1743,16 @@ These remain technically possible but are not planned:
 
 Cusco will not become a Rust model-kernel project, a fork whose executor owns product policy, a best-effort approximate checkpoint cache, or a protocol zoo with independent inference/state implementations. It will not claim tier movement, cache hits, zero-copy publication, concurrency, or durability from metadata that does not correspond to observable native behavior.
 
+## Future option: warm image-projector slots
+
+Today an image request initializes its projector, encodes the images, and feeds the resulting embeddings to the text model on the same execution slot. The per-model GPU preference changes where encoding runs, not how it is scheduled. For sustained image traffic, consider keeping projectors warm and scheduling image encoding separately from text generation. This is a design option, not a supported slot configuration.
+
+For example, an operator might dedicate two workers to projection and three to text. An image request would borrow a compatible projector worker, hand its ordered image embeddings and position metadata to the text stage, and release the worker without waiting for the answer. Text-only requests would go straight to the text queue. Projection produces embeddings, not a caption: it needs no text decode, but the pinned `mtmd` initializer still takes a handle to the matching text model. The proposal does not assume a standalone projector process or a second copy of the text weights.
+
+Projector and text workers need not target the same GPU. A spare card could encode the next request’s images while the primary card keeps the text model and its KV cache in place. Only the projected embeddings and their metadata need to cross that boundary. Before offering per-device routing, verify the backend actually uses the selected card and compare same-card placement with split placement, including transfer time and any host staging. Route across cards when the overlap or freed VRAM is worth the handoff, not merely because a second GPU is visible.
+
+Bound the handoff by embedding bytes as well as request count so busy text slots cannot leave unlimited projected images waiting in memory. Define who owns those buffers through cancellation and model unload, and charge warm workers by measured RAM and VRAM rather than treating them as interchangeable with text slots. Before adding a slot setting, compare request-scoped and warm projection on repeated single-image requests and multi-image batches. Measure time to first token, images per second, peak memory, and text-only latency under mixed load; verify image order and positioning against the current path.
+
 ## Acceptance and release discipline
 
 Correctness and performance evidence is part of the product contract:
