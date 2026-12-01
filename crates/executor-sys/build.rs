@@ -33,6 +33,9 @@ fn main() {
             println!("cargo:rustc-link-lib=dylib=ggml-cpu");
         }
         println!("cargo:rustc-link-lib=dylib=stdc++");
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+            println!("cargo:rustc-link-lib=dylib=dl");
+        }
     } else {
         let stub = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("stub.c");
         std::fs::write(

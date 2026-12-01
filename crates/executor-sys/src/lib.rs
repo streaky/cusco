@@ -60,6 +60,21 @@ pub struct OperatingPoint {
     pub competent: c_uint,
 }
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferBytes {
+    pub model: u64,
+    pub context: u64,
+    pub compute: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutionBuffers {
+    pub gpu: BufferBytes,
+    pub non_gpu: BufferBytes,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SamplerConfig {
     pub temperature: f32,
@@ -76,6 +91,19 @@ pub struct DecodeResult {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ResidentKvStats {
+    pub page_size: u32,
+    pub capacity_pages: u32,
+    pub used_pages: u32,
+    pub peak_pages: u32,
+    pub shared_pages: u32,
+    pub mapped_decodes: u64,
+    pub bytes_per_page: u64,
+    pub active_pages: u32,
+}
+
+#[repr(C)]
 pub struct RgbImage {
     pub width: u32,
     pub height: u32,
@@ -89,9 +117,10 @@ pub const INCOMPATIBLE: i32 = 5;
 pub const ROLLBACK_FAILED: i32 = 6;
 pub const BUFFER_TOO_SMALL: i32 = 7;
 pub const CONTEXT_LIMIT: i32 = 8;
+pub const RESIDENT_POOL_FULL: i32 = 9;
 
 pub type AcceleratorMemoryVisitor =
-    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u64, u64);
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u64, u64, u32, u32, u32);
 pub type AcceleratorAllocationVisitor =
     unsafe extern "C" fn(*mut c_void, *const c_char, u64, u64, u64);
 
@@ -109,6 +138,14 @@ unsafe extern "C" {
         device_id: *const c_char,
         out: *mut *mut CuscoExecutor,
     ) -> c_int;
+    pub fn cusco_executor_open_with_requirements(
+        path: *const c_char,
+        n_ctx: c_uint,
+        gpu_layers: c_int,
+        device_id: *const c_char,
+        require_snapshots: c_uint,
+        out: *mut *mut CuscoExecutor,
+    ) -> c_int;
     pub fn cusco_executor_new_slot(
         source: *const CuscoExecutor,
         out: *mut *mut CuscoExecutor,
@@ -117,6 +154,7 @@ unsafe extern "C" {
     pub fn cusco_executor_capabilities(executor: *const CuscoExecutor) -> Capabilities;
     pub fn cusco_executor_operating_point(executor: *const CuscoExecutor) -> OperatingPoint;
     pub fn cusco_executor_slot_operating_point(executor: *const CuscoExecutor) -> OperatingPoint;
+    pub fn cusco_executor_execution_buffers(executor: *const CuscoExecutor) -> ExecutionBuffers;
     pub fn cusco_executor_free_accelerator_bytes() -> u64;
     pub fn cusco_executor_visit_accelerator_memory(
         visit: AcceleratorMemoryVisitor,
@@ -172,6 +210,13 @@ unsafe extern "C" {
         count: usize,
         out: *mut DecodeResult,
     ) -> c_int;
+    pub fn cusco_executor_plan_resident_eviction(
+        executor: *const CuscoExecutor,
+        count: usize,
+        candidates: *const *const CuscoRepresentation,
+        candidate_count: usize,
+        evict: *mut usize,
+    ) -> c_int;
     pub fn cusco_executor_prefill_images(
         executor: *mut CuscoExecutor,
         projector: *const c_char,
@@ -184,6 +229,7 @@ unsafe extern "C" {
         out: *mut DecodeResult,
         prompt_tokens: *mut usize,
         image_tokens: *mut usize,
+        prefer_gpu: bool,
     ) -> c_int;
     pub fn cusco_executor_capture(
         executor: *mut CuscoExecutor,
@@ -209,6 +255,7 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn cusco_representation_retain(representation: *mut CuscoRepresentation);
     pub fn cusco_representation_release(representation: *mut CuscoRepresentation);
+    pub fn cusco_representation_is_unique(representation: *const CuscoRepresentation) -> bool;
     pub fn cusco_representation_identity(representation: *const CuscoRepresentation)
     -> c_ulonglong;
     pub fn cusco_representation_describe(
@@ -260,6 +307,14 @@ unsafe extern "C" {
         executor: *const CuscoExecutor,
     ) -> c_ulonglong;
     pub fn cusco_executor_mapping_bytes_copied(executor: *const CuscoExecutor) -> c_ulonglong;
+    pub fn cusco_executor_resident_kv_stats(
+        executor: *mut CuscoExecutor,
+        out: *mut ResidentKvStats,
+    ) -> c_uint;
+    pub fn cusco_executor_resident_page_stats(
+        executor: *const CuscoExecutor,
+        out: *mut ResidentKvStats,
+    ) -> c_uint;
     pub fn cusco_executor_graph_recaptures_supported(executor: *const CuscoExecutor) -> c_uint;
     pub fn cusco_executor_graph_recaptures(executor: *const CuscoExecutor) -> c_ulonglong;
     pub fn cusco_executor_cancel(executor: *mut CuscoExecutor);

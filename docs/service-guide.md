@@ -347,6 +347,79 @@ archive's content so native-only edits trigger relinking.
 Set `CUSCO_GGML_CUDA=OFF` for an explicit CPU build without the CUDA toolkit,
 or `CUSCO_CUDA_ARCHITECTURES` to override the default `61;70` GPU architectures.
 
+### Resident KV branches
+
+`CUSCO_RESIDENT_KV_BRANCHES` affects both the
+launcher build and the running service. Unset (recommended), a CUDA build
+includes paging and the service selects it only for compatible text slots.
+At build time `0` selects a separate snapshot-only build directory; `1`
+requires a CUDA build with paging. For an already-built service, `0` forces
+snapshots without rebuilding, while `1` rejects incompatible loads rather
+than falling back. CPU builds use snapshots. Resident execution requires
+full offload to one GPU and a context size divisible by 256. With several
+visible GPUs, bind the load to a specific card; an unbound load uses
+snapshots even when every card meets the placement floor. Paging targets causal text
+decoders with ordinary or mixed sliding-window KV; recurrent and hybrid state,
+vision, and spilling branches to the host or disk are not supported.
+
+The `sm_61` placement floor admits Pascal for **snapshot** execution. The
+pre-Volta paged attention path is disabled: it changed a greedy token on
+the GTX 1080 Ti against independent fresh prefill. Re-enable it only after
+fixing the discrepancy and passing both aligned and unaligned branch proofs
+on that card. Comparing two resident-generated answers is not sufficient.
+Resident paging has been verified against fresh prefill only on `sm_70`.
+Eligible models on Turing and newer GPUs use it automatically, but those
+architectures are unverified. Until a passing result is recorded for your
+architecture, run `CUSCO_GPU_DEVICE_ID=<index> tools/host-gate.sh branch-proof`
+on the target card or set `CUSCO_RESIDENT_KV_BRANCHES=0` to use snapshots.
+Single-GPU host acceptance runs the same oracle when paging is built.
+
+In management status, `residency.models[].kv_slots` lists slots in index
+order. `mode: snapshot` or `mode: resident` is the selected executor, not a
+prediction from configuration. Occupancy and resident page counts reflect the
+last completed scheduler step, including while the next step runs. The GPU
+allocation breakdown is sampled at slot creation, after a dashboard read at
+the next step, and on request completion or cleanup. Reading these figures
+does not require an idle inference slot.
+
+Each slot uses its configured KV context as a fixed pool of 64-token pages.
+Children read the shared prefix in place, even when it ends partway through
+a page. The first write after a fork starts a private page at row zero if the
+tail is shared. Descendants retain the pages they read when a parent is
+released. Switching branches does not restore a sequence snapshot. The server
+rounds its publication interval **up** to a whole page in this mode.
+Under pressure it discards idle leaf checkpoints before retrying the append;
+live requests and the ancestors they need stay pinned.
+
+Run `bash tools/branch-verify.sh MODEL.gguf 512 268435456 5` on the selected
+GPU (`CUSCO_GPU_DEVICE_ID`) to compare fork correctness, resume latency, and
+warm capacity with snapshots and stock sequence sharing. The third argument
+is the **host archive** budget for the snapshot control; it is not extra GPU
+capacity for either resident mode.
+The stock shared-sequence control checks top-token agreement only; it does
+not establish that its logits meet the numerical tolerances used for Cusco.
+Model-free acceptance does not run the ignored CUDA shared-slot, resident-pressure,
+or snapshot-handoff proofs. Run the relevant proof on hardware when changing
+slot ownership, eviction, or handoff behavior.
+Pass the exact fork position after the round count to compare alignment:
+run with `4096 268435456 5 1024`, then `4096 268435456 5 1025` after the
+model path. The capacity check retains the source, adds a 64-token private
+tail to each child, and reports empty rows inside allocated pages separately
+from rows in wholly free pages.
+
+For pin reviews, run `python3 tools/llama-inventory.py > before.tsv` before
+updating the pin and again afterward into `after.tsv`; compare with
+`diff -u before.tsv after.tsv`. The tool reads the tagged Git objects from
+the host checkout (`--checkout PATH` selects another local clone). No model,
+build or GPU is required. Rows are upstream model factory entries, not every
+GGUF name. A memory route lists possible constructors, not a prediction for
+a specific file: the default selection uses recurrent/hybrid traits, sliding
+window metadata and context mode. `kv-candidate` shortlists possible cache
+layouts; it does not certify the model's actual graph, input mode, head
+geometry or hardware target. Verify resident execution with the branch proof.
+
+### Build cache
+
 When `sccache` is on PATH, the launcher uses it for C, C++, CUDA, and Terrane's
 cacheable Rust compilations. It starts a host daemon on a Unix socket accessible
 to Terrane's isolated Cargo builds. Use this for trusted builds only: the
@@ -492,6 +565,61 @@ requests three full 32,768-token windows on the same placement. Budget for
 all three contexts and their working memory; Cusco does not divide one window
 by three. `server.active_requests` still limits admission across the daemon.
 
+The slot count is a maximum. At admission, Cusco can select fewer full
+windows if the requested pool exceeds a budget. The scheduler uses the
+admitted count, not the configured maximum; an explicit slot outside that
+range is rejected. Slots already assigned to a model epoch do not silently
+change meaning on reload.
+
+Disk does not substitute for the RAM or VRAM needed to execute a request.
+`storage_capacity` bounds checkpoint spill, not the size of the model library.
+A 10 GiB budget with a 4 GiB spill reserve can admit two slots (8 GiB),
+but not three (12 GiB), regardless of the size of the GGUF. The model must
+still fit the relevant RAM and VRAM budgets. The console reports the budget
+comparison when placement needs fewer slots or cannot fit one.
+
+`require_competent: true` requires a full transformer-block offload budget,
+GPU model and compute buffers, and KV allocated entirely on the GPU for
+every slot. It is a placement check, not a trace of where each operation ran.
+Host-mapped input weights and host work buffers still count toward the RAM
+budget but do not by themselves disqualify a slot. This check applies to the
+text model, not the image projector. CPU projection is allowed in either mode.
+To prefer GPU projection for a particular model, add its canonical model ID
+to `vision.projector_gpu_models` in `config.yaml`. The default is an empty list
+(CPU projection); this preference does not change text placement.
+GPU projection respects the CUDA compute capability 6.1 minimum and GPU
+placement rules. Cusco uses CPU projection if the backend cannot unambiguously
+select the eligible bound device (or the sole visible GPU without a binding),
+or if projector initialization on that device fails.
+
+When these slots use snapshots, they share one text-prefix cache for the
+loaded model. A slot can restore a matching prefix published by another
+slot, then generate on its own private branch. An exact hit can reuse the
+saved next-token logits too. Restoring a snapshot copies state into the
+destination context; it is not a zero-copy GPU page handoff. Image requests
+neither read nor populate this cache.
+
+For placement tests, set the top-level `slot_override_peers: ["127.0.0.1"]`
+and send `X-Cusco-Slot: 1` on a Chat Completions or Responses request to
+select the second slot. Omit the header for normal scheduling. The empty
+default permits no overrides. Normal authentication and admission limits
+still apply; a busy requested slot does not redirect the request elsewhere.
+Only the direct TCP peer is checked, never `Forwarded` or `X-Forwarded-For`.
+Allowlisting a reverse proxy therefore authorizes **all** requests it forwards
+with this header: strip it there unless the downstream client is authorized.
+
+To verify a cold load on slot 1 followed by a cache hit on slot 0, point
+`CUSCO_TEST_MODEL` at the local Gemma GGUF and run
+`python3 tools/test-execution-slots.py --snapshot-handoff` in the host test
+environment. The proof checks the actual slot in scheduler diagnostics.
+
+Cusco requires compute capability **6.1 (`sm_61`) or later** for CUDA
+placement. Older CUDA cards and cards whose CUDA capability cannot be read
+remain visible in the inventory but are disabled, even without operator
+rules. `enabled: true` cannot override this floor. Meeting it makes a card
+eligible for placement; it is not a claim that every model or kernel has
+been verified on that architecture.
+
 Use `gpu_overrides[].execution` for card defaults and
 `gpu_overrides[].model_overrides` to tune particular canonical model IDs on
 the matching card. Model rules change only the execution fields they set;
@@ -514,10 +642,19 @@ cusco_host_python
 python3 tools/test-execution-slots.py
 ```
 
+For the resident pressure proof only, set `CUSCO_TEST_MODEL` to the local
+text-only Gemma GGUF and run `CUSCO_RESIDENT_KV_BRANCHES=1 python3
+tools/test-execution-slots.py --resident-pressure` against the default CUDA
+build. This forces paging for the isolated test service, not subsequent
+normal server launches. Two HTTP streams
+share one 1,024-row slot. The proof compares their text to serial references,
+checks scheduler decisions for actual interleaving, and repeats after unrelated
+prompts displace cached rows. First-text latency includes HTTP and scheduling.
+
 ## Known limitations
 
-- Independent slots do not currently share evaluated prefix blocks. Extra
-  slots enable concurrent execution but do not promise a particular speedup.
+- Resident GPU pages are shared between branches in the same slot, not
+  between slots. Extra slots enable concurrency but do not promise a speedup.
 - Vision accepts inline images, not remote URLs, file IDs, audio, or video.
 - Hosted web search currently supports a SearXNG-compatible JSON backend only.
   Shell/container execution, page retrieval, file search, code interpretation,

@@ -9,6 +9,7 @@ use std::{
 use thiserror::Error;
 
 pub const ABI_VERSION: &str = sys::ABI_VERSION;
+pub use sys::{BufferBytes, ExecutionBuffers};
 
 #[derive(Debug, Error, PartialEq)]
 pub enum Error {
@@ -18,12 +19,14 @@ pub enum Error {
     InvalidDeviceId,
     #[error("operation cancelled")]
     Cancelled,
-    #[error("incompatible checkpoint")]
+    #[error("incompatible executor configuration or state")]
     Incompatible,
     #[error("restore failed and the prior binding could not be recovered")]
     RollbackFailed,
-    #[error("image prompt and requested output exceed the context limit")]
+    #[error("input exceeds the context limit")]
     ContextLimit,
+    #[error("resident KV page pool is full")]
+    ResidentPoolFull,
     #[error("executor backend error {0}")]
     Backend(i32),
 }
@@ -35,6 +38,7 @@ fn status(code: i32) -> Result<(), Error> {
         sys::INCOMPATIBLE => Err(Error::Incompatible),
         sys::ROLLBACK_FAILED => Err(Error::RollbackFailed),
         sys::CONTEXT_LIMIT => Err(Error::ContextLimit),
+        sys::RESIDENT_POOL_FULL => Err(Error::ResidentPoolFull),
         n => Err(Error::Backend(n)),
     }
 }
@@ -49,6 +53,8 @@ pub struct AcceleratorMemory {
     pub name: String,
     pub total_bytes: u64,
     pub free_bytes: u64,
+    /// CUDA SM major/minor; `None` for other backends and `(0, 0)` if unavailable.
+    pub cuda_compute_capability: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +75,9 @@ pub fn accelerator_memory() -> Vec<AcceleratorMemory> {
         name: *const c_char,
         total_bytes: u64,
         free_bytes: u64,
+        is_cuda: u32,
+        cuda_major: u32,
+        cuda_minor: u32,
     ) {
         // SAFETY: the synchronous native visitor receives our exclusive vector
         // pointer and supplies NUL-terminated strings valid for this call.
@@ -78,6 +87,7 @@ pub fn accelerator_memory() -> Vec<AcceleratorMemory> {
                 name: CStr::from_ptr(name).to_string_lossy().into_owned(),
                 total_bytes,
                 free_bytes,
+                cuda_compute_capability: (is_cuda != 0).then_some((cuda_major, cuda_minor)),
             });
         }
     }
@@ -204,6 +214,11 @@ impl RepresentationHandle {
     pub fn identity(&self) -> u64 {
         self.identity
     }
+
+    /// Whether dropping this handle releases the last native reference.
+    pub fn is_unique(&self) -> bool {
+        ffi::representation_is_unique(self.raw)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -222,6 +237,37 @@ pub struct MappingMetrics {
     pub import_bytes_copied: u64,
     pub total_bytes_copied: u64,
     pub graph_recaptures: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct ResidentKvStats {
+    pub page_size: u32,
+    pub capacity_pages: u32,
+    /// Unique allocated pages, including pages awaiting reclamation.
+    pub used_pages: u32,
+    pub peak_pages: u32,
+    pub shared_pages: u32,
+    pub mapped_decodes: u64,
+    /// Physical bytes per page across both global and sliding-window K/V.
+    pub bytes_per_page: u64,
+    /// Pages in the active path, including any also referenced by other paths.
+    /// `used_pages - active_pages` counts pages held solely by other paths.
+    pub active_pages: u32,
+}
+
+impl From<sys::ResidentKvStats> for ResidentKvStats {
+    fn from(stats: sys::ResidentKvStats) -> Self {
+        Self {
+            page_size: stats.page_size,
+            capacity_pages: stats.capacity_pages,
+            used_pages: stats.used_pages,
+            peak_pages: stats.peak_pages,
+            shared_pages: stats.shared_pages,
+            mapped_decodes: stats.mapped_decodes,
+            bytes_per_page: stats.bytes_per_page,
+            active_pages: stats.active_pages,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -282,8 +328,8 @@ pub struct PreparedRestore {
 
 #[derive(Debug)]
 pub struct PreparedMapping {
-    raw: NonNull<sys::CuscoPreparedMapping>,
-    _lifetime: Arc<ExecutorLifetime>,
+    raw: Option<NonNull<sys::CuscoPreparedMapping>>,
+    lifetime: Arc<ExecutorLifetime>,
 }
 
 /// A request-owned native sampler. Sampling requires the executor that created it.
@@ -314,9 +360,17 @@ impl Default for SamplingConfig {
     }
 }
 
+/// Snapshot operations (including image prefill and portable checkpoints) must
+/// remain available for the lifetime of a slot if required at open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SlotRequirements {
+    Text,
+    Snapshots,
+}
+
 impl Executor {
     pub fn open(path: &str, n_ctx: u32, gpu_layers: i32) -> Result<Self, Error> {
-        Self::open_with_device(path, n_ctx, gpu_layers, None)
+        Self::open_with_requirements(path, n_ctx, gpu_layers, None, SlotRequirements::Text)
     }
 
     /// Opens with GPU backends restricted to the given inventory ID.
@@ -327,18 +381,35 @@ impl Executor {
         gpu_layers: i32,
         device_id: &str,
     ) -> Result<Self, Error> {
-        let device_id = CString::new(device_id).map_err(|_| Error::InvalidDeviceId)?;
-        Self::open_with_device(path, n_ctx, gpu_layers, Some(&device_id))
+        Self::open_with_requirements(
+            path,
+            n_ctx,
+            gpu_layers,
+            Some(device_id),
+            SlotRequirements::Text,
+        )
     }
 
-    fn open_with_device(
+    /// Selects a compatible slot without changing process-wide settings.
+    pub fn open_with_requirements(
         path: &str,
         n_ctx: u32,
         gpu_layers: i32,
-        device_id: Option<&CStr>,
+        device_id: Option<&str>,
+        requirements: SlotRequirements,
     ) -> Result<Self, Error> {
         let path = CString::new(path).map_err(|_| Error::InvalidPath)?;
-        let raw = ffi::open(&path, n_ctx, gpu_layers, device_id)?;
+        let device_id = device_id
+            .map(CString::new)
+            .transpose()
+            .map_err(|_| Error::InvalidDeviceId)?;
+        let raw = ffi::open(
+            &path,
+            n_ctx,
+            gpu_layers,
+            device_id.as_deref(),
+            requirements == SlotRequirements::Snapshots,
+        )?;
         Ok(Self {
             raw,
             lifetime: Arc::new(ExecutorLifetime { raw }),
@@ -434,6 +505,12 @@ impl Executor {
         self.read_operating_point(sys::cusco_executor_slot_operating_point)
     }
 
+    /// Backend allocations at open, including shared weights and this slot's KV and compute.
+    pub fn execution_buffers(&self) -> ExecutionBuffers {
+        // SAFETY: the slot is live and the query returns its stored measurement by value.
+        unsafe { sys::cusco_executor_execution_buffers(self.raw.as_ptr()) }
+    }
+
     fn read_operating_point(
         &self,
         query: unsafe extern "C" fn(*const sys::CuscoExecutor) -> sys::OperatingPoint,
@@ -503,8 +580,19 @@ impl Executor {
         ffi::decode(self.raw, tokens)
     }
 
+    /// After a pool-full decode, finds how many leading candidates must be released
+    /// before `count` tokens fit. Leaves the active mapping and candidates untouched.
+    /// Supply distinct, inactive representations with uniquely held handles.
+    pub fn plan_resident_eviction<'a>(
+        &self,
+        count: usize,
+        candidates: impl IntoIterator<Item = &'a RepresentationHandle>,
+    ) -> Result<usize, Error> {
+        ffi::plan_resident_eviction(self.raw, count, candidates)
+    }
+
     /// Prefill the empty active mapping from a rendered prompt and its ordered RGB images.
-    /// Returns the first-token logits and total prompt token count.
+    /// Runs the projector on CPU and returns first-token logits and total prompt tokens.
     pub fn prefill_images(
         &mut self,
         projector: &Path,
@@ -512,12 +600,21 @@ impl Executor {
         images: &[RgbImage<'_>],
         max_output_tokens: usize,
     ) -> Result<(Decode, usize), Error> {
-        self.prefill_images_with_limit(projector, prompt, images, max_output_tokens, usize::MAX)
-            .map(|(decode, total, _)| (decode, total))
+        self.prefill_images_with_limit(
+            projector,
+            prompt,
+            images,
+            max_output_tokens,
+            usize::MAX,
+            false,
+        )
+        .map(|(decode, total, _)| (decode, total))
     }
 
     /// Like `prefill_images`, with a caller-imposed context limit. Also returns
     /// the image embedding token count, already included in the total.
+    /// `prefer_gpu` is a best-effort hint for the request-scoped projector;
+    /// it does not change text-model placement.
     pub fn prefill_images_with_limit(
         &mut self,
         projector: &Path,
@@ -525,6 +622,7 @@ impl Executor {
         images: &[RgbImage<'_>],
         max_output_tokens: usize,
         context_limit: usize,
+        prefer_gpu: bool,
     ) -> Result<(Decode, usize, usize), Error> {
         let projector = CString::new(projector.as_os_str().as_encoded_bytes())
             .map_err(|_| Error::InvalidPath)?;
@@ -535,6 +633,7 @@ impl Executor {
             images,
             max_output_tokens,
             context_limit,
+            prefer_gpu,
         )
     }
 
@@ -575,23 +674,25 @@ impl Executor {
         })
     }
 
-    /// Prepare an unpublished device-resident representation fork.
+    /// Prepare an unpublished representation fork at the source's current position.
     pub fn prepare_mapping_fork(
         &mut self,
         source: &RepresentationHandle,
     ) -> Result<PreparedMapping, Error> {
         Ok(PreparedMapping {
-            raw: ffi::prepare_mapping_fork(self.raw, source.raw)?,
-            _lifetime: self.lifetime.clone(),
+            raw: Some(ffi::prepare_mapping_fork(self.raw, source.raw)?),
+            lifetime: self.lifetime.clone(),
         })
     }
 
     pub fn commit_mapping(
         &mut self,
-        prepared: PreparedMapping,
+        mut prepared: PreparedMapping,
     ) -> Result<RepresentationHandle, Error> {
-        let prepared = std::mem::ManuallyDrop::new(prepared);
-        let raw = ffi::commit_mapping(self.raw, prepared.raw)?;
+        if !Arc::ptr_eq(&self.lifetime, &prepared.lifetime) {
+            return Err(Error::Backend(sys::INVALID));
+        }
+        let raw = ffi::commit_mapping(self.raw, prepared.raw.take().expect("owned mapping"))?;
         Ok(RepresentationHandle {
             identity: ffi::representation_identity(raw),
             raw,
@@ -607,6 +708,9 @@ impl Executor {
         &self,
         representation: &RepresentationHandle,
     ) -> Result<RepresentationDescriptor, Error> {
+        if !Arc::ptr_eq(&self.lifetime, &representation._lifetime) {
+            return Err(Error::Backend(sys::INVALID));
+        }
         ffi::describe_representation(representation.raw)
     }
 
@@ -628,6 +732,16 @@ impl Executor {
 
     pub fn mapping_metrics(&self) -> MappingMetrics {
         ffi::mapping_metrics(self.raw)
+    }
+
+    /// Returns physical page utilization, including pages pending reclamation.
+    pub fn resident_page_stats(&self) -> Option<ResidentKvStats> {
+        ffi::resident_page_stats(self.raw)
+    }
+
+    /// Reclaim dropped inactive paths, then measure current physical utilization.
+    pub fn resident_kv_stats(&mut self) -> Option<ResidentKvStats> {
+        ffi::resident_kv_stats(self.raw)
     }
 
     /// Proof hook: clear the slot and decode unrelated state.
@@ -660,7 +774,9 @@ impl Drop for PreparedRestore {
 }
 impl Drop for PreparedMapping {
     fn drop(&mut self) {
-        ffi::free_prepared_mapping(self.raw)
+        if let Some(raw) = self.raw.take() {
+            ffi::free_prepared_mapping(raw);
+        }
     }
 }
 impl Drop for Sampler {
@@ -675,7 +791,7 @@ pub fn logits_identical(a: &[f32], b: &[f32]) -> bool {
 
 /// The only module allowed to interpret native pointers and borrowed buffers.
 mod ffi {
-    use super::{Decode, Error, RgbImage, status};
+    use super::{Decode, Error, RepresentationHandle, RgbImage, status};
     use crate::sys;
     use std::{
         ffi::{CStr, CString},
@@ -688,21 +804,20 @@ mod ffi {
         n_ctx: u32,
         gpu_layers: i32,
         device_id: Option<&CStr>,
+        require_snapshots: bool,
     ) -> Result<NonNull<sys::CuscoExecutor>, Error> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: the path and optional device ID are NUL-terminated and out
         // points to writable storage. Native code does not retain the strings.
         status(unsafe {
-            match device_id {
-                Some(id) => sys::cusco_executor_open_on_device(
-                    path.as_ptr(),
-                    n_ctx,
-                    gpu_layers,
-                    id.as_ptr(),
-                    &mut raw,
-                ),
-                None => sys::cusco_executor_open(path.as_ptr(), n_ctx, gpu_layers, &mut raw),
-            }
+            sys::cusco_executor_open_with_requirements(
+                path.as_ptr(),
+                n_ctx,
+                gpu_layers,
+                device_id.map_or(std::ptr::null(), CStr::as_ptr),
+                u32::from(require_snapshots),
+                &mut raw,
+            )
         })?;
         NonNull::new(raw).ok_or(Error::Backend(3))
     }
@@ -868,6 +983,29 @@ mod ffi {
         Ok(unsafe { copy_decode(out) })
     }
 
+    pub(super) fn plan_resident_eviction<'a>(
+        raw: NonNull<sys::CuscoExecutor>,
+        count: usize,
+        candidates: impl IntoIterator<Item = &'a RepresentationHandle>,
+    ) -> Result<usize, Error> {
+        let pointers: Vec<_> = candidates
+            .into_iter()
+            .map(|handle| handle.raw.as_ptr().cast_const())
+            .collect();
+        let mut evict = 0;
+        // SAFETY: all candidate handles, their pointer array, and the output are live.
+        status(unsafe {
+            sys::cusco_executor_plan_resident_eviction(
+                raw.as_ptr(),
+                count,
+                pointers.as_ptr(),
+                pointers.len(),
+                &mut evict,
+            )
+        })?;
+        Ok(evict)
+    }
+
     pub(super) fn prefill_images(
         raw: NonNull<sys::CuscoExecutor>,
         projector: &CStr,
@@ -875,6 +1013,7 @@ mod ffi {
         images: &[RgbImage<'_>],
         max_output_tokens: usize,
         context_limit: usize,
+        prefer_gpu: bool,
     ) -> Result<(Decode, usize, usize), Error> {
         let images: Vec<_> = images
             .iter()
@@ -907,6 +1046,7 @@ mod ffi {
                 &mut out,
                 &mut total,
                 &mut image_tokens,
+                prefer_gpu,
             )
         })?;
         // SAFETY: the successful native call guarantees the borrowed logits remain live.
@@ -988,6 +1128,11 @@ mod ffi {
 
     pub(super) fn release_representation(raw: NonNull<sys::CuscoRepresentation>) {
         unsafe { sys::cusco_representation_release(raw.as_ptr()) }
+    }
+
+    pub(super) fn representation_is_unique(raw: NonNull<sys::CuscoRepresentation>) -> bool {
+        // SAFETY: the caller holds a live handle; the reference count is atomic.
+        unsafe { sys::cusco_representation_is_unique(raw.as_ptr()) }
     }
 
     pub(super) fn representation_identity(raw: NonNull<sys::CuscoRepresentation>) -> u64 {
@@ -1119,6 +1264,24 @@ mod ffi {
         }
     }
 
+    pub(super) fn resident_page_stats(
+        executor: NonNull<sys::CuscoExecutor>,
+    ) -> Option<super::ResidentKvStats> {
+        let mut stats = sys::ResidentKvStats::default();
+        // SAFETY: the executor is live and the metric call only reads it.
+        (unsafe { sys::cusco_executor_resident_page_stats(executor.as_ptr(), &mut stats) } != 0)
+            .then(|| stats.into())
+    }
+
+    pub(super) fn resident_kv_stats(
+        executor: NonNull<sys::CuscoExecutor>,
+    ) -> Option<super::ResidentKvStats> {
+        let mut stats = sys::ResidentKvStats::default();
+        // SAFETY: the caller exclusively borrows the live executor.
+        (unsafe { sys::cusco_executor_resident_kv_stats(executor.as_ptr(), &mut stats) } != 0)
+            .then(|| stats.into())
+    }
+
     pub(super) fn free_prepared_mapping(raw: NonNull<sys::CuscoPreparedMapping>) {
         // SAFETY: raw is uniquely owned and released exactly once.
         unsafe { sys::cusco_prepared_mapping_free(raw.as_ptr()) }
@@ -1182,6 +1345,7 @@ mod tests {
         assert_eq!(status(5), Err(Error::Incompatible));
         assert_eq!(status(6), Err(Error::RollbackFailed));
         assert_eq!(status(8), Err(Error::ContextLimit));
+        assert_eq!(status(9), Err(Error::ResidentPoolFull));
         assert_eq!(status(3), Err(Error::Backend(3)));
     }
 
@@ -1322,14 +1486,19 @@ mod tests {
 
         let root = executor.active_representation().unwrap();
         let aborted = executor.prepare_mapping_fork(&root).unwrap();
-        drop(aborted);
-        assert_eq!(executor.mapping_metrics().resident_mappings, 1);
-
         let prepared = executor.prepare_mapping_fork(&root).unwrap();
+        let continuation = [7, 8];
+        let (mut executor, staged) = std::thread::scope(|scope| {
+            let decode = scope.spawn(move || {
+                let staged = executor.decode(&continuation).unwrap();
+                (executor, staged)
+            });
+            drop(aborted);
+            decode.join().unwrap()
+        });
+        assert_eq!(executor.mapping_metrics().resident_mappings, 1);
         let branch = executor.commit_mapping(prepared).unwrap();
         assert_eq!(executor.mapping_metrics().resident_mappings, 2);
-        let continuation = [7, 8];
-        let staged = executor.decode(&continuation).unwrap();
         let spilled = executor.export_mapping(&branch).unwrap();
         drop(branch);
         assert_eq!(executor.mapping_metrics().resident_mappings, 1);
@@ -1355,5 +1524,24 @@ mod tests {
         executor.activate_mapping(&root).unwrap();
         drop(restored);
         assert_eq!(executor.mapping_metrics().resident_mappings, 1);
+    }
+
+    #[test]
+    fn native_commit_rejects_prepared_forks_from_another_executor() {
+        let mut owner = Executor::open("mock://deterministic", 32, 0).unwrap();
+        let other = Executor::open("mock://deterministic", 32, 0).unwrap();
+        owner.decode(&[42]).unwrap();
+        let root = owner.active_representation().unwrap();
+        let mut prepared = owner.prepare_mapping_fork(&root).unwrap();
+        let raw = prepared.raw.take().unwrap();
+        let mut output = std::ptr::null_mut();
+        // SAFETY: both executors are live, and commit consumes this unique handle.
+        let result = unsafe {
+            sys::cusco_executor_commit_mapping(other.raw.as_ptr(), raw.as_ptr(), &mut output)
+        };
+        assert_eq!(result, sys::INVALID);
+        assert!(output.is_null());
+        assert_eq!(owner.mapping_metrics().resident_mappings, 1);
+        assert_eq!(other.mapping_metrics().resident_mappings, 1);
     }
 }

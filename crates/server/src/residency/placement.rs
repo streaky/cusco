@@ -2,8 +2,13 @@
 //! reclaim. Each physical card has its own budget; host and storage budgets
 //! remain daemon-wide.
 
-use super::{ResidencyConfig, ResidencyState, ResidentEngine, ResidentModel, spill_fits};
-use crate::{Error, ModelRecord, RequestControl, ResolvedGpuPolicy, gpu_policy::GpuPolicy};
+use super::{
+    ResidencyCharge, ResidencyConfig, ResidencyState, ResidentEngine, ResidentModel, spill_fits,
+};
+use crate::{
+    Error, ModelRecord, RequestControl, ResolvedGpuPolicy,
+    gpu_policy::{GpuPolicy, supports_gpu_placement},
+};
 use cusco_executor::{AcceleratorMemory, OperatingPoint};
 use std::{
     cmp::Reverse,
@@ -31,7 +36,7 @@ pub(super) struct Placement {
 /// or abandoned, so concurrent placements cannot spend the same capacity.
 pub(super) struct Reservation {
     pub(super) card: String,
-    pub(super) point: OperatingPoint,
+    pub(super) charge: ResidencyCharge,
 }
 
 /// Physical PCI address of a backend device ID, without CUDA's `-vN`
@@ -73,14 +78,14 @@ impl ResidencyState {
             .values()
             .filter(|entry| on_card(entry, card))
             .fold(0u64, |total, entry| {
-                total.saturating_add(ResidentEngine::effective_point(entry).device_bytes)
+                total.saturating_add(ResidentEngine::resident_charge(entry).device_bytes)
             });
         let pending = self
             .reservations
             .values()
             .filter(|reservation| reservation.card == card)
             .fold(0u64, |total, reservation| {
-                total.saturating_add(reservation.point.device_bytes)
+                total.saturating_add(reservation.charge.device_bytes)
             });
         (committed.saturating_add(pending), pending)
     }
@@ -89,16 +94,16 @@ impl ResidencyState {
     pub(super) fn pooled_usage(&self) -> (u64, u64) {
         self.entries
             .values()
-            .map(|entry| ResidentEngine::effective_point(entry))
+            .map(|entry| ResidentEngine::resident_charge(entry))
             .chain(
                 self.reservations
                     .values()
-                    .map(|reservation| reservation.point),
+                    .map(|reservation| reservation.charge),
             )
-            .fold((0u64, self.spill_reserved), |(host, storage), point| {
+            .fold((0u64, self.spill_reserved), |(host, storage), charge| {
                 (
-                    host.saturating_add(point.host_bytes),
-                    storage.saturating_add(point.model_bytes),
+                    host.saturating_add(charge.host_bytes),
+                    storage.saturating_add(charge.storage_bytes),
                 )
             })
     }
@@ -117,14 +122,14 @@ fn fits_remaining(
     device: u64,
     host: u64,
     storage: u64,
-    point: OperatingPoint,
+    charge: ResidencyCharge,
 ) -> bool {
     device <= card_budget
-        && point.device_bytes <= card_budget - device
+        && charge.device_bytes <= card_budget - device
         && host <= config.host_bytes
-        && point.host_bytes <= config.host_bytes - host
+        && charge.host_bytes <= config.host_bytes - host
         && storage <= config.storage_bytes
-        && point.model_bytes <= config.storage_bytes - storage
+        && charge.storage_bytes <= config.storage_bytes - storage
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -138,18 +143,18 @@ struct Shortfall {
 
 impl Shortfall {
     fn reclaim(entry: &ResidentModel, card: &str) -> Self {
-        let point = ResidentEngine::effective_point(entry);
+        let charge = ResidentEngine::resident_charge(entry);
         let local = entry
             .placement
             .as_ref()
             .filter(|placement| placement.card == card);
         Self {
-            card: local.map_or(0, |_| point.device_bytes),
+            card: local.map_or(0, |_| charge.device_bytes),
             live: local.map_or(0, |placement| {
                 u128::from(placement.reclaimable_device_bytes)
             }),
-            host: point.host_bytes,
-            storage: point.model_bytes,
+            host: charge.host_bytes,
+            storage: charge.storage_bytes,
         }
     }
 
@@ -206,10 +211,106 @@ pub(super) enum LoadStart<'a> {
     Pending(PendingLoad<'a>),
 }
 
+/// Probe a monotone capacity bound without walking every configured slot.
+pub(super) fn largest_fitting_slots<T>(
+    mut min: u32,
+    mut max: u32,
+    mut fit: impl FnMut(u32) -> Option<T>,
+) -> Option<(u32, T)> {
+    min = min.max(1);
+    if min > max {
+        return None;
+    }
+    if let Some(value) = fit(max) {
+        return Some((max, value));
+    }
+    max -= 1;
+    let mut best = None;
+    while min <= max {
+        let slots = min + (max - min) / 2;
+        if let Some(value) = fit(slots) {
+            best = Some((slots, value));
+            min = slots + 1;
+        } else {
+            max = slots - 1;
+        }
+    }
+    best
+}
+
+pub(super) fn report_shortage(
+    model: &str,
+    device: &str,
+    phase: &str,
+    config: ResidencyConfig,
+    point: OperatingPoint,
+    charge: ResidencyCharge,
+) {
+    eprintln!(
+        "Cusco residency: {phase} capacity shortage for model `{model}` on {device}, \
+         {} slots × {} tokens: device (model, context and compute) {}/{} B, \
+         host {}/{} B, storage (snapshot reserve) {}/{} B; \
+         context {} B, GPU layers {}/{} (required: {})",
+        config.slots,
+        config.n_ctx,
+        charge.device_bytes,
+        config.device_bytes,
+        charge.host_bytes,
+        config.host_bytes,
+        charge.storage_bytes,
+        config.storage_bytes,
+        point.context_bytes,
+        point.gpu_layers,
+        point.model_layers,
+        if config.require_competent {
+            point.model_layers
+        } else {
+            config.gpu_layers.signum().abs()
+        },
+    );
+}
+
+pub(super) fn measured_capacity_error(
+    device: &str,
+    room: ResidencyConfig,
+    charge: ResidencyCharge,
+) -> Error {
+    let (resource, required, available) = if charge.device_bytes > room.device_bytes {
+        ("device", charge.device_bytes, room.device_bytes)
+    } else if charge.host_bytes > room.host_bytes {
+        ("host", charge.host_bytes, room.host_bytes)
+    } else {
+        ("storage", charge.storage_bytes, room.storage_bytes)
+    };
+    Error::State(format!(
+        "measured operating point exceeds {resource} residency capacity on {device}: \
+         requires {required} B, {available} B available"
+    ))
+}
+
+/// Try adjacent counts for ordinary pools, but never let a huge configured
+/// maximum turn persistent native shortages into billions of model opens.
+pub(super) fn smaller_slot_limit(slots: u32) -> u32 {
+    if slots <= 32 {
+        slots.saturating_sub(1)
+    } else {
+        slots / 2
+    }
+}
+
+#[derive(Default)]
+struct PolicyRetry {
+    measured_slots: Option<u32>,
+    max_slots: Option<u32>,
+    evicted: bool,
+    tried_demotions: HashSet<(String, u64)>,
+}
+
 struct PolicyLoad {
     device_id: String,
     card: String,
     device_budget: u64,
+    requested_slots: u32,
     config: ResidencyConfig,
     estimate: OperatingPoint,
 }
@@ -231,6 +332,24 @@ struct EligibleDevice<'a> {
     shares: u64,
 }
 
+pub(super) fn resolve_eligible_gpu(
+    policy: &GpuPolicy,
+    base: &ResidencyConfig,
+    device: &AcceleratorMemory,
+    model_id: &str,
+) -> Option<ResolvedGpuPolicy> {
+    if !supports_gpu_placement(device) || device.total_bytes == 0 || device.device_id.is_empty() {
+        return None;
+    }
+    let effective = policy.resolve_for_model(
+        base,
+        &device.name,
+        physical_pci_id(&device.device_id),
+        model_id,
+    );
+    (effective.enabled && effective.allows_model(model_id)).then_some(effective)
+}
+
 fn eligible_devices<'a>(
     policy: &GpuPolicy,
     base: &ResidencyConfig,
@@ -247,22 +366,14 @@ fn eligible_devices<'a>(
     let mut eligible = inventory
         .iter()
         .filter_map(|device| {
-            let effective = policy.resolve_for_model(
-                base,
-                &device.name,
-                physical_pci_id(&device.device_id),
-                model_id,
-            );
-            (effective.enabled
-                && effective.allows_model(model_id)
-                && slots.is_none_or(|slots| slots == effective.slots)
-                && device.total_bytes > 0
-                && !device.device_id.is_empty())
-            .then(|| EligibleDevice {
-                device,
-                effective,
-                shares: shares[card_of(&device.device_id)],
-            })
+            let effective = resolve_eligible_gpu(policy, base, device, model_id)?;
+            slots
+                .is_none_or(|slots| slots <= effective.slots)
+                .then(|| EligibleDevice {
+                    device,
+                    effective,
+                    shares: shares[card_of(&device.device_id)],
+                })
         })
         .collect::<Vec<_>>();
     // An explicit zero-layer card is used only when no card offers offload.
@@ -316,15 +427,54 @@ impl ResidentEngine {
             LoadStart::Pending(pending) => pending,
         };
         let dimensions = self.model_dimensions(model)?;
-        let mut may_evict = true;
-        let mut tried_demotions = HashSet::new();
+        let pinned_slots = self.state.lock().slot_counts.get(&key).copied();
+        let mut retry = PolicyRetry::default();
+        loop {
+            let result = self.try_policy_load(
+                policy,
+                model,
+                control,
+                dimensions,
+                pinned_slots,
+                &mut pending,
+                &mut retry,
+            );
+            let Some(slots) = retry.measured_slots.take() else {
+                return result;
+            };
+            if pinned_slots.is_some() || slots == 1 {
+                return result;
+            }
+            let max_slots = smaller_slot_limit(slots);
+            eprintln!(
+                "Cusco residency: retrying model `{}` with at most {max_slots} slots after \
+                 measured capacity rejected {slots} slots",
+                model.id,
+            );
+            retry.max_slots = Some(max_slots);
+        }
+    }
+
+    fn try_policy_load(
+        &self,
+        policy: &GpuPolicy,
+        model: &ModelRecord,
+        control: Option<&RequestControl>,
+        dimensions: (u64, u32),
+        pinned_slots: Option<u32>,
+        pending: &mut PendingLoad<'_>,
+        retry: &mut PolicyRetry,
+    ) -> Result<Arc<ResidentModel>, Error> {
         let load = loop {
             if let Some(control) = control {
                 control.check()?;
             }
             let inventory = self.loader.accelerator_memory();
             let mut state = self.state.lock();
-            let pinned_slots = state.slot_counts.get(&key).copied();
+            let (min_slots, max_slots) = pinned_slots
+                .map_or((1, retry.max_slots.unwrap_or(u32::MAX)), |slots| {
+                    (slots, slots)
+                });
             let eligible =
                 eligible_devices(policy, &self.config, &inventory, &model.id, pinned_slots);
             if eligible.is_empty() {
@@ -344,8 +494,9 @@ impl ResidentEngine {
                 &eligible,
                 model,
                 dimensions,
-                may_evict,
-                &tried_demotions,
+                min_slots..=max_slots,
+                !retry.evicted,
+                &retry.tried_demotions,
             )? {
                 PolicyPlan::Load(load) => {
                     let id = state.next_reservation;
@@ -354,7 +505,7 @@ impl ResidentEngine {
                         id,
                         Reservation {
                             card: load.card.clone(),
-                            point: Self::charged_point(
+                            charge: Self::load_charge(
                                 load.config,
                                 Self::with_headroom(load.estimate),
                             ),
@@ -364,7 +515,7 @@ impl ResidentEngine {
                     break load;
                 }
                 PolicyPlan::Demote(key, entry) => {
-                    tried_demotions.insert(key);
+                    retry.tried_demotions.insert(key);
                     Self::spill_context(&mut state, &entry)?;
                 }
                 PolicyPlan::Evict(keys) => {
@@ -377,7 +528,7 @@ impl ResidentEngine {
                             id,
                             Reservation {
                                 card: entry.placement.as_ref().unwrap().card.clone(),
-                                point: Self::effective_point(&entry),
+                                charge: Self::resident_charge(&entry),
                             },
                         );
                         victims.push((id, entry));
@@ -386,7 +537,7 @@ impl ResidentEngine {
                     Self::refresh_metrics(&mut state);
                     // Evict at most once per load. If live memory does not
                     // recover as accounted, fail rather than cascade.
-                    may_evict = false;
+                    retry.evicted = true;
                     for (id, entry) in victims {
                         // Keep charging the victim until its native buffers are released.
                         parking_lot::MutexGuard::unlocked(&mut state, || drop(entry));
@@ -395,6 +546,12 @@ impl ResidentEngine {
                 }
             }
         };
+        if pinned_slots.is_none() && load.config.slots < load.requested_slots {
+            eprintln!(
+                "Cusco residency: model `{}` on {} is trying {} of {} configured slots",
+                model.id, load.device_id, load.config.slots, load.requested_slots,
+            );
+        }
 
         // The native load runs without the residency lock; the reservation
         // keeps concurrent placements from spending this card's budget.
@@ -403,27 +560,58 @@ impl ResidentEngine {
             ..load.config
         };
         let id = pending.reservation.unwrap();
-        let mut admit = |native| {
+        let available = |state: &ResidencyState| {
+            let (device, _) = state.card_usage(&load.card);
+            let (host, storage) = state.pooled_usage();
+            ResidencyConfig {
+                device_bytes: selected_config
+                    .device_bytes
+                    .min(load.device_budget.saturating_sub(device)),
+                host_bytes: selected_config
+                    .host_bytes
+                    .min(self.config.host_bytes.saturating_sub(host)),
+                storage_bytes: selected_config
+                    .storage_bytes
+                    .min(self.config.storage_bytes.saturating_sub(storage)),
+                ..selected_config
+            }
+        };
+        let compatible = |point: OperatingPoint| {
+            point.gpu_layers == selected_config.gpu_layers
+                && (!selected_config.require_competent || point.competent)
+        };
+        let incompatible = || {
+            Error::State(format!(
+                "native operating point does not meet the requested GPU layer coverage on {}",
+                load.device_id
+            ))
+        };
+        let mut measured_shortage = false;
+        let mut admit = |native: OperatingPoint| {
             if let Some(control) = control {
                 control.check()?;
             }
-            let point = Self::charged_point(
-                selected_config,
-                Self::with_headroom(Self::conservative_point(native, load.estimate)),
-            );
-            self.reprice_reservation(id, point, |state| {
-                let (device, _) = state.card_usage(&load.card);
-                let (host, storage) = state.pooled_usage();
-                Self::fits_with(selected_config, point, std::iter::empty())
-                    && fits_remaining(
-                        self.config,
-                        load.device_budget,
-                        device,
-                        host,
-                        storage,
-                        point,
-                    )
-            })
+            if !compatible(native) {
+                return Err(incompatible());
+            }
+            let point = Self::with_headroom(Self::conservative_point(native, load.estimate));
+            let charge = Self::load_charge(selected_config, point);
+            let mut rejected = None;
+            let result = self.reprice_reservation(id, charge, |state| {
+                let room = available(state);
+                if charge.fits(room) {
+                    true
+                } else {
+                    rejected = Some(room);
+                    false
+                }
+            });
+            if let Some(room) = rejected {
+                measured_shortage = true;
+                report_shortage(&model.id, &load.device_id, "measured", room, point, charge);
+                return Err(measured_capacity_error(&load.device_id, room, charge));
+            }
+            result
         };
         let loaded = self
             .loader
@@ -432,41 +620,46 @@ impl ResidentEngine {
         match loaded {
             Ok((engine, native)) => {
                 let point = Self::with_headroom(Self::conservative_point(native, load.estimate));
-                let charged = Self::charged_point(selected_config, point);
+                let charge = Self::load_charge(selected_config, point);
                 // Release only our own estimate. The card and both pooled budgets
                 // must still fit alongside every other commit and reservation.
                 let mut reservation = state.reservations.remove(&id).unwrap();
-                let cancelled = control.and_then(|control| control.check().err());
-                let (device, _) = state.card_usage(&load.card);
-                let (host, storage) = state.pooled_usage();
-                if cancelled.is_some()
-                    || point.gpu_layers != selected_config.gpu_layers
-                    || (selected_config.require_competent && !point.competent)
-                    || !Self::fits_with(selected_config, charged, std::iter::empty())
-                    || !fits_remaining(
-                        self.config,
-                        load.device_budget,
-                        device,
-                        host,
-                        storage,
-                        charged,
-                    )
-                {
+                let room = available(&state);
+                let mut failure = control.and_then(|control| control.check().err());
+                if failure.is_none() {
+                    if !compatible(point) {
+                        failure = Some(incompatible());
+                    } else if !charge.fits(room) {
+                        report_shortage(
+                            &model.id,
+                            &load.device_id,
+                            "measured",
+                            room,
+                            point,
+                            charge,
+                        );
+                        retry.measured_slots = Some(selected_config.slots);
+                        failure = Some(measured_capacity_error(&load.device_id, room, charge));
+                    }
+                }
+                if let Some(error) = failure {
                     // Keep charging the measured allocation until it is released.
-                    reservation.point = charged;
+                    reservation.charge = charge;
                     state.reservations.insert(id, reservation);
                     state.metrics.load_failures += 1;
                     drop(state);
                     drop(engine);
-                    return Err(cancelled.unwrap_or_else(|| {
-                        Error::State(format!(
-                            "measured operating point exceeds current placement limits on GPU `{}`",
-                            load.device_id
-                        ))
-                    }));
+                    self.state.lock().reservations.remove(&id);
+                    pending.reservation = None;
+                    return Err(error);
                 }
+                if pinned_slots.is_none() {
+                    state
+                        .slot_counts
+                        .insert(pending.key.clone(), selected_config.slots);
+                }
+                let key = pending.key.clone();
                 pending.finish(&mut state);
-                state.slot_counts.insert(key.clone(), selected_config.slots);
                 Ok(Self::insert_entry(
                     &mut state,
                     key,
@@ -481,10 +674,15 @@ impl ResidentEngine {
                         reclaimable_device_bytes: native.device_bytes,
                     }),
                     selected_config,
+                    true,
                 ))
             }
             Err(error) => {
-                pending.finish(&mut state);
+                state.reservations.remove(&id);
+                pending.reservation = None;
+                if measured_shortage {
+                    retry.measured_slots = Some(selected_config.slots);
+                }
                 state.metrics.load_failures += 1;
                 Err(error)
             }
@@ -497,6 +695,7 @@ impl ResidentEngine {
         eligible: &[EligibleDevice<'_>],
         model: &ModelRecord,
         (model_bytes, model_layers): (u64, u32),
+        slots: std::ops::RangeInclusive<u32>,
         may_evict: bool,
         tried_demotions: &HashSet<(String, u64)>,
     ) -> Result<PolicyPlan, Error> {
@@ -543,7 +742,7 @@ impl ResidentEngine {
                     .min(device.total_bytes.saturating_mul(*shares)),
                 context_reserve_bytes: reserve,
                 n_ctx: effective.context_tokens,
-                slots: effective.slots,
+                slots: effective.slots.min(*slots.end()),
                 publication_interval_tokens: effective.publication_interval_tokens,
                 gpu_layers: effective.gpu_layers,
                 ..self.config
@@ -555,14 +754,47 @@ impl ResidentEngine {
                 storage_bytes: self.config.storage_bytes.saturating_sub(storage_used),
                 ..base
             };
-            if let Ok(point) = Self::estimate_with(config, model_bytes, model_layers)
-                && (point.gpu_layers > 0 || config.gpu_layers == 0)
-                && Self::fits_with(
-                    config,
-                    Self::charged_point(config, Self::with_headroom(point)),
-                    std::iter::empty(),
-                )
-            {
+            let estimate = |config: ResidencyConfig| {
+                // Layer selection already accounts for the device margin:
+                // one offloaded layer (or a competent point, if required)
+                // and both pooled resources grow monotonically with slots.
+                let point = Self::estimate_with(config, model_bytes, model_layers).ok()?;
+                ((point.gpu_layers > 0 || config.gpu_layers == 0)
+                    && Self::load_charge(config, Self::with_headroom(point)).fits(config))
+                .then_some(point)
+            };
+            let fit = largest_fitting_slots(*slots.start(), config.slots, |slots| {
+                estimate(ResidencyConfig { slots, ..config })
+            });
+            if fit.as_ref().is_none_or(|(count, _)| *count < config.slots) {
+                let requested = ResidencyConfig {
+                    device_bytes: u64::MAX,
+                    // Estimate the requested offload even when the current
+                    // room is too small to meet the competence floor.
+                    require_competent: false,
+                    ..config
+                };
+                match Self::estimate_with(requested, model_bytes, model_layers) {
+                    Ok(point) => {
+                        let point = Self::with_headroom(point);
+                        report_shortage(
+                            &model.id,
+                            &device.device_id,
+                            "estimated",
+                            config,
+                            point,
+                            Self::load_charge(config, point),
+                        );
+                    }
+                    Err(error) => eprintln!(
+                        "Cusco residency: cannot estimate {} slots × {} tokens for model `{}` \
+                         on {}: {error}",
+                        config.slots, config.n_ctx, model.id, device.device_id,
+                    ),
+                }
+            }
+            if let Some((slots, point)) = fit {
+                let config = ResidencyConfig { slots, ..config };
                 // Most offloaded layers, then the card with the most room left,
                 // then a stable device ID.
                 let rank = (
@@ -577,6 +809,7 @@ impl ResidentEngine {
                             device_id: device.device_id.clone(),
                             card: card.to_owned(),
                             device_budget: base.device_bytes,
+                            requested_slots: effective.slots,
                             config,
                             estimate: point,
                         },
@@ -591,31 +824,27 @@ impl ResidentEngine {
                 gpu_layers: if base.require_competent {
                     base.gpu_layers
                 } else {
-                    base.gpu_layers.min(1)
+                    i32::from(base.gpu_layers != 0)
                 },
                 device_bytes: base.device_bytes.min(device.total_bytes),
+                slots: *slots.start(),
                 ..base
             };
-            let Ok(point) = Self::estimate_with(minimum, model_bytes, model_layers) else {
+            let Some(point) = estimate(minimum) else {
                 continue;
             };
-            let point = Self::charged_point(minimum, Self::with_headroom(point));
-            // Never reclaim for a placement this card's budget can never hold.
-            if (base.gpu_layers > 0 && point.gpu_layers == 0)
-                || !Self::fits_with(minimum, point, std::iter::empty())
-            {
-                continue;
-            }
+            let charge = Self::load_charge(minimum, Self::with_headroom(point));
+            // The estimate above already rejected impossible card budgets.
             let need = Shortfall {
-                card: point.device_bytes.saturating_sub(card_room),
-                live: u128::from(point.device_bytes.saturating_sub(live_free))
+                card: charge.device_bytes.saturating_sub(card_room),
+                live: u128::from(charge.device_bytes.saturating_sub(live_free))
                     * u128::from(*shares),
-                host: point.host_bytes.saturating_sub(config.host_bytes),
-                storage: point.model_bytes.saturating_sub(config.storage_bytes),
+                host: charge.host_bytes.saturating_sub(config.host_bytes),
+                storage: charge.storage_bytes.saturating_sub(config.storage_bytes),
             };
 
             if demotion.is_none() && need.host > 0 && need.card == 0 && need.live == 0 {
-                let storage_room = config.storage_bytes.saturating_sub(point.model_bytes);
+                let storage_room = config.storage_bytes.saturating_sub(charge.storage_bytes);
                 demotion = idle
                     .iter()
                     .find(|(key, entry)| {
@@ -683,7 +912,7 @@ impl ResidentEngine {
         state: &ResidencyState,
         target: &Arc<ResidentModel>,
         placement: &Placement,
-        point: OperatingPoint,
+        charge: ResidencyCharge,
     ) -> bool {
         let mut device = 0u64;
         let mut host = 0u64;
@@ -695,21 +924,21 @@ impl ResidentEngine {
             .map(|entry| {
                 (
                     on_card(entry, &placement.card),
-                    Self::effective_point(entry),
+                    Self::resident_charge(entry),
                 )
             })
             .chain(
                 state
                     .reservations
                     .values()
-                    .map(|reservation| (reservation.card == placement.card, reservation.point)),
+                    .map(|reservation| (reservation.card == placement.card, reservation.charge)),
             );
         for (local, other) in others {
             if local {
                 device = device.saturating_add(other.device_bytes);
             }
             host = host.saturating_add(other.host_bytes);
-            storage = storage.saturating_add(other.model_bytes);
+            storage = storage.saturating_add(other.storage_bytes);
         }
         fits_remaining(
             config,
@@ -717,7 +946,7 @@ impl ResidentEngine {
             device,
             host,
             storage,
-            point,
+            charge,
         )
     }
 }

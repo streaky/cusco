@@ -1,6 +1,8 @@
+mod shared_snapshots;
+
 use crate::{
     ContextSlotOccupancy, DeviceResidency, EngineOutput, EngineRequest, Error, ExecutionSession,
-    InferenceEngine, PrefillMetrics, QuantumKind, QuantumObservation, SessionStep,
+    InferenceEngine, KvSlotStatus, PrefillMetrics, QuantumKind, QuantumObservation, SessionStep,
     TelemetryUnavailable, residency::CacheResidency,
 };
 use cusco_context_store::{
@@ -12,15 +14,20 @@ use cusco_executor::{
     Sampler,
 };
 use cusco_physical_manager::{
-    Capacity, Component, PhysicalManager, PhysicalRepresentationId, Tier,
+    Capacity, Component, DeviceResidencyBytes, PhysicalManager, PhysicalRepresentationId, Tier,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
+use shared_snapshots::{SharedSnapshots, SnapshotCursor};
 use std::{
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -32,6 +39,7 @@ const DEFAULT_PUBLICATION_INTERVAL_TOKENS: usize = 32;
 struct ExecutionProfile {
     publication_interval_tokens: usize,
     required_components: ComponentMask,
+    resident_pages: bool,
 }
 
 impl ExecutionProfile {
@@ -67,6 +75,7 @@ impl ExecutionProfile {
         Ok(Self {
             publication_interval_tokens,
             required_components,
+            resident_pages: false,
         })
     }
 
@@ -117,9 +126,21 @@ struct SpilledMapping {
     position: usize,
 }
 
+// Dashboard readers never acquire MappedState. Publish completed samples
+// between quanta; never hold a telemetry lock while querying the backend.
+struct SlotTelemetry {
+    counters: Mutex<(
+        Option<cusco_executor::ContextSlots>,
+        Option<cusco_executor::ResidentKvStats>,
+    )>,
+    allocations: Mutex<Result<Vec<cusco_executor::AcceleratorAllocation>, TelemetryUnavailable>>,
+    allocations_requested: AtomicBool,
+}
+
 struct MappedState {
     executor: Executor,
     root: RepresentationHandle,
+    shared_snapshots: Option<Arc<SharedSnapshots>>,
     logical: ContextStore,
     physical: PhysicalManager,
     model_epoch: ModelEpoch,
@@ -128,7 +149,132 @@ struct MappedState {
     _spill_owner: Option<Arc<PoolSpillDirectory>>,
     spill_capacity: usize,
     spill_bytes: usize,
+    page_residency: Option<Box<dyn FnMut(DeviceResidencyBytes) + Send>>,
+    telemetry: Arc<SlotTelemetry>,
     metrics: MappedMetrics,
+}
+
+impl MappedState {
+    fn publish_telemetry(&mut self, final_sample: bool) {
+        let pages = self.executor.resident_page_stats();
+        let occupancy = self.executor.context_slots();
+        *self.telemetry.counters.lock() = (occupancy, pages);
+        // Coalesce dashboard demand instead of allocating a backend buffer
+        // breakdown for every decoded token.
+        if self
+            .telemetry
+            .allocations_requested
+            .swap(false, Ordering::Relaxed)
+            || final_sample
+        {
+            let sample = self
+                .executor
+                .accelerator_allocations()
+                .map_err(|_| TelemetryUnavailable::Unavailable);
+            *self.telemetry.allocations.lock() = sample;
+        }
+        if let (Some(publish), Some(stats)) = (&mut self.page_residency, pages) {
+            let bytes = stats.bytes_per_page as usize;
+            publish(DeviceResidencyBytes {
+                device_active: stats.active_pages as usize * bytes,
+                device_warm: (stats.used_pages - stats.active_pages) as usize * bytes,
+                ..DeviceResidencyBytes::default()
+            });
+        }
+    }
+
+    fn decode(&mut self, tokens: &[i32]) -> Result<Decode, Error> {
+        match self.executor.decode(tokens) {
+            Err(cusco_executor::Error::ResidentPoolFull) => {}
+            result => return result.map_err(state_error),
+        }
+
+        // The failed preflight wrote no rows. Simulate least-recently-used leaf
+        // releases, including any parents that become idle, before dropping a handle.
+        let candidates = self.eviction_candidates();
+        let evict = self
+            .executor
+            .plan_resident_eviction(
+                tokens.len(),
+                candidates.iter().map(|id| {
+                    self.resident[id]
+                        .native
+                        .as_ref()
+                        .expect("resident candidate")
+                }),
+            )
+            .map_err(state_error)?;
+        for victim in candidates.into_iter().take(evict) {
+            if self
+                .physical
+                .active_binding(EXECUTION_SLOT)
+                .is_some_and(|(_, id)| id == victim)
+            {
+                self.physical
+                    .release_binding(EXECUTION_SLOT)
+                    .map_err(state_error)?;
+            }
+            self.logical.release_mapping(victim).map_err(state_error)?;
+            let removed = self
+                .resident
+                .remove(&victim)
+                .expect("selected resident mapping");
+            release_representations(&mut self.physical, &removed.representations);
+        }
+        self.executor.decode(tokens).map_err(state_error)
+    }
+
+    fn eviction_candidates(&self) -> Vec<EvaluatedPrefixId> {
+        let active = self.executor.mapping_metrics().active_identity;
+        idle_eviction_order(
+            &self.logical,
+            self.resident.iter().filter_map(|(&id, mapping)| {
+                let handle = mapping.native.as_ref()?;
+                if handle.identity() == active || !handle.is_unique() {
+                    return None;
+                }
+                let recency = self
+                    .physical
+                    .representation(*mapping.representations.first()?)?
+                    .last_used;
+                Some((id, recency))
+            }),
+        )
+    }
+}
+
+fn idle_eviction_order(
+    logical: &ContextStore,
+    candidates: impl IntoIterator<Item = (EvaluatedPrefixId, u64)>,
+) -> Vec<EvaluatedPrefixId> {
+    let mut pending = HashMap::new();
+    let mut leaves = BinaryHeap::new();
+    for (id, recency) in candidates {
+        if let Some(refs) = logical.references(id)
+            && refs.catalog == 1
+            && refs.contexts == 0
+        {
+            let parent = logical.mapping(id).and_then(|mapping| mapping.parent);
+            pending.insert(id, (recency, refs.dependents, parent));
+            if refs.dependents == 0 {
+                leaves.push(Reverse((recency, id)));
+            }
+        }
+    }
+
+    let mut order = Vec::new();
+    while let Some(Reverse((_, id))) = leaves.pop() {
+        order.push(id);
+        if let Some(parent) = pending[&id].2
+            && let Some((recency, dependents, _)) = pending.get_mut(&parent)
+        {
+            *dependents -= 1;
+            if *dependents == 0 {
+                leaves.push(Reverse((*recency, parent)));
+            }
+        }
+    }
+    order
 }
 
 pub struct MappedEngine {
@@ -136,6 +282,7 @@ pub struct MappedEngine {
     model_path: Arc<str>,
     context_capacity: usize,
     cache_residency: Arc<CacheResidency>,
+    telemetry: Arc<SlotTelemetry>,
     state: Arc<Mutex<MappedState>>,
 }
 
@@ -220,7 +367,7 @@ impl MappedEngine {
         cache_residency: Arc<CacheResidency>,
     ) -> Result<Arc<Self>, Error> {
         let (executor, model_path) =
-            open_executor(model_path.as_ref(), n_ctx, gpu_layers, device_id)?;
+            open_executor(model_path.as_ref(), n_ctx, gpu_layers, device_id, false)?;
         Self::from_executor(
             executor,
             model_path,
@@ -251,12 +398,23 @@ impl MappedEngine {
         cache_residency: Arc<CacheResidency>,
         spill_owner: Option<Arc<PoolSpillDirectory>>,
     ) -> Result<Self, Error> {
+        let pages = executor.resident_page_stats();
+        let spill_dir = spill_dir.filter(|_| pages.is_none());
         if let Some(path) = &spill_dir {
             reset_spill_directory(path)?;
         }
         let capabilities = executor.capabilities();
-        let profile =
+        let mut profile =
             ExecutionProfile::from_capabilities(&capabilities, publication_interval_tokens)?;
+        if let Some(stats) = &pages {
+            // Prefer full pages so published prefixes leave no unused tail rows.
+            profile.publication_interval_tokens = publication_interval_tokens
+                .checked_next_multiple_of(stats.page_size as usize)
+                .ok_or_else(|| {
+                    Error::State("resident page publication interval overflow".into())
+                })?;
+            profile.resident_pages = true;
+        }
         if capabilities.training_context_tokens == 0 {
             return Err(Error::State(
                 "executor did not report the model context capacity".into(),
@@ -267,16 +425,32 @@ impl MappedEngine {
             device_bytes,
             host_bytes,
         });
-        physical.set_device_residency_publisher(cache_residency.publisher());
+        let page_residency = if pages.is_some() {
+            Some(cache_residency.publisher())
+        } else {
+            physical.set_device_residency_publisher(cache_residency.publisher());
+            None
+        };
+        let telemetry = Arc::new(SlotTelemetry {
+            counters: Mutex::new((executor.context_slots(), pages)),
+            allocations: Mutex::new(
+                executor
+                    .accelerator_allocations()
+                    .map_err(|_| TelemetryUnavailable::Unavailable),
+            ),
+            allocations_requested: AtomicBool::new(false),
+        });
 
         Ok(Self {
             profile,
             context_capacity: n_ctx as usize,
             model_path,
             cache_residency,
+            telemetry: telemetry.clone(),
             state: Arc::new(Mutex::new(MappedState {
                 executor,
                 root,
+                shared_snapshots: None,
                 logical: ContextStore::default(),
                 physical,
                 resident: HashMap::new(),
@@ -286,6 +460,8 @@ impl MappedEngine {
                 spill_bytes: 0,
                 model_epoch,
                 metrics: MappedMetrics::default(),
+                page_residency,
+                telemetry,
             })),
         })
     }
@@ -296,7 +472,9 @@ impl MappedEngine {
 
     pub fn spill_inactive_mappings(&self) -> Result<usize, Error> {
         let mut state = self.state.lock();
-        spill_inactive_mappings(&mut state)
+        let result = spill_inactive_mappings(&mut state);
+        state.publish_telemetry(true);
+        result
     }
 
     pub fn model_path(&self) -> &str {
@@ -376,6 +554,7 @@ struct MappedSession {
     request: EngineRequest,
     stage: MappedStage,
     tokens: Vec<i32>,
+    snapshot_cursor: SnapshotCursor,
     logical_context: Option<LogicalContextId>,
     active_mapping: Option<RepresentationHandle>,
     parent: Option<EvaluatedPrefixId>,
@@ -436,15 +615,47 @@ impl MappedSession {
         self.tokens = self.request.prior_tokens.clone();
         self.tokens.extend_from_slice(&prompt);
         self.input_tokens = self.tokens.len();
-        let sequence = PersistentTokenSequence::default().append(&self.tokens);
-        let model_epoch = state.model_epoch;
-        let logical_context = state.logical.create(sequence, model_epoch, ADAPTER_EPOCH);
-        let activation = (|| -> Result<_, Error> {
+        let transition_cost_bytes = if let Some(cache) = &state.shared_snapshots {
+            let started = Instant::now();
+            let hit = cache.lookup(&self.tokens)?;
+            self.prefill.prefix_lookup_ns = elapsed_ns(started);
+            let started = Instant::now();
+            let (branch, transferred) = if let Some((snapshot, continuation)) = hit {
+                let branch = state
+                    .executor
+                    .import_mapping(&snapshot)
+                    .map_err(state_error)?;
+                state
+                    .executor
+                    .activate_mapping(&branch)
+                    .map_err(state_error)?;
+                self.cached = snapshot.position;
+                if self.cached == self.input_tokens {
+                    self.next = Some((*continuation).clone());
+                }
+                (branch, snapshot.bytes.len() as u64)
+            } else {
+                let root = state.root.clone();
+                (fork_for_request_branch(&mut state.executor, &root)?, 0)
+            };
+            self.active_mapping = Some(branch);
+            self.evaluated = self.cached;
+            self.evaluated_tokens = self.input_tokens - self.cached;
+            self.prefill.mapping_activation_ns = elapsed_ns(started);
+            self.prefill.transfer_bytes = transferred;
+            transferred
+        } else {
+            let sequence = PersistentTokenSequence::default().append(&self.tokens);
+            let model_epoch = state.model_epoch;
+            let logical_context = state.logical.create(sequence, model_epoch, ADAPTER_EPOCH);
+            self.logical_context = Some(logical_context);
             let prefix_lookup_started = Instant::now();
-            let prefix = state
-                .logical
-                .longest_valid_prefix(logical_context)
-                .map_err(state_error)?;
+            let prefix = if self.profile.resident_pages {
+                state.logical.acquire_longest_valid_prefix(logical_context)
+            } else {
+                state.logical.longest_valid_prefix(logical_context)
+            }
+            .map_err(state_error)?;
             self.prefill.prefix_lookup_ns = elapsed_ns(prefix_lookup_started);
             self.cached = prefix.as_ref().map_or(0, |mapping| mapping.represented_end);
             self.evaluated_tokens = self.tokens.len().saturating_sub(self.cached);
@@ -464,20 +675,12 @@ impl MappedSession {
                 .map_err(state_error)?;
             self.active_mapping = Some(fork_for_request_branch(&mut state.executor, &source)?);
             self.prefill.mapping_activation_ns = elapsed_ns(activation_started);
-            Ok(state
+            state
                 .physical
                 .metrics()
                 .transfer_bytes
-                .saturating_sub(transfer_before))
-        })();
-        let transition_cost_bytes = match activation {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let _ = state.logical.remove_context(logical_context);
-                return Err(error);
-            }
+                .saturating_sub(transfer_before)
         };
-        self.logical_context = Some(logical_context);
         self.prefill.total_tokens = self.input_tokens;
         self.prefill.cached_tokens = self.cached;
         self.prefill.uncached_tokens = self.evaluated_tokens;
@@ -570,6 +773,7 @@ impl MappedSession {
             &images,
             self.request.max_tokens,
             self.context_capacity,
+            self.request.projector_use_gpu,
         );
         self.request.control.check()?;
         // Native counts include both the text tokens and the expanded image embeddings.
@@ -637,12 +841,7 @@ impl MappedSession {
                 .saturating_add(self.request.prefill_chunk_tokens),
         );
         let charged = end.saturating_sub(self.evaluated);
-        self.next = Some(
-            state
-                .executor
-                .decode(&self.tokens[self.evaluated..end])
-                .map_err(state_error)?,
-        );
+        self.next = Some(state.decode(&self.tokens[self.evaluated..end])?);
         self.request.control.check()?;
         state.metrics.decoded_tokens += charged as u64;
         self.evaluated = end;
@@ -650,19 +849,18 @@ impl MappedSession {
             .evaluated
             .is_multiple_of(self.profile.publication_interval_tokens)
         {
-            let snapshot = snapshot_active_mapping(
-                &mut state.executor,
-                self.active_mapping
-                    .as_ref()
-                    .expect("prepared mapping exists"),
-            )?;
             if let Some(published) = publish_block(
                 &mut state,
                 &self.profile,
-                self.logical_context.expect("prepared context exists"),
-                self.evaluated,
+                Publication::at(
+                    self.logical_context,
+                    &self.tokens[..self.evaluated],
+                    &mut self.snapshot_cursor,
+                ),
                 self.parent,
-                snapshot,
+                self.active_mapping
+                    .as_ref()
+                    .expect("prepared mapping exists"),
                 self.next.as_ref().expect("decode result exists"),
             )? {
                 self.parent = Some(published);
@@ -710,8 +908,10 @@ impl MappedSession {
                 .map_err(state_error)?;
         }
         self.request.control.check()?;
-        if let Some(context) = self.logical_context {
+        if self.request.images.is_empty() {
             self.tokens.push(sampled);
+        }
+        if let Some(context) = self.logical_context {
             state
                 .logical
                 .append(context, &[sampled])
@@ -721,29 +921,28 @@ impl MappedSession {
         if terminal_or_control || self.generated == self.request.max_tokens {
             self.stage = MappedStage::Publication;
         } else {
-            let result = state.executor.decode(&[sampled]);
+            let result = state.decode(&[sampled]);
             self.request.control.check()?;
-            self.next = Some(result.map_err(state_error)?);
+            self.next = Some(result?);
             state.metrics.decoded_tokens += 1;
             self.evaluated += 1;
-            if let Some(context) = self.logical_context
+            if self.request.images.is_empty()
                 && self
                     .evaluated
                     .is_multiple_of(self.profile.publication_interval_tokens)
             {
-                let snapshot = snapshot_active_mapping(
-                    &mut state.executor,
-                    self.active_mapping
-                        .as_ref()
-                        .expect("prepared mapping exists"),
-                )?;
                 if let Some(published) = publish_block(
                     &mut state,
                     &self.profile,
-                    context,
-                    self.evaluated,
+                    Publication::at(
+                        self.logical_context,
+                        &self.tokens[..self.evaluated],
+                        &mut self.snapshot_cursor,
+                    ),
                     self.parent,
-                    snapshot,
+                    self.active_mapping
+                        .as_ref()
+                        .expect("prepared mapping exists"),
                     self.next.as_ref().expect("decode result exists"),
                 )? {
                     self.parent = Some(published);
@@ -798,9 +997,13 @@ impl MappedSession {
         state.metrics.total_bytes_copied = native_metrics.total_bytes_copied;
         state.metrics.graph_recaptures = native_metrics.graph_recaptures;
         let physical_metrics = state.physical.metrics();
-        self.prefill.transfer_bytes = physical_metrics.transfer_bytes;
         self.prefill.device_bytes = physical_metrics.device_total;
-        self.prefill.host_bytes = physical_metrics.host_used;
+        if let Some(cache) = &state.shared_snapshots {
+            self.prefill.host_bytes = cache.host_bytes();
+        } else {
+            self.prefill.transfer_bytes = physical_metrics.transfer_bytes;
+            self.prefill.host_bytes = physical_metrics.host_used;
+        }
         let output = EngineOutput {
             // A token sequence cannot restore the image embeddings in a private mapping.
             successor_tokens: if self.request.images.is_empty() {
@@ -821,7 +1024,7 @@ impl MappedSession {
 
 impl ExecutionSession for MappedSession {
     fn step(&mut self) -> Result<SessionStep, Error> {
-        match self.stage {
+        let result = match self.stage {
             MappedStage::Preparation => self.prepare(),
             MappedStage::Prefill => self.prefill(),
             MappedStage::Decode => self.decode(),
@@ -829,11 +1032,17 @@ impl ExecutionSession for MappedSession {
             MappedStage::Finished => Ok(SessionStep::Finished(
                 self.finished.clone().expect("finished output exists"),
             )),
-        }
+        };
+        self.state
+            .lock()
+            .publish_telemetry(matches!(result, Ok(SessionStep::Finished(_))));
+        result
     }
 
     fn finish(&mut self) -> Result<EngineOutput, Error> {
-        self.publish()
+        let result = self.publish();
+        self.state.lock().publish_telemetry(true);
+        result
     }
 }
 
@@ -846,6 +1055,7 @@ impl Drop for MappedSession {
             if let Some(context) = self.logical_context.take() {
                 let _ = state.logical.remove_context(context);
             }
+            state.publish_telemetry(true);
         }
     }
 }
@@ -898,6 +1108,7 @@ impl MappedEngine {
             request,
             stage: MappedStage::Preparation,
             tokens: Vec::new(),
+            snapshot_cursor: SnapshotCursor::default(),
             logical_context: None,
             active_mapping: None,
             parent: None,
@@ -911,6 +1122,19 @@ impl MappedEngine {
             prefill: PrefillMetrics::default(),
             finished: None,
         })
+    }
+
+    fn kv_slot(&self) -> KvSlotStatus {
+        if !self.profile.resident_pages {
+            return KvSlotStatus::Snapshot;
+        }
+        KvSlotStatus::resident(
+            self.telemetry
+                .counters
+                .lock()
+                .1
+                .ok_or(TelemetryUnavailable::Unavailable),
+        )
     }
 }
 
@@ -926,12 +1150,10 @@ impl InferenceEngine for MappedEngine {
     fn accelerator_allocations(
         &self,
     ) -> Result<Vec<cusco_executor::AcceleratorAllocation>, TelemetryUnavailable> {
-        self.state
-            .try_lock()
-            .ok_or(TelemetryUnavailable::Busy)?
-            .executor
-            .accelerator_allocations()
-            .map_err(|_| TelemetryUnavailable::Unavailable)
+        self.telemetry
+            .allocations_requested
+            .store(true, Ordering::Relaxed);
+        self.telemetry.allocations.lock().clone()
     }
 
     fn device_residency(&self) -> Result<DeviceResidency, TelemetryUnavailable> {
@@ -939,14 +1161,19 @@ impl InferenceEngine for MappedEngine {
     }
 
     fn context_slots(&self) -> Result<Option<ContextSlotOccupancy>, TelemetryUnavailable> {
-        let state = self.state.try_lock().ok_or(TelemetryUnavailable::Busy)?;
-        Ok(state
-            .executor
-            .context_slots()
+        Ok(self
+            .telemetry
+            .counters
+            .lock()
+            .0
             .map(|slots| ContextSlotOccupancy {
                 used: u64::from(slots.used),
                 total: u64::from(slots.total),
             }))
+    }
+
+    fn kv_slots(&self) -> Vec<KvSlotStatus> {
+        vec![self.kv_slot()]
     }
 }
 
@@ -955,15 +1182,22 @@ fn open_executor(
     n_ctx: u32,
     gpu_layers: i32,
     device_id: Option<&str>,
+    require_images: bool,
 ) -> Result<(Executor, Arc<str>), Error> {
     let path = path
         .to_str()
         .ok_or_else(|| Error::State("model path is not UTF-8".into()))?;
-    let executor = match device_id {
-        Some(id) => Executor::open_on_device(path, n_ctx, gpu_layers, id)
-            .map_err(|error| Error::State(format!("executor on GPU {id}: {error}")))?,
-        None => Executor::open(path, n_ctx, gpu_layers).map_err(state_error)?,
+    let requirements = if require_images {
+        cusco_executor::SlotRequirements::Snapshots
+    } else {
+        cusco_executor::SlotRequirements::Text
     };
+    let executor =
+        Executor::open_with_requirements(path, n_ctx, gpu_layers, device_id, requirements)
+            .map_err(|error| match device_id {
+                Some(id) => Error::State(format!("executor on GPU {id}: {error}")),
+                None => state_error(error),
+            })?;
     Ok((executor, Arc::from(path)))
 }
 
@@ -991,8 +1225,40 @@ fn add_slot_costs(
         device_bytes: primary
             .device_bytes
             .checked_add(extra.device_bytes.checked_mul(count)?)?,
+        competent: primary.competent && (count == 0 || extra.competent),
         ..primary
     })
+}
+
+fn execution_buffer_summary(executor: &Executor) -> String {
+    let cusco_executor::ExecutionBuffers { gpu, non_gpu } = executor.execution_buffers();
+    format!(
+        "GPU model/KV/compute = {}/{}/{} bytes; non-GPU model/KV/compute = {}/{}/{} bytes",
+        gpu.model, gpu.context, gpu.compute, non_gpu.model, non_gpu.context, non_gpu.compute,
+    )
+}
+
+fn require_gpu_residency(
+    executor: &Executor,
+    point: OperatingPoint,
+    slot: u32,
+    config: crate::ResidencyConfig,
+) -> Result<(), Error> {
+    if point.competent {
+        return Ok(());
+    }
+    Err(Error::State(format!(
+        "execution slot {slot} cannot verify the competent tier: {}; \
+         available device/host = {}/{} bytes for {} slots. \
+         Requires a full transformer-block offload budget (configured {}, model {}), \
+         GPU model and compute buffers, and GPU KV with no host KV",
+        execution_buffer_summary(executor),
+        config.device_bytes,
+        config.host_bytes,
+        config.slots,
+        point.gpu_layers,
+        point.model_layers,
+    )))
 }
 
 /// Independent mapped contexts over the primary executor's shared weights.
@@ -1003,9 +1269,8 @@ pub(crate) struct MappedPool {
 impl MappedPool {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
-        path: &Path,
+        model: &crate::ModelRecord,
         config: crate::ResidencyConfig,
-        epoch: ModelEpoch,
         model_bytes: u64,
         spill_dir: &Path,
         device_id: Option<&str>,
@@ -1020,11 +1285,16 @@ impl MappedPool {
         let spill = usize::try_from(
             config
                 .context_reserve_bytes
-                .min(config.storage_bytes.saturating_sub(model_bytes) / slots),
+                .min(config.storage_bytes / slots),
         )
         .map_err(state_error)?;
-        let (primary, model_path) =
-            open_executor(path, config.n_ctx, config.gpu_layers, device_id)?;
+        let (primary, model_path) = open_executor(
+            &model.path,
+            config.n_ctx,
+            config.gpu_layers,
+            device_id,
+            model.projector.is_some(),
+        )?;
         let mut point = primary.operating_point();
         point.model_bytes = model_bytes;
         let fits = |point: OperatingPoint| {
@@ -1034,28 +1304,53 @@ impl MappedPool {
                 .is_some_and(|device| device <= config.device_bytes)
                 && point.host_bytes <= config.host_bytes
         };
-        let over_budget = || {
-            Error::State(format!(
-                "mapped pool with {} execution slots exceeds residency capacity",
-                config.slots,
-            ))
-        };
+        let overflow = || Error::State("mapped pool allocation totals overflow".into());
         let extra = if config.slots > 1 {
             primary.slot_operating_point()
         } else {
             point
         };
         let preflight =
-            |point, remaining, admit: &mut dyn FnMut(OperatingPoint) -> Result<(), Error>| {
-                let projected = add_slot_costs(point, extra, remaining)
-                    .filter(|point| fits(*point))
-                    .ok_or_else(&over_budget)?;
-                admit(projected)
+            |point,
+             observed: &Executor,
+             remaining,
+             admit: &mut dyn FnMut(OperatingPoint) -> Result<(), Error>| {
+                let projected = add_slot_costs(point, extra, remaining).ok_or_else(overflow)?;
+                let admission = admit(projected);
+                if !fits(projected) {
+                    let shortage = format!(
+                        "mapped pool with {} execution slots exceeds residency capacity: \
+                     device {} required (including headroom), {} available; \
+                     host {} required, {} available",
+                        config.slots,
+                        projected
+                            .device_bytes
+                            .saturating_add(projected.device_bytes / 20),
+                        config.device_bytes,
+                        projected.host_bytes,
+                        config.host_bytes,
+                    );
+                    eprintln!(
+                        "Cusco residency: `{}` on {}: {shortage}; \
+                     observed slot {} (shared weights and one slot's KV/compute): {}",
+                        model.id,
+                        device_id.unwrap_or("automatic placement"),
+                        config.slots - remaining - 1,
+                        execution_buffer_summary(observed),
+                    );
+                    admission?;
+                    return Err(Error::State(shortage));
+                }
+                admission
             };
-        preflight(point, config.slots - 1, admit)?;
+        if config.require_competent {
+            require_gpu_residency(&primary, point, 0, config)?;
+        }
+        preflight(point, &primary, config.slots - 1, admit)?;
         let directory = spill_dir.join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&directory).map_err(state_error)?;
         let directory = Arc::new(PoolSpillDirectory(directory));
+        let shared = config.slots > 1 && primary.resident_page_stats().is_none();
         let build = |executor, index: u32| {
             MappedEngine::from_executor(
                 executor,
@@ -1063,8 +1358,8 @@ impl MappedPool {
                 config.n_ctx,
                 device,
                 host,
-                epoch,
-                Some(directory.0.join(index.to_string())),
+                ModelEpoch(model.epoch),
+                (!shared).then(|| directory.0.join(index.to_string())),
                 spill,
                 config.publication_interval_tokens,
                 Arc::clone(&cache_residency),
@@ -1077,9 +1372,6 @@ impl MappedPool {
             .map_err(state_error)?;
         slots.push(build(primary, 0)?);
         for index in 1..config.slots {
-            // Recheck observed costs against the budget before each new
-            // allocation in case a preceding slot cost more than predicted.
-            preflight(point, config.slots - index, admit)?;
             let executor = slots[0]
                 .state
                 .lock()
@@ -1093,10 +1385,26 @@ impl MappedPool {
                 device_bytes: measured.device_bytes.max(extra.device_bytes),
                 ..measured
             };
-            point = add_slot_costs(point, accounted, 1)
-                .filter(|point| fits(*point))
-                .ok_or_else(&over_budget)?;
+            point = add_slot_costs(point, accounted, 1).ok_or_else(overflow)?;
+            if config.require_competent {
+                require_gpu_residency(&executor, measured, index, config)?;
+            }
+            // Reprice with this live slot's allocation before allocating any
+            // others, including when this was the last slot.
+            preflight(point, &executor, config.slots - index - 1, admit)?;
             slots.push(build(executor, index)?);
+        }
+        if shared {
+            let host = usize::try_from(config.host_bytes.saturating_sub(point.host_bytes))
+                .map_err(state_error)?;
+            let snapshots = Arc::new(SharedSnapshots::new(
+                host,
+                spill.saturating_mul(slots.len()),
+                Some(directory.0.clone()),
+            ));
+            for slot in &slots {
+                slot.state.lock().shared_snapshots = Some(Arc::clone(&snapshots));
+            }
         }
         Ok((Arc::new(Self { slots }), point))
     }
@@ -1119,6 +1427,10 @@ impl InferenceEngine for MappedPool {
     }
 
     fn demote_inactive(&self) -> Result<usize, Error> {
+        let shared = self.slots[0].state.lock().shared_snapshots.clone();
+        if let Some(cache) = shared {
+            return cache.demote_inactive();
+        }
         self.slots.iter().try_fold(0usize, |total, slot| {
             Ok(total.saturating_add(slot.demote_inactive()?))
         })
@@ -1144,6 +1456,10 @@ impl InferenceEngine for MappedPool {
             total.total = total.total.saturating_add(occupancy.total);
         }
         Ok(Some(total))
+    }
+
+    fn kv_slots(&self) -> Vec<KvSlotStatus> {
+        self.slots.iter().map(|slot| slot.kv_slot()).collect()
     }
 }
 
@@ -1261,21 +1577,49 @@ fn snapshot_active_mapping(
     executor.commit_mapping(prepared).map_err(state_error)
 }
 
+enum Publication {
+    Local(LogicalContextId, usize),
+    Shared(shared_snapshots::Key),
+}
+
+impl Publication {
+    fn at(context: Option<LogicalContextId>, tokens: &[i32], cursor: &mut SnapshotCursor) -> Self {
+        match context {
+            Some(context) => Self::Local(context, tokens.len()),
+            None => Self::Shared(cursor.key(tokens)),
+        }
+    }
+}
+
 fn publish_block(
     state: &mut MappedState,
     profile: &ExecutionProfile,
-    context: LogicalContextId,
-    represented_end: usize,
+    publication: Publication,
     parent: Option<EvaluatedPrefixId>,
-    native: RepresentationHandle,
+    active: &RepresentationHandle,
     continuation: &Decode,
 ) -> Result<Option<EvaluatedPrefixId>, Error> {
     let required = profile.required_mask();
     let serialized_bytes = state
         .executor
-        .describe_representation(&native)
+        .describe_representation(active)
         .map_err(state_error)?
         .serialized_bytes;
+    let (context, represented_end) = match publication {
+        Publication::Local(context, len) => (context, len),
+        Publication::Shared(key) => {
+            let cache = state
+                .shared_snapshots
+                .as_ref()
+                .expect("pool owns shared snapshots");
+            if cache.publish(key, serialized_bytes, continuation, || {
+                state.executor.export_mapping(active).map_err(state_error)
+            })? {
+                state.metrics.published_blocks += 1;
+            }
+            return Ok(None);
+        }
+    };
     let component_count = profile.components().count();
     let bytes_per_component = serialized_bytes
         .checked_add(component_count.saturating_sub(1))
@@ -1335,6 +1679,15 @@ fn publish_block(
         .map_err(state_error)?;
     let mapping_id = prepared_publication.mapping_id();
     let existing = state.resident.get(&mapping_id).cloned();
+    // Snapshot forks copy the entire sequence; only fork after admission and
+    // when there isn't already a usable native checkpoint for this prefix.
+    let published_native = match existing
+        .as_ref()
+        .and_then(|resident| resident.native.clone())
+    {
+        Some(native) => native,
+        None => snapshot_active_mapping(&mut state.executor, active)?,
+    };
     let mut registered = Vec::new();
     let representations = if let Some(resident) = &existing {
         resident.representations.clone()
@@ -1346,7 +1699,12 @@ fn publish_block(
                 component,
                 represented_end,
                 bytes_per_component,
-                Tier::Host,
+                // Handles into the preallocated page pool own no serialized bytes.
+                if profile.resident_pages {
+                    Tier::Device
+                } else {
+                    Tier::Host
+                },
                 represented_end as u64,
             ) {
                 Ok(id) => registered.push(id),
@@ -1391,10 +1749,6 @@ fn publish_block(
             return Err(state_error(error));
         }
     }
-    let published_native = existing
-        .as_ref()
-        .and_then(|resident| resident.native.clone())
-        .unwrap_or_else(|| native.clone());
     if let Err(error) = state.physical.commit_mapped_transition(
         transition,
         expected_revision,
@@ -1413,7 +1767,7 @@ fn publish_block(
         state.resident.insert(
             mapping.id,
             ResidentMapping {
-                native: Some(native),
+                native: Some(published_native),
                 spill: None,
                 representations,
                 continuation: continuation.clone(),
@@ -1463,6 +1817,63 @@ mod tests {
     use crate::{FrontierControl, ModelRecord, RequestControl, SchedulingMetadata};
     use std::{path::PathBuf, sync::Arc};
 
+    #[test]
+    fn idle_eviction_respects_live_prefix_pins_and_leaf_recency() {
+        let mut logical = ContextStore::default();
+        let sequence = PersistentTokenSequence::default().append(&[1, 2, 3]);
+        let producer = logical.create(sequence.clone(), ModelEpoch(1), ADAPTER_EPOCH);
+        let mask = ComponentMask::GLOBAL_KV;
+        let mut publish = |end, parent| {
+            let prepared = logical
+                .prepare_publication(producer, end, parent, mask, mask, [0; 32])
+                .unwrap();
+            logical.commit_publication(prepared).unwrap().id
+        };
+        let root = publish(1, None);
+        let child = publish(2, Some(root));
+        let leaf = publish(3, Some(child));
+        logical.remove_context(producer).unwrap();
+
+        let other_context = logical.create(
+            PersistentTokenSequence::default().append(&[4]),
+            ModelEpoch(1),
+            ADAPTER_EPOCH,
+        );
+        let prepared = logical
+            .prepare_publication(other_context, 1, None, mask, mask, [0; 32])
+            .unwrap();
+        let other = logical.commit_publication(prepared).unwrap().id;
+        logical.remove_context(other_context).unwrap();
+
+        let consumer = logical.create(sequence, ModelEpoch(1), ADAPTER_EPOCH);
+        assert_eq!(
+            logical
+                .acquire_longest_valid_prefix(consumer)
+                .unwrap()
+                .unwrap()
+                .id,
+            leaf
+        );
+        let candidates = [(root, 0), (child, 1), (leaf, 3), (other, 2)];
+        assert_eq!(idle_eviction_order(&logical, candidates), [other]);
+        assert_eq!(logical.references(leaf).unwrap().contexts, 1);
+
+        logical.remove_context(consumer).unwrap();
+        // A dependent that cannot be evicted keeps its ancestors out of the plan.
+        assert_eq!(
+            idle_eviction_order(&logical, [candidates[0], candidates[1], candidates[3]]),
+            [other]
+        );
+        assert_eq!(
+            idle_eviction_order(&logical, candidates),
+            [other, leaf, child, root]
+        );
+        for (id, _) in candidates {
+            assert_eq!(logical.references(id).unwrap().catalog, 1);
+        }
+        assert_eq!(logical.references(child).unwrap().dependents, 1);
+    }
+
     fn model() -> ModelRecord {
         ModelRecord {
             id: "gemma".into(),
@@ -1500,6 +1911,13 @@ mod tests {
         assert_eq!(three.context_bytes, 24);
         assert_eq!(three.device_bytes, 130);
         assert_eq!(three.host_bytes, 118);
+        assert!(three.competent);
+        let non_gpu_slot = OperatingPoint {
+            competent: false,
+            ..extra
+        };
+        assert!(!add_slot_costs(primary, non_gpu_slot, 1).unwrap().competent);
+        assert!(add_slot_costs(primary, non_gpu_slot, 0).unwrap().competent);
         assert!(
             add_slot_costs(
                 primary,
@@ -1513,60 +1931,105 @@ mod tests {
         );
     }
 
+    const SNAPSHOT_POOL_CONFIG: crate::ResidencyConfig = crate::ResidencyConfig {
+        device_bytes: 1 << 24,
+        host_bytes: 1 << 24,
+        storage_bytes: 1 << 24,
+        context_reserve_bytes: 1 << 16,
+        n_ctx: 128,
+        slots: 2,
+        publication_interval_tokens: 16,
+        gpu_layers: 0,
+        require_competent: false,
+    };
+
     #[test]
-    fn mapped_pool_uses_independent_full_windows_and_spill_owners() {
+    fn competent_pool_rejects_missing_gpu_allocation_evidence() {
+        let model = model();
+        let spill = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let error = MappedPool::open(
+            &model,
+            crate::ResidencyConfig {
+                gpu_layers: 1,
+                require_competent: true,
+                ..SNAPSHOT_POOL_CONFIG
+            },
+            model.size_bytes,
+            &spill,
+            None,
+            Arc::new(CacheResidency::default()),
+            &mut |_| Ok(()),
+        )
+        .err()
+        .expect("the deterministic executor does not allocate GPU buffers")
+        .to_string();
+        assert!(error.contains("execution slot 0 cannot verify the competent tier"));
+        assert!(error.contains("GPU model/KV/compute = 0/0/0 bytes"));
+        assert!(!spill.exists());
+    }
+
+    fn run_mapped_session(session: &mut dyn ExecutionSession) -> EngineOutput {
+        loop {
+            if let SessionStep::Finished(output) = session.step().unwrap() {
+                return output;
+            }
+        }
+    }
+
+    #[test]
+    fn mapped_pool_uses_independent_full_windows_and_cleans_up_spill_root() {
         let model = model();
         let spill = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&spill).unwrap();
-        let config = crate::ResidencyConfig {
-            device_bytes: 1 << 24,
-            host_bytes: 1 << 24,
-            storage_bytes: 1 << 24,
-            context_reserve_bytes: 1 << 16,
-            n_ctx: 128,
-            slots: 2,
-            publication_interval_tokens: 16,
-            gpu_layers: 0,
-            require_competent: false,
-        };
-        let mut projected = None;
+        let config = SNAPSHOT_POOL_CONFIG;
+        let mut projections = Vec::new();
         let (pool, point) = MappedPool::open(
-            &model.path,
+            &model,
             config,
-            ModelEpoch(model.epoch),
             model.size_bytes,
             &spill,
             None,
             Arc::new(CacheResidency::default()),
             &mut |point| {
-                projected = Some(point);
+                projections.push(point);
                 Ok(())
             },
         )
         .unwrap();
         assert_eq!(point.model_bytes, model.size_bytes);
-        assert!(point.context_bytes >= projected.unwrap().context_bytes);
+        assert_eq!(projections.len(), 2);
+        assert_eq!(projections[1], point);
         // The deterministic executor does not expose native occupancy.
         assert_eq!(pool.context_slots().unwrap(), None);
-        let first = pool.slots[0].state.lock().spill_dir.clone().unwrap();
-        let second = pool.slots[1].state.lock().spill_dir.clone().unwrap();
-        assert_ne!(first, second);
-        assert!(first.is_dir() && second.is_dir());
+        {
+            let _busy = pool.slots[0].state.lock();
+            assert_eq!(pool.kv_slots(), vec![KvSlotStatus::Snapshot; 2]);
+        }
+        let pool_dir = fs::read_dir(&spill)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(pool_dir.is_dir());
 
-        // Both contexts can evaluate a prompt plus one generated token at
-        // the full window boundary, without seeing each other's publications.
+        // Both contexts can evaluate a cold prompt plus one generated token
+        // at the full window boundary. Prepare both before either publishes.
         let prompt_tokens = config.n_ctx as usize - 1;
         let request = || test_request(&model, "a".repeat(prompt_tokens), 1, &[]);
-        let run = |mut session: Box<dyn ExecutionSession>| loop {
-            if let SessionStep::Finished(output) = session.step().unwrap() {
-                break output;
-            }
-        };
-        let first_session = pool.start_session_on_slot(request(), 0).unwrap();
-        let second_session = pool.start_session_on_slot(request(), 1).unwrap();
+        let mut first_session = pool.start_session_on_slot(request(), 0).unwrap();
+        let mut second_session = pool.start_session_on_slot(request(), 1).unwrap();
+        assert!(matches!(
+            first_session.step().unwrap(),
+            SessionStep::Progress(_)
+        ));
+        assert!(matches!(
+            second_session.step().unwrap(),
+            SessionStep::Progress(_)
+        ));
         let outputs = std::thread::scope(|scope| {
-            let first = scope.spawn(move || run(first_session));
-            let second = scope.spawn(move || run(second_session));
+            let first = scope.spawn(move || run_mapped_session(&mut *first_session));
+            let second = scope.spawn(move || run_mapped_session(&mut *second_session));
             [first.join().unwrap(), second.join().unwrap()]
         });
         assert_eq!(outputs[0].cached_tokens, 0);
@@ -1587,7 +2050,7 @@ mod tests {
         assert_eq!(outputs[0].successor_tokens, outputs[1].successor_tokens);
         assert!(pool.start_session_on_slot(request(), 2).is_err());
         drop(pool);
-        assert!(!first.exists() && !second.exists());
+        assert!(!pool_dir.exists());
         fs::remove_dir(spill).unwrap();
     }
 
@@ -1650,11 +2113,8 @@ mod tests {
             .unwrap();
         physical.reserve_growth(11).unwrap();
 
-        assert_eq!(
-            engine.accelerator_allocations(),
-            Err(TelemetryUnavailable::Busy)
-        );
-        assert_eq!(engine.context_slots(), Err(TelemetryUnavailable::Busy));
+        assert!(engine.accelerator_allocations().unwrap().is_empty());
+        assert_eq!(engine.context_slots(), Ok(None));
         let expected = DeviceResidency {
             active_bytes: 2,
             protected_bytes: 2,
@@ -1699,6 +2159,7 @@ mod tests {
             model: model.clone(),
             prompt: prompt.into(),
             images: Vec::new(),
+            projector_use_gpu: false,
             max_tokens,
             prior_tokens: prior_tokens.to_vec(),
             sampling: Default::default(),
@@ -1769,6 +2230,16 @@ mod tests {
         assert!(metrics.cached_tokens >= 32);
         assert_eq!(metrics.graph_recaptures, None);
         assert!(metrics.reference_switches >= 2);
+    }
+
+    #[test]
+    fn rejected_checkpoints_do_not_copy_the_active_sequence() {
+        let engine = MappedEngine::open("mock://deterministic", 4096, 0, 1 << 30, 0).unwrap();
+        let output = engine
+            .generate_collected(test_request(&model(), "a".repeat(128), 2, &[]))
+            .unwrap();
+        assert_eq!(output.evaluated_tokens, 128);
+        assert_eq!(engine.metrics().fork_bytes_copied, 0);
     }
 
     #[test]
@@ -1843,6 +2314,65 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires CUDA and the pinned external Gemma GGUF"]
+    fn resident_pool_reclaims_idle_prefixes_without_changing_continuations() {
+        let path =
+            std::env::var("CUSCO_TEST_MODEL").expect("CUSCO_TEST_MODEL must name the Gemma GGUF");
+        let engine = MappedEngine::open(&path, 512, 99, 1 << 40, 0).unwrap();
+        assert!(engine.profile.resident_pages);
+        let model = ModelRecord {
+            path: PathBuf::from(path),
+            ..model()
+        };
+        let run = |prior: &[i32]| {
+            engine
+                .generate_collected(test_request(&model, " continue", 3, prior))
+                .unwrap()
+        };
+        let a = vec![1000; 320];
+        let cold = run(&a);
+        let warm = run(&a);
+        assert!(warm.cached_tokens >= a.len());
+        assert_eq!(warm.successor_tokens, cold.successor_tokens);
+        let b = run(&vec![2000; 320]);
+        assert_eq!(b.cached_tokens, 0);
+        let resumed = run(&a);
+        assert!(resumed.cached_tokens < warm.cached_tokens);
+        assert_eq!(resumed.successor_tokens, cold.successor_tokens);
+        assert_eq!(engine.metrics().export_bytes_copied, 0);
+        assert_eq!(engine.metrics().import_bytes_copied, 0);
+        let stats = engine.state.lock().executor.resident_page_stats().unwrap();
+        assert!(stats.peak_pages <= stats.capacity_pages);
+        assert_eq!(engine.kv_slots(), vec![KvSlotStatus::resident(Ok(stats))]);
+        let mut session = engine
+            .start_mapped_session(test_request(&model, " live", 3, &a))
+            .unwrap();
+        session.step().unwrap();
+        session.step().unwrap();
+        let busy = engine.state.lock();
+        let expected = busy.executor.context_slots().unwrap();
+        assert!(expected.used > 0);
+        assert_eq!(
+            engine.context_slots().unwrap().unwrap().used,
+            u64::from(expected.used)
+        );
+        assert_eq!(
+            engine.kv_slots(),
+            vec![KvSlotStatus::resident(Ok(busy
+                .executor
+                .resident_page_stats()
+                .unwrap()))]
+        );
+        assert!(!engine.accelerator_allocations().unwrap().is_empty());
+        drop(busy);
+        drop(session);
+        assert_eq!(
+            engine.context_slots().unwrap().unwrap().used,
+            u64::from(engine.state.lock().executor.context_slots().unwrap().used)
+        );
+    }
+
+    #[test]
     fn prefill_time_accumulates_only_prompt_work_before_generation() {
         let engine = MappedEngine::open("mock://deterministic", 4096, 0, 1 << 30, 1 << 30).unwrap();
         let mut session = engine
@@ -1876,6 +2406,33 @@ mod tests {
             panic!("expected publication after three decode steps");
         };
         assert_eq!(output.prefill.total_ns, prefill);
+    }
+
+    #[test]
+    fn retained_idle_mapping_is_not_planned_for_eviction() {
+        let engine = MappedEngine::open("mock://deterministic", 4096, 0, 1 << 30, 1 << 30).unwrap();
+        for prompt in ["a", "b", "c"] {
+            engine
+                .generate_collected(test_request(
+                    &model(),
+                    prompt.repeat(DEFAULT_PUBLICATION_INTERVAL_TOKENS),
+                    2,
+                    &[],
+                ))
+                .unwrap();
+        }
+        let state = engine.state.lock();
+        let before = state.eviction_candidates();
+        let oldest = before[0];
+        let pin = state.resident[&oldest].native.as_ref().unwrap().clone();
+        let remaining = state.eviction_candidates();
+        assert!(!remaining.contains(&oldest));
+        assert!(
+            !remaining.is_empty(),
+            "independent branches remain evictable"
+        );
+        drop(pin);
+        assert_eq!(state.eviction_candidates(), before);
     }
 
     #[test]
@@ -2262,5 +2819,229 @@ mod tests {
         }
         assert!(serde_json::to_value(&second.usage).unwrap()["prefill"]["total_ns"].is_u64());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn prefill_to_next_logits(session: &mut MappedSession) -> &Decode {
+        while session.stage != MappedStage::Decode {
+            assert!(matches!(session.step().unwrap(), SessionStep::Progress(_)));
+        }
+        session.next.as_ref().expect("prefill provides next logits")
+    }
+
+    fn assert_same_next_logits(actual: &Decode, expected: &Decode) {
+        assert_eq!(actual.token, expected.token);
+        assert!(!expected.logits.is_empty());
+        assert!(cusco_executor::logits_identical(
+            &actual.logits,
+            &expected.logits
+        ));
+    }
+
+    #[test]
+    fn snapshot_pool_hands_off_immutable_prefix_to_private_slot_branches() {
+        let model = model();
+        let spill = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&spill).unwrap();
+        let config = SNAPSHOT_POOL_CONFIG;
+        let (pool, _) = MappedPool::open(
+            &model,
+            config,
+            model.size_bytes,
+            &spill,
+            None,
+            Arc::new(CacheResidency::default()),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        let prompt = "a".repeat(config.publication_interval_tokens);
+        let request = |max_tokens| test_request(&model, &prompt, max_tokens, &[]);
+        let published = || {
+            pool.slots
+                .iter()
+                .map(|slot| slot.metrics().published_blocks)
+                .sum::<u64>()
+        };
+
+        // Start a second cold evaluation before slot 0 publishes. Its later
+        // publication of the same sequence must not retain a duplicate.
+        let mut duplicate = pool.start_session_on_slot(request(0), 1).unwrap();
+        assert!(matches!(
+            duplicate.step().unwrap(),
+            SessionStep::Progress(_)
+        ));
+        let producer = run_mapped_session(&mut *pool.start_session_on_slot(request(0), 0).unwrap());
+        assert_eq!(producer.cached_tokens, 0);
+        assert_eq!(producer.evaluated_tokens, prompt.len());
+        assert_eq!(published(), 1);
+
+        let fresh = MappedEngine::open(&model.path, config.n_ctx, 0, 1 << 24, 0).unwrap();
+        let mut cold = fresh.start_mapped_session(request(3)).unwrap();
+        let expected = prefill_to_next_logits(&mut cold);
+        {
+            let mut exact = pool.slots[1].start_mapped_session(request(3)).unwrap();
+            assert!(matches!(exact.step().unwrap(), SessionStep::Progress(_)));
+            assert_eq!(exact.cached, prompt.len());
+            assert_eq!(exact.evaluated_tokens, 0);
+            let actual = exact.next.as_ref().expect("exact hit restores logits");
+            assert_same_next_logits(actual, expected);
+        }
+        let baseline = run_mapped_session(&mut cold);
+        assert_eq!(baseline.successor_tokens.len(), prompt.len() + 3);
+
+        let duplicate_output = run_mapped_session(&mut *duplicate);
+        drop(duplicate);
+        assert_eq!(duplicate_output.cached_tokens, 0);
+        assert_eq!(duplicate_output.evaluated_tokens, prompt.len());
+        assert_eq!(published(), 1);
+        assert!(
+            pool.slots
+                .iter()
+                .all(|slot| slot.state.lock().resident.is_empty())
+        );
+
+        // Generate on the receiving slot through its public entry point. A
+        // sibling exact hit on that same slot must get a separate branch.
+        let branch = || {
+            let mut state = pool.slots[1].state.lock();
+            let mapping = state.executor.active_representation().unwrap();
+            assert_ne!(mapping, state.root);
+            state.executor.describe_representation(&mapping).unwrap()
+        };
+        let mut resumed = pool.start_session_on_slot(request(3), 1).unwrap();
+        loop {
+            match resumed.step().unwrap() {
+                SessionStep::Progress(_) => continue,
+                SessionStep::Token { .. } => break,
+                SessionStep::Finished(_) => panic!("expected a generated token"),
+            }
+        }
+        let first = branch();
+        assert_eq!(first.represented_position, prompt.len() + 1);
+
+        let mut sibling = pool.start_session_on_slot(request(1), 1).unwrap();
+        assert!(matches!(sibling.step().unwrap(), SessionStep::Progress(_)));
+        let sibling_branch = branch();
+        assert_ne!(sibling_branch.identity, first.identity);
+        assert_eq!(sibling_branch.represented_position, prompt.len());
+        let sibling_output = run_mapped_session(&mut *sibling);
+        drop(sibling);
+        assert_eq!(sibling_output.cached_tokens, prompt.len());
+        assert_eq!(sibling_output.evaluated_tokens, 0);
+        assert_eq!(
+            sibling_output.successor_tokens,
+            baseline.successor_tokens[..prompt.len() + 1]
+        );
+
+        assert!(matches!(resumed.step().unwrap(), SessionStep::Token { .. }));
+        let second = branch();
+        assert_eq!(second.identity, first.identity);
+        assert_eq!(second.represented_position, prompt.len() + 2);
+        let output = run_mapped_session(&mut *resumed);
+        drop(resumed);
+        assert_eq!(output.cached_tokens, prompt.len());
+        assert_eq!(output.evaluated_tokens, 0);
+        assert_eq!(output.successor_tokens, baseline.successor_tokens);
+        assert_eq!(published(), 1);
+
+        drop(pool);
+        fs::remove_dir(spill).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and CUSCO_TEST_MODEL pointing to the pinned Gemma GGUF"]
+    fn real_gemma_snapshot_pool_handoff_matches_fresh_next_logits() {
+        let path =
+            std::env::var("CUSCO_TEST_MODEL").expect("CUSCO_TEST_MODEL must name the Gemma GGUF");
+        let model = ModelRecord {
+            size_bytes: fs::metadata(&path).unwrap().len(),
+            path: PathBuf::from(path),
+            ..model()
+        };
+        let spill = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&spill).unwrap();
+        let config = crate::ResidencyConfig {
+            device_bytes: 1 << 40,
+            host_bytes: 1 << 40,
+            n_ctx: 512,
+            gpu_layers: 35, // Full transformer-block budget for Gemma 4 E2B.
+            require_competent: true,
+            ..SNAPSHOT_POOL_CONFIG
+        };
+        let (pool, _) = MappedPool::open(
+            &model,
+            config,
+            model.size_bytes,
+            &spill,
+            None,
+            Arc::new(CacheResidency::default()),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            pool.slots[0]
+                .state
+                .lock()
+                .executor
+                .execution_buffers()
+                .non_gpu
+                .context,
+            0,
+            "the output layer must not displace a transformer block and its KV onto the CPU"
+        );
+        assert_eq!(
+            pool.kv_slots(),
+            vec![KvSlotStatus::Snapshot; 2],
+            "run with CUSCO_RESIDENT_KV_BRANCHES=0"
+        );
+
+        let boundary = config.publication_interval_tokens;
+        let tail = " Continue.";
+        let (prefix, extended) = {
+            let mut state = pool.slots[0].state.lock();
+            let mut prior = state
+                .executor
+                .tokenize(&"The sun rose over a quiet valley. ".repeat(8))
+                .unwrap();
+            let tail_tokens = state.executor.tokenize(tail).unwrap();
+            let prior_len = boundary.checked_sub(tail_tokens.len()).unwrap();
+            assert!(prior.len() > prior_len);
+            let following = prior[prior_len];
+            prior.truncate(prior_len);
+            let mut extended = prior.clone();
+            extended.extend(tail_tokens);
+            extended.push(following);
+            (prior, extended)
+        };
+        let request = || test_request(&model, tail, 1, &extended);
+
+        {
+            // Prepare the cold reference before publishing on slot 0. Both
+            // references then decode the same suffix on slot 1, from fresh
+            // prefill and from the imported native state, respectively.
+            let mut cold = pool.slots[1].start_mapped_session(request()).unwrap();
+            assert!(matches!(cold.step().unwrap(), SessionStep::Progress(_)));
+            assert_eq!(cold.cached, 0);
+
+            let producer = run_mapped_session(
+                &mut *pool
+                    .start_session_on_slot(test_request(&model, tail, 0, &prefix), 0)
+                    .unwrap(),
+            );
+            assert_eq!(producer.evaluated_tokens, boundary);
+            assert_eq!(pool.slots[0].metrics().published_blocks, 1);
+
+            let mut warm = pool.slots[1].start_mapped_session(request()).unwrap();
+            assert!(matches!(warm.step().unwrap(), SessionStep::Progress(_)));
+            assert_eq!(warm.cached, boundary);
+            assert_eq!(warm.evaluated_tokens, warm.input_tokens - boundary);
+            assert!(warm.evaluated_tokens > 0);
+
+            let expected = prefill_to_next_logits(&mut cold);
+            let actual = prefill_to_next_logits(&mut warm);
+            assert_same_next_logits(actual, expected);
+        }
+
+        drop(pool);
+        fs::remove_dir(spill).unwrap();
     }
 }

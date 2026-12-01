@@ -127,6 +127,8 @@ impl InferenceEngine for FixtureEngine {
             Some(format!("PIXELS={pixels:?}\nPROMPT={}", request.prompt.replace("<turn|>", "|")))
         } else if request.prompt.contains("fixture:inspect-chat-tool-prompt") {
             Some(format!("PROMPT={}", request.prompt))
+        } else if request.prompt.contains("fixture:inspect-slot-override") {
+            Some(format!("SLOT_OVERRIDE={:?}", request.control.slot_override()))
         } else if request.prompt.contains("fixture:stream-function") {
             Some(r#"{"name":"lookup","arguments":{"key":"value"}}"#.to_owned())
         } else if request.prompt.contains("Output only JSON") {

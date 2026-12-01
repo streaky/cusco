@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     io::Write,
     sync::{
         Arc,
@@ -53,6 +53,7 @@ struct SchedulerDecision {
     priority_source: PrioritySource,
     model_id: String,
     model_epoch: u64,
+    slot: usize,
     queue_age_ms: u128,
     queue_age_rounds: u64,
     age_promotions: u8,
@@ -406,29 +407,51 @@ struct SlotWorker {
 
 #[derive(Default)]
 struct ModelWorkers {
-    // Unknown capacity permits only slot zero to start resolving placement.
+    // Only one worker may resolve unknown placement capacity.
     capacity: Option<usize>,
-    workers: Vec<SlotWorker>,
+    workers: BTreeMap<usize, SlotWorker>,
 }
 
 impl ModelWorkers {
-    fn available_slot(&self, bound: Option<usize>) -> Option<usize> {
+    fn available_slot(
+        &self,
+        bound: Option<usize>,
+        forced: Option<usize>,
+    ) -> Result<Option<usize>, usize> {
         if let Some(index) = bound {
-            return (!self.workers[index].busy).then_some(index);
+            return Ok((!self.workers[&index].busy).then_some(index));
+        }
+        let Some(capacity) = self.capacity else {
+            return Ok(self.workers.is_empty().then_some(forced.unwrap_or(0)));
+        };
+        if let Some(index) = forced {
+            if index >= capacity {
+                return Err(capacity);
+            }
+            return Ok(self
+                .workers
+                .get(&index)
+                .is_none_or(|worker| !worker.busy)
+                .then_some(index));
         }
         let idle = self
             .workers
-            .iter()
-            .enumerate()
+            .range(..capacity)
             .filter(|(_, worker)| !worker.busy)
             .min_by_key(|(_, worker)| worker.bound_jobs);
-        if self.workers.len() < self.capacity.unwrap_or(1)
-            && idle.is_none_or(|(_, worker)| worker.bound_jobs > 0)
-        {
-            Some(self.workers.len())
-        } else {
-            idle.map(|(index, _)| index)
+        if idle.is_none_or(|(_, worker)| worker.bound_jobs > 0) {
+            // A pinned request can create a higher slot without starting workers below it.
+            let next = self
+                .workers
+                .keys()
+                .enumerate()
+                .find_map(|(next, &index)| (next != index).then_some(next))
+                .unwrap_or(self.workers.len());
+            if next < capacity {
+                return Ok(Some(next));
+            }
         }
+        Ok(idle.map(|(&index, _)| index))
     }
 }
 
@@ -440,6 +463,7 @@ struct Job {
     flow: FlowKey,
     scheduling: crate::SchedulingMetadata,
     model: ModelKey,
+    forced_slot: Option<usize>,
     slot: Option<usize>,
     execution_session_id: String,
     admitted_round: u64,
@@ -777,7 +801,7 @@ fn run_scheduler(
         if shutting_down
             && models
                 .values()
-                .all(|model| model.workers.iter().all(|worker| !worker.busy))
+                .all(|model| model.workers.values().all(|worker| !worker.busy))
         {
             cancel_all_jobs(&mut jobs);
             shutdown_models(&mut models);
@@ -863,6 +887,9 @@ fn spawn_slot(
                                         .send(SchedulerEvent::SlotsResolved(key.clone(), capacity))
                                         .map_err(|_| Error::ShuttingDown)?;
                                     request.control.check()?;
+                                    if index >= capacity {
+                                        return Err(invalid_slot(index, capacity));
+                                    }
                                 }
                                 inner.start_session_on_slot(*request, index)
                             })();
@@ -922,6 +949,12 @@ fn spawn_slot(
     })
 }
 
+fn invalid_slot(index: usize, capacity: usize) -> Error {
+    Error::BadRequest(format!(
+        "execution slot {index} is out of range (model has {capacity} slots)"
+    ))
+}
+
 fn dispatch_one(
     inner: &Arc<dyn InferenceEngine>,
     events: &Sender<SchedulerEvent>,
@@ -933,9 +966,9 @@ fn dispatch_one(
     let selection = policy.select(|id| {
         jobs.get(&id).is_some_and(|job| {
             !job.in_flight
-                && models
-                    .get(&job.model)
-                    .is_none_or(|model| model.available_slot(job.slot).is_some())
+                && models.get(&job.model).is_none_or(|model| {
+                    !matches!(model.available_slot(job.slot, job.forced_slot), Ok(None))
+                })
         })
     });
     let Some(selection) = selection else {
@@ -949,19 +982,26 @@ fn dispatch_one(
         models.insert(job.model.clone(), ModelWorkers::default());
     }
     let model = models.get_mut(&job.model).expect("model workers exist");
-    let index = model
-        .available_slot(job.slot)
-        .expect("selected slot is available");
     let result = (|| {
-        if index == model.workers.len() {
-            model.workers.push(spawn_slot(
+        let index = match model.available_slot(job.slot, job.forced_slot) {
+            Ok(slot) => slot.expect("selected slot is available"),
+            Err(capacity) => {
+                job.control.check()?;
+                return Err(invalid_slot(
+                    job.forced_slot.expect("forced slot"),
+                    capacity,
+                ));
+            }
+        };
+        let worker = match model.workers.entry(index) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(spawn_slot(
                 job.model.clone(),
                 index,
                 inner.clone(),
                 events.clone(),
-            )?);
-        }
-        let worker = &mut model.workers[index];
+            )?),
+        };
         if job.slot.is_none() {
             job.slot = Some(index);
             worker.bound_jobs += 1;
@@ -1027,6 +1067,7 @@ fn handle_command(
                 model_epoch: request.model.epoch,
             };
             let control = request.control.clone();
+            let forced_slot = control.slot_override().map(|slot| slot as usize);
             jobs.insert(
                 id,
                 Job {
@@ -1037,6 +1078,7 @@ fn handle_command(
                     flow: flow.clone(),
                     scheduling,
                     model,
+                    forced_slot,
                     slot: None,
                     execution_session_id: Uuid::new_v4().to_string(),
                     admitted_round,
@@ -1088,7 +1130,12 @@ fn handle_completion(
 ) {
     let job = jobs.get_mut(&completion.id).expect("in-flight job exists");
     let model = models.get_mut(&job.model).expect("in-flight model exists");
-    model.workers[job.slot.expect("in-flight job is bound")].busy = false;
+    let slot = job.slot.expect("in-flight job is bound");
+    model
+        .workers
+        .get_mut(&slot)
+        .expect("in-flight worker exists")
+        .busy = false;
     job.in_flight = false;
     job.session = completion.session;
     let mut terminal = None;
@@ -1157,6 +1204,7 @@ fn handle_completion(
                 priority_source: job.scheduling.source,
                 model_id: job.model.model_id.clone(),
                 model_epoch: job.model.model_epoch,
+                slot,
                 queue_age_ms: selection.queue_age_ms,
                 queue_age_rounds: selection.queue_age_rounds,
                 age_promotions: selection.promotions,
@@ -1214,7 +1262,12 @@ fn complete_job(
     let job = jobs.remove(&id).expect("terminal job exists");
     if let Some(model) = models.get_mut(&job.model) {
         if let Some(index) = job.slot {
-            model.workers[index].bound_jobs -= 1;
+            let worker = model.workers.get_mut(&index).expect("bound worker exists");
+            worker.bound_jobs -= 1;
+            if model.capacity.is_none_or(|capacity| index >= capacity) {
+                // Capacity resolution failed or rejected this tentative worker.
+                model.workers.remove(&index);
+            }
         }
         if !jobs.values().any(|other| other.model == job.model) {
             // Closing the channels lets idle workers exit without a join on the dispatch loop.
@@ -1235,7 +1288,7 @@ fn cancel_all_jobs(jobs: &mut HashMap<u64, Job>) {
 
 fn shutdown_models(models: &mut HashMap<ModelKey, ModelWorkers>) {
     for (_, model) in models.drain() {
-        for SlotWorker { sender, handle, .. } in model.workers {
+        for SlotWorker { sender, handle, .. } in model.workers.into_values() {
             drop(sender);
             let _ = handle.join();
         }
@@ -1344,6 +1397,7 @@ mod tests {
     fn request(class: SchedulingClass, principal: &str, words: usize) -> EngineRequest {
         EngineRequest {
             images: Vec::new(),
+            projector_use_gpu: false,
             model: ModelRecord {
                 id: "m".into(),
                 revision: "r".into(),
@@ -1876,5 +1930,95 @@ mod tests {
         resolver_gate.release();
         handle.join().unwrap();
         assert!(matches!(first.step().unwrap(), SessionStep::Finished(_)));
+    }
+
+    fn forced_request(principal: &str, slot: u32) -> EngineRequest {
+        let request = request(SchedulingClass::Standard, principal, 1);
+        request.control.set_slot_override(Some(slot));
+        request
+    }
+
+    #[test]
+    fn forced_slots_wait_for_the_same_slot_without_blocking_another_slot() {
+        let engine = Arc::new(GatedSlotsEngine::default());
+        let (resolver, resolver_gate) = worker_gate();
+        *engine.resolving.lock() = Some(resolver);
+        let (first_start, first_step, _) = engine.probe("first");
+        let (same_start, same_step, _) = engine.probe("same");
+        let (other_start, other_step, _) = engine.probe("other");
+        let (cancelled_start, _, _) = engine.probe("cancelled");
+        let scheduler = WorkloadScheduler::new(engine, SchedulerPolicyConfig::default()).unwrap();
+
+        // The first request selects nonzero even while capacity is still unknown.
+        let mut first = scheduler.start_session(forced_request("first", 1)).unwrap();
+        resolver_gate.wait();
+        let mut same = scheduler.start_session(forced_request("same", 1)).unwrap();
+        resolver_gate.release();
+        let first_worker = first_start.wait();
+        assert_eq!(first_worker.0, 1);
+
+        drop(
+            scheduler
+                .start_session(forced_request("cancelled", 1))
+                .unwrap(),
+        );
+        let mut other = scheduler.start_session(forced_request("other", 0)).unwrap();
+        let other_worker = other_start.wait();
+        assert_eq!(other_worker.0, 0);
+        assert_ne!(other_worker.1, first_worker.1);
+        other_start.release();
+        assert_eq!(other_step.wait(), other_worker);
+        other_step.release();
+        assert!(matches!(
+            other.step().unwrap(),
+            SessionStep::Token { id: 0, .. }
+        ));
+        other.finish().unwrap();
+        assert!(matches!(
+            same_start.0.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        // Range validation does not wait for the busy slot.
+        let mut invalid = scheduler
+            .start_session(forced_request("invalid", 2))
+            .unwrap();
+        assert!(matches!(invalid.step(), Err(Error::BadRequest(_))));
+
+        // Release the running start quantum. The scheduler may interleave
+        // the two sessions on slot 1 from here; don't prescribe their order.
+        first_start.release();
+        first_step.1.send(()).unwrap();
+        same_start.1.send(()).unwrap();
+        same_step.1.send(()).unwrap();
+        assert_eq!(first_step.wait(), first_worker);
+        assert!(matches!(
+            first.step().unwrap(),
+            SessionStep::Token { id: 1, .. }
+        ));
+        assert_eq!(same_start.wait(), first_worker);
+        assert_eq!(same_step.wait(), first_worker);
+        assert!(matches!(
+            same.step().unwrap(),
+            SessionStep::Token { id: 1, .. }
+        ));
+        same.finish().unwrap();
+        first.finish().unwrap();
+        assert!(matches!(
+            cancelled_start.0.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn rejects_out_of_range_forced_slot_during_first_load() {
+        let engine = Arc::new(GatedSlotsEngine::default());
+        let scheduler = WorkloadScheduler::new(engine, SchedulerPolicyConfig::default()).unwrap();
+        let mut invalid = scheduler
+            .start_session(forced_request("invalid", u32::MAX))
+            .unwrap();
+        assert!(matches!(invalid.step(), Err(Error::BadRequest(_))));
+        let mut valid = scheduler.start_session(forced_request("valid", 1)).unwrap();
+        assert!(matches!(valid.step().unwrap(), SessionStep::Finished(_)));
     }
 }

@@ -40,6 +40,9 @@ pub struct StatusRecord {
 pub enum GpuPlacement {
     Unavailable,
     BackendAutomatic,
+    /// When GPU layers are requested, default placement binds an eligible
+    /// device rather than allowing the backend to select an unsupported GPU.
+    CompatibilityFiltered,
     Effective(crate::ResolvedGpuPolicy),
 }
 
@@ -72,6 +75,9 @@ impl GpuMemory {
         context_slots: Result<Option<crate::ContextSlotOccupancy>, TelemetryUnavailable>,
         placement: impl Fn(&cusco_executor::AcceleratorMemory) -> GpuPlacement,
     ) -> Self {
+        let compatibility_filtered = devices
+            .iter()
+            .any(|device| !crate::gpu_policy::supports_gpu_placement(device));
         let devices = devices
             .into_iter()
             .map(|device| {
@@ -95,7 +101,12 @@ impl GpuMemory {
                         )
                 });
                 GpuDeviceMemory {
-                    placement: placement(&device),
+                    placement: match placement(&device) {
+                        GpuPlacement::BackendAutomatic if compatibility_filtered => {
+                            GpuPlacement::CompatibilityFiltered
+                        }
+                        placement => placement,
+                    },
                     device: device.device_id,
                     name: device.name,
                     total_bytes: memory_available.then_some(device.total_bytes),
@@ -397,6 +408,7 @@ mod tests {
             name: format!("GPU {id}"),
             total_bytes: 1_000,
             free_bytes: 800,
+            cuda_compute_capability: None,
         }
     }
 
@@ -412,6 +424,38 @@ mod tests {
             context_bytes,
             compute_bytes,
         }
+    }
+
+    #[test]
+    fn gpu_memory_reports_filtered_default_placement_without_hiding_devices() {
+        let old = cusco_executor::AcceleratorMemory {
+            cuda_compute_capability: Some((6, 0)),
+            ..device("old")
+        };
+        let new = cusco_executor::AcceleratorMemory {
+            cuda_compute_capability: Some((6, 1)),
+            ..device("new")
+        };
+        let memory = GpuMemory::from_samples(
+            vec![old, new],
+            Ok(&[]),
+            Err(TelemetryUnavailable::Unsupported),
+            Err(TelemetryUnavailable::Unsupported),
+            |device| {
+                if device.device_id == "new" {
+                    GpuPlacement::BackendAutomatic
+                } else {
+                    GpuPlacement::Unavailable
+                }
+            },
+        );
+        let value = serde_json::to_value(memory).unwrap();
+        assert_eq!(value["devices"][0]["device"], "old");
+        assert_eq!(value["devices"][0]["total_bytes"], 1000);
+        assert_eq!(
+            value["devices"][1]["placement"]["status"],
+            "compatibility_filtered",
+        );
     }
 
     #[test]

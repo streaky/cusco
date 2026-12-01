@@ -1,12 +1,13 @@
 #ifndef CUSCO_EXECUTOR_H
 #define CUSCO_EXECUTOR_H
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define CUSCO_EXECUTOR_ABI_VERSION 21u
+#define CUSCO_EXECUTOR_ABI_VERSION 25u
 
 typedef struct cusco_executor cusco_executor;
 typedef struct cusco_representation cusco_representation;
@@ -40,6 +41,19 @@ typedef struct {
     int32_t model_layers;
     uint32_t competent;
 } cusco_operating_point;
+/* Backend allocations for a slot including its shared model.
+ * Non-GPU includes pinned host buffers. */
+typedef struct {
+    uint64_t model;
+    uint64_t context;
+    uint64_t compute;
+} cusco_buffer_bytes;
+
+typedef struct {
+    cusco_buffer_bytes gpu;
+    cusco_buffer_bytes non_gpu;
+} cusco_execution_buffers;
+
 typedef struct {
     float temperature;
     float top_p;
@@ -73,7 +87,8 @@ typedef enum {
     CUSCO_INCOMPATIBLE = 5,
     CUSCO_ROLLBACK_FAILED = 6,
     CUSCO_BUFFER_TOO_SMALL = 7,
-    CUSCO_CONTEXT_LIMIT = 8
+    CUSCO_CONTEXT_LIMIT = 8,
+    CUSCO_RESIDENT_POOL_FULL = 9
 } cusco_status;
 
 /* On success, writes a uniquely owned executor to out. The caller must close it. */
@@ -82,6 +97,11 @@ cusco_status cusco_executor_open(const char *, uint32_t, int32_t, cusco_executor
  * or ambiguous ID fails; zero GPU layers explicitly excludes GPU backends. */
 cusco_status cusco_executor_open_on_device(
     const char *, uint32_t, int32_t, const char * device_id, cusco_executor ** out);
+/* A null device ID uses default placement. Set require_snapshots for image
+ * prefill or portable checkpoints; forced residency then fails with CUSCO_INCOMPATIBLE. */
+cusco_status cusco_executor_open_with_requirements(
+    const char *, uint32_t, int32_t, const char * device_id, uint32_t require_snapshots,
+    cusco_executor ** out);
 /* Allocates a fresh full-window context over the source's model. The
  * source must remain live and exclusively accessed during creation.
  * The original slot carries the shared weight charge until it closes, when
@@ -92,14 +112,17 @@ cusco_capabilities cusco_executor_capabilities(const cusco_executor *);
 cusco_operating_point cusco_executor_operating_point(const cusco_executor *);
 /* Incremental cost estimate for a new slot, based on this slot's buffers. */
 cusco_operating_point cusco_executor_slot_operating_point(const cusco_executor *);
+cusco_execution_buffers cusco_executor_execution_buffers(const cusco_executor *);
 /* Reports currently free memory across visible accelerator devices. */
 uint64_t cusco_executor_free_accelerator_bytes(void);
 /* Device IDs use the backend's stable identifier (e.g. PCI bus ID), with the
  * backend device name as fallback. Counters are reported as-is: zero total can
  * indicate an unavailable reading, and iGPUs can report shared system memory.
+ * is_cuda is 0 for other backends; CUDA devices with no reading report 0.0.
  * Visitors run synchronously; strings are borrowed for the call only. */
 typedef void (*cusco_accelerator_memory_visitor)(
-    void *, const char * device_id, const char * name, uint64_t total_bytes, uint64_t free_bytes);
+    void *, const char * device_id, const char * name, uint64_t total_bytes, uint64_t free_bytes,
+    uint32_t is_cuda, uint32_t cuda_major, uint32_t cuda_minor);
 void cusco_executor_visit_accelerator_memory(cusco_accelerator_memory_visitor, void *);
 
 /* Visits the executor's currently allocated non-host buffers, grouped by GPU.
@@ -146,12 +169,21 @@ cusco_status cusco_sampler_sample(
     cusco_sampler *, const float * logits, size_t logits_len, int32_t * token);
 /* Mutates executor state. Input tokens are borrowed for the duration of the call. */
 cusco_status cusco_executor_decode(cusco_executor *, const int32_t *, size_t, cusco_decode_result *);
+/* Read-only preflight after CUSCO_RESIDENT_POOL_FULL. Returns the shortest prefix of
+ * ordered candidates whose release makes count tokens fit, or CUSCO_RESIDENT_POOL_FULL
+ * if even releasing all candidates is insufficient. Supply distinct, inactive,
+ * uniquely held candidates: an ineligible entry in the simulated prefix is invalid. */
+cusco_status cusco_executor_plan_resident_eviction(
+    const cusco_executor *, size_t count, const cusco_representation * const * candidates,
+    size_t candidate_count, size_t * evict);
 /* Cold prefill on the active mapping. Reports total and image embedding token counts;
- * the saved mapping position separately tracks the next native decode position. */
+ * the saved mapping position separately tracks the next native decode position.
+ * prefer_gpu is a best-effort hint for the request-scoped projector only. */
 cusco_status cusco_executor_prefill_images(
     cusco_executor *, const char * projector, const char * prompt, size_t prompt_len,
     const cusco_rgb_image *, size_t image_count, size_t max_output_tokens,
-    size_t context_limit, cusco_decode_result *, size_t * prompt_tokens, size_t * image_tokens);
+    size_t context_limit, cusco_decode_result *, size_t * prompt_tokens, size_t * image_tokens,
+    bool prefer_gpu);
 
 /* Captures an immutable, independently owned snapshot. The caller must free it. */
 cusco_status cusco_executor_capture(cusco_executor *, cusco_checkpoint ** out);
@@ -170,8 +202,9 @@ void cusco_prepared_restore_free(cusco_prepared_restore *);
 cusco_status cusco_executor_commit_restore(cusco_executor *, cusco_prepared_restore * prepared);
 
 /* Published physical state is exposed only through opaque, reference-counted
- * handles. Handles are executor-owned and keep a stable diagnostic identity;
- * release is the only destruction operation. */
+ * handles. Keep the executor alive until all its representation and prepared
+ * mapping handles have been consumed or released. Releasing a handle may defer
+ * storage reclamation until the next executor operation. */
 typedef struct {
     uint64_t identity;
     uint32_t component_mask;
@@ -184,12 +217,19 @@ cusco_status cusco_executor_active_representation(
     cusco_executor *, cusco_representation ** out);
 void cusco_representation_retain(cusco_representation *);
 void cusco_representation_release(cusco_representation *);
+bool cusco_representation_is_unique(const cusco_representation *);
 uint64_t cusco_representation_identity(const cusco_representation *);
 cusco_status cusco_representation_describe(
     const cusco_representation *, cusco_representation_descriptor * out);
 cusco_status cusco_executor_prepare_mapping_fork(
     cusco_executor *, const cusco_representation *, cusco_prepared_mapping ** out);
+/* Consume an uncommitted fork without changing the active representation.
+ * May run concurrently with operations on its executor; the executor must
+ * remain live. Host snapshots are freed here; resident pages are reclaimed
+ * by the executor. Do not use the same handle concurrently. */
 void cusco_prepared_mapping_free(cusco_prepared_mapping *);
+/* Consumes a live prepared mapping on success and on failure, including
+ * invalid arguments. Commit must be serialized with operations on its executor. */
 cusco_status cusco_executor_commit_mapping(
     cusco_executor *, cusco_prepared_mapping *, cusco_representation ** out);
 cusco_status cusco_executor_activate_mapping(
@@ -209,6 +249,23 @@ uint64_t cusco_executor_mapping_fork_bytes_copied(const cusco_executor *);
 uint64_t cusco_executor_mapping_export_bytes_copied(const cusco_executor *);
 uint64_t cusco_executor_mapping_import_bytes_copied(const cusco_executor *);
 uint64_t cusco_executor_mapping_bytes_copied(const cusco_executor *);
+
+typedef struct {
+    uint32_t page_size;      /* Token rows per physical page. */
+    uint32_t capacity_pages;
+    uint32_t used_pages;
+    uint32_t peak_pages;
+    uint32_t shared_pages;   /* Unique pages with more than one path reference. */
+    uint64_t mapped_decodes; /* Successful native decode microbatches. */
+    uint64_t bytes_per_page;
+    uint32_t active_pages;
+} cusco_resident_kv_stats;
+/* Reclaims dropped inactive handles before reporting utilization. Returns 0
+ * for snapshot executors. */
+uint32_t cusco_executor_resident_kv_stats(cusco_executor *, cusco_resident_kv_stats *);
+/* Read utilization without reclaiming dropped handles. */
+uint32_t cusco_executor_resident_page_stats(const cusco_executor *, cusco_resident_kv_stats *);
+
 /* The pinned llama.cpp public API exposes no graph-recapture signal. These
  * calls make that absence explicit instead of reporting a fabricated zero. */
 uint32_t cusco_executor_graph_recaptures_supported(const cusco_executor *);

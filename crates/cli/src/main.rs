@@ -558,6 +558,7 @@ fn run_scheduler_proof_case(
             model,
             prompt,
             images: Vec::new(),
+            projector_use_gpu: false,
             max_tokens: case.max_tokens,
             prior_tokens: Vec::new(),
             sampling: Default::default(),
@@ -672,7 +673,13 @@ fn representation_proof(
         .path
         .to_str()
         .context("resolved model path is not UTF-8")?;
-    let mut executor = Executor::open(model_path, n_ctx, gpu_layers)?;
+    let mut executor = Executor::open_with_requirements(
+        model_path,
+        n_ctx,
+        gpu_layers,
+        None,
+        cusco_executor::SlotRequirements::Snapshots,
+    )?;
     ensure!(
         executor.capabilities().mapped_execution,
         "executor does not support mapped execution"
@@ -839,7 +846,13 @@ fn mapped_proof(
         .path
         .to_str()
         .context("resolved model path is not UTF-8")?;
-    let mut executor = Executor::open(model_path, n_ctx, gpu_layers)?;
+    let mut executor = Executor::open_with_requirements(
+        model_path,
+        n_ctx,
+        gpu_layers,
+        None,
+        cusco_executor::SlotRequirements::Snapshots,
+    )?;
     ensure!(
         executor.capabilities().mapped_execution,
         "executor does not support mapped execution"
@@ -945,7 +958,13 @@ fn proof(options: ProofOptions) -> Result<()> {
         .path
         .to_str()
         .context("resolved model path is not UTF-8")?;
-    let mut executor = Executor::open(model_path, n_ctx, gpu_layers)?;
+    let mut executor = Executor::open_with_requirements(
+        model_path,
+        n_ctx,
+        gpu_layers,
+        None,
+        cusco_executor::SlotRequirements::Snapshots,
+    )?;
     let capabilities = executor.capabilities();
     let architecture = executor.model_architecture()?;
     ensure!(

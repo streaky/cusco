@@ -144,6 +144,8 @@
       let token = '';
       let loading = false;
       let sizingRequest = null;
+      let gpuRetry;
+      let generation = 0;
 
       function duration(ns) {
         if (ns >= 1e9) return `${time.format(ns / 1e9)} s`;
@@ -185,7 +187,7 @@
       }
 
       function unavailableCopy(label, reason) {
-        if (reason === 'busy') return `${label} temporarily unavailable while the server is busy. Try Refresh.`;
+        if (reason === 'busy') return `${label} temporarily unavailable while the server is busy. Retrying automatically.`;
         if (reason === 'unsupported') return `${label} is not supported by this engine.`;
         return `${label} is unavailable.`;
       }
@@ -196,9 +198,13 @@
         card.append(heading);
         if (placement?.status !== 'effective') {
           const summary = document.createElement('p');
-          summary.textContent = placement?.status === 'backend_automatic'
-            ? 'Backend automatic (no GPU placement policy configured).'
-            : 'GPU placement policy is unavailable.';
+          if (placement?.status === 'backend_automatic') {
+            summary.textContent = 'Backend automatic (no GPU placement policy configured).';
+          } else if (placement?.status === 'compatibility_filtered') {
+            summary.textContent = 'Eligible for automatic placement. Unsupported GPUs are excluded.';
+          } else {
+            summary.textContent = 'GPU placement policy is unavailable.';
+          }
           card.append(summary);
           return;
         }
@@ -420,6 +426,8 @@
       }
 
       function requireAuthorization() {
+        generation++;
+        clearTimeout(gpuRetry);
         authStatus.textContent = token ? 'The bearer token was not accepted.' : 'A bearer token is required.';
         token = '';
         authStatus.hidden = false;
@@ -473,26 +481,46 @@
         }
       }
 
-      async function loadSection(path, status, label, headers, show) {
-        status.textContent = `Loading ${label}…`;
+      async function loadSection(path, status, label, headers, show, background = false, current = generation) {
+        if (!background) status.textContent = `Loading ${label}…`;
         try {
           const response = await fetch(path, {
             headers, cache: 'no-store', credentials: 'omit', redirect: 'error',
           });
+          if (current !== generation) return false;
           if (response.status === 401) {
             status.textContent = `Authorization required for ${label}.`;
             return true;
           }
           if (!response.ok) throw new Error('Analytics request failed');
-          status.textContent = show(await response.json());
+          const data = await response.json();
+          if (current === generation) status.textContent = show(data);
         } catch {
-          status.textContent = `Could not load ${label}. Use Refresh to try again.`;
+          if (current === generation) status.textContent = `Could not load ${label}. Use Refresh to try again.`;
         }
         return false;
       }
 
+      function loadGpu(headers, current, background = false) {
+        return loadSection('/cusco/v1/analytics/gpu-memory', gpuStatus, 'GPU memory', headers, sample => {
+          const { devices, residency, allocation_unavailable_reason: allocations,
+            residency_unavailable_reason: bytes, context_slots_unavailable_reason: slots } = sample;
+          gpuResults.replaceChildren(...devices.map(device => deviceCard(device, allocations)));
+          renderResidency(residency, bytes, slots);
+          if ([allocations, bytes, slots].includes('busy')) {
+            gpuRetry = setTimeout(async () => {
+              if (current !== generation) return;
+              if (await loadGpu(headers, current, true)) requireAuthorization();
+            }, 2000);
+          }
+          return devices.length ? 'GPU memory loaded.' : 'No GPU memory data is available. The daemon may be running without GPU devices.';
+        }, background, current);
+      }
+
       async function load() {
         if (loading) return;
+        clearTimeout(gpuRetry);
+        const current = ++generation;
         loading = true;
         refresh.disabled = true;
         analyzeSizing.disabled = true;
@@ -504,13 +532,7 @@
         byId('residency').hidden = true;
         const headers = analyticsHeaders();
         const unauthorized = await Promise.all([
-          loadSection('/cusco/v1/analytics/gpu-memory', gpuStatus, 'GPU memory', headers, ({
-            devices, residency, allocation_unavailable_reason, residency_unavailable_reason, context_slots_unavailable_reason,
-          }) => {
-            gpuResults.replaceChildren(...devices.map(device => deviceCard(device, allocation_unavailable_reason)));
-            renderResidency(residency, residency_unavailable_reason, context_slots_unavailable_reason);
-            return devices.length ? 'GPU memory loaded.' : 'No GPU memory data is available. The daemon may be running without GPU devices.';
-          }),
+          loadGpu(headers, current),
           loadSection('/cusco/v1/analytics/cache', cacheStatus, 'cache analytics', headers, ({ models }) => {
             render(models);
             return models.length ? 'Cache analytics loaded.' : 'No generations have completed successfully since the daemon started.';

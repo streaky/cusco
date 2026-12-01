@@ -247,7 +247,7 @@ function generation-format document-value throws throwable; format document-valu
         throw invalid-request-error; 'schema is required'
     return generation-object; (list; 'JsonSchema'), (list; (generation-object; (list; 'schema'), (list; value.value)))
 
-function generation-normalized-request document-value throws throwable; document ref document-value, protocol string, principal string, request-id string, retained-bytes uint64
+function generation-normalized-request document-value throws throwable; document ref document-value, protocol string, principal string, request-id string, retained-bytes uint64, slot document-value
     keys list of string = list;
     if protocol == 'completion'
         keys = list; 'model', 'prompt', 'max_tokens', 'stream', 'context_id', 'stop', 'raw_continuation', 'compaction', 'deadline_ms', 'temperature', 'top_p', 'seed', 'stream_options'
@@ -332,4 +332,4 @@ function generation-normalized-request document-value throws throwable; document
     previous = generation-optional-text; document, 'previous_response_id'
     semantics = generation-object; (list; 'tools', 'tool_choice', 'tool_snapshot', 'tool_choice_snapshot', 'format_constraints', 'reasoning_effort', 'store', 'previous_response_id', 'prompt_cache_key', 'record_output', 'expose_reasoning'), (list; tools, choice, snapshots, snapshot-choice, (generation-array; constraints), effort, (wire-bool; store), previous, prompt-cache-key, (wire-bool; protocol == 'responses'), (wire-bool; expose))
     options = generation-object; (list; 'max_tokens', 'temperature', 'top_p', 'seed', 'stop', 'context_id', 'deadline_ms', 'raw_continuation', 'compaction', 'semantics'), (list; max-tokens, (generation-number; document, 'temperature'), (generation-number; document, 'top_p'), (generation-integer; document, 'seed'), stop, (generation-optional-text; document, 'context_id'), (generation-integer; document, 'deadline_ms'), (wire-bool; (generation-boolean; document, 'raw_continuation', false)), (wire-field; document, 'compaction'), semantics)
-    return generation-object; (list; 'model', 'input', 'options', 'principal', 'request_id', 'retained_bytes'), (list; (wire-string; model), input, options, (wire-string; principal), (wire-string; request-id), (wire-integer; ('' + retained-bytes)).value)
+    return generation-object; (list; 'model', 'input', 'options', 'principal', 'request_id', 'retained_bytes', 'slot_override'), (list; (wire-string; model), input, options, (wire-string; principal), (wire-string; request-id), (wire-integer; ('' + retained-bytes)).value, slot)

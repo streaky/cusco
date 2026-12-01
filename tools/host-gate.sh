@@ -12,6 +12,7 @@
 #   tools/host-gate.sh api-smoke              real-model HTTP API smoke
 #   tools/host-gate.sh oai-lens               pinned SDK-conformance gate
 #   tools/host-gate.sh cargo ARGS...          Cargo with the in-place native libraries
+#   tools/host-gate.sh branch-proof           real-model GPU branch/oracle parity
 #
 # Set CUSCO_GPU_DEVICE_ID to the nvidia-smi index of the GPU that real-model
 # gates may use. GPU-less gates hide every GPU.
@@ -27,7 +28,7 @@ results=$(cd -- "$results" && pwd)
 export CUSCO_RESULT_DIR=$results
 
 usage() {
-    sed -n '5,14s/^#   //p' "$0" >&2
+    sed -n '5,15s/^#   //p' "$0" >&2
     exit 2
 }
 
@@ -89,10 +90,27 @@ acceptance)
     cusco_select_gpu required
     cusco_host_build
     proof_cache
-    python3 tools/acceptance-report.py --mode real-model
+    branch=()
+    # The branch oracle requires one GPU and the paging-enabled native build.
+    if [[ $CUSCO_REQUESTED_HOST_GPU != all ]] &&
+        ! grep -Eq '^CUSCO_RESIDENT_KV_BRANCHES:BOOL=(0|OFF)$' "$CUSCO_NATIVE_LIB_DIR/CMakeCache.txt"; then
+        branch=(--host-branch-proof)
+    fi
+    python3 tools/acceptance-report.py --mode real-model "${branch[@]}"
     ;;
 executor-proof) proof proof executor-proof ;;
 mapped-proof | representation-proof | scheduler-proof) proof "$1" "$1" ;;
+branch-proof)
+    report=$results/branch-proof.log
+    cusco_preflight_outputs "$report"
+    [[ ${CUSCO_GPU_DEVICE_ID:-0} != all ]] || cusco_fail "branch-proof requires exactly one GPU"
+    cusco_select_gpu required
+    cusco_host_build
+    proof_cache
+    record=$(cargo run -p cusco -- fetch --cache "$CUSCO_MODEL_CACHE" -- "$cusco_canonical_model")
+    model=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["path"])' <<< "$record")
+    tools/branch-verify.sh --canonical "$model" 2>&1 | tee "$report"
+    ;;
 api-smoke)
     cusco_preflight_outputs "${CUSCO_SMOKE_OUTPUT:-$results/smoke-report.json}"
     cusco_select_gpu required

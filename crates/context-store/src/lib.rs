@@ -569,6 +569,30 @@ impl ContextStore {
             .rev()
             .find_map(|(_, ids)| self.valid_mapping_from_ids(context, ids)))
     }
+
+    /// Pin the selected parent until this context publishes a successor or closes.
+    pub fn acquire_longest_valid_prefix(
+        &mut self,
+        context_id: LogicalContextId,
+    ) -> Result<Option<Arc<EvaluatedPrefix>>, Error> {
+        let prefix = self.longest_valid_prefix(context_id)?;
+        if let Some(mapping) = &prefix {
+            let context = self.contexts.get_mut(&context_id).unwrap();
+            if context.evaluated != Some(mapping.id) {
+                let previous = context.evaluated.replace(mapping.id);
+                context.revision = context
+                    .revision
+                    .checked_add(1)
+                    .expect("logical context revision exhausted");
+                if let Some(id) = previous {
+                    self.adjust_context_refs(id, false);
+                }
+                self.adjust_context_refs(mapping.id, true);
+            }
+        }
+        Ok(prefix)
+    }
+
     /// Returns immutable mapping metadata without conferring residency ownership.
     pub fn mapping(&self, id: EvaluatedPrefixId) -> Option<Arc<EvaluatedPrefix>> {
         self.mappings.get(&id).map(|entry| entry.mapping.clone())
@@ -918,6 +942,31 @@ mod tests {
             store.longest_valid_prefix(source).unwrap().unwrap().id,
             second.id
         );
+    }
+
+    #[test]
+    fn acquired_prefix_stays_pinned_until_the_context_closes() {
+        let mut store = ContextStore::default();
+        let tokens = PersistentTokenSequence::default().append(&[1, 2, 3]);
+        let source = store.create(tokens.clone(), ModelEpoch(1), AdapterEpoch(1));
+        let prefix = publish(&mut store, source, 2, None);
+        store.remove_context(source).unwrap();
+        let consumer = store.create(tokens, ModelEpoch(1), AdapterEpoch(1));
+
+        for _ in 0..2 {
+            let acquired = store
+                .acquire_longest_valid_prefix(consumer)
+                .unwrap()
+                .unwrap();
+            assert_eq!(acquired.id, prefix.id);
+            assert_eq!(store.references(prefix.id).unwrap().contexts, 1);
+        }
+
+        store.release_mapping(prefix.id).unwrap();
+        assert_eq!(store.references(prefix.id).unwrap().catalog, 0);
+        assert!(store.mapping(prefix.id).is_some());
+        store.remove_context(consumer).unwrap();
+        assert!(store.mapping(prefix.id).is_none());
     }
 
     #[test]
