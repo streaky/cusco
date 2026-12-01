@@ -159,6 +159,36 @@ pub struct ContextSlotOccupancy {
     pub total: u64,
 }
 
+/// Selected KV mode and, for a resident slot, its physical page pool sample.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum KvSlotStatus {
+    Snapshot,
+    Resident {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pages: Option<cusco_executor::ResidentKvStats>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pages_unavailable_reason: Option<TelemetryUnavailable>,
+    },
+}
+
+impl KvSlotStatus {
+    pub(crate) fn resident(
+        pages: Result<cusco_executor::ResidentKvStats, TelemetryUnavailable>,
+    ) -> Self {
+        match pages {
+            Ok(pages) => Self::Resident {
+                pages: Some(pages),
+                pages_unavailable_reason: None,
+            },
+            Err(reason) => Self::Resident {
+                pages: None,
+                pages_unavailable_reason: Some(reason),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ResidentModelStatus {
     pub id: String,
@@ -175,6 +205,9 @@ pub struct ResidentModelStatus {
     pub device_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u32>,
+    /// Indexed by zero-based execution slot number.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kv_slots: Vec<KvSlotStatus>,
 }
 
 type AdmitLoad<'a> = &'a mut dyn FnMut(OperatingPoint) -> Result<(), Error>;
@@ -277,6 +310,7 @@ impl ResidentModel {
                 .placement
                 .as_ref()
                 .map(|placement| placement.context_tokens),
+            kv_slots: Vec::new(),
         }
     }
 }
@@ -434,26 +468,18 @@ impl ResidentEngine {
             self.config.context_reserve_bytes,
         );
         let config_hash = hex::encode(Sha256::digest(config.as_bytes()));
-        let gpu_id = if self.config.gpu_layers > 0 {
-            format!(
-                "configured-gpu:{}",
-                std::env::var("CUSCO_GPU_DEVICE_ID").unwrap_or_else(|_| "unspecified".into())
-            )
-        } else {
-            "cpu".into()
-        };
         let provenance = format!(
             "executor-abi={ABI_VERSION};llama={}",
             include_str!("../../../llama.cpp-version.txt").trim()
         );
-        (model_identity, config_hash, gpu_id, provenance)
+        (model_identity, config_hash, "cpu".into(), provenance)
     }
 
     fn cached_profile(&self, model: &ModelRecord) -> Result<Option<OperatingPoint>, Error> {
-        // A configured GPU index is not a stable hardware identity across hosts or
-        // device renumbering. Until the executor exposes one, GPU measurements
-        // must be refreshed rather than reused from the durable cache.
-        if self.config.gpu_layers > 0 {
+        // Only explicit CPU loads have a stable cache identity. In particular,
+        // replaying a negative configured budget would pass that value to the
+        // executor as an offload request instead of the selected zero layers.
+        if self.config.gpu_layers != 0 {
             return Ok(None);
         }
         let Some(catalog) = self.catalog.lock().clone() else {
@@ -477,7 +503,7 @@ impl ResidentEngine {
     }
 
     fn publish_profile(&self, model: &ModelRecord, point: OperatingPoint) -> Result<(), Error> {
-        if self.config.gpu_layers > 0 {
+        if self.config.gpu_layers != 0 {
             return Ok(());
         }
         let Some(catalog) = self.catalog.lock().clone() else {
@@ -496,11 +522,7 @@ impl ResidentEngine {
             model_layers: point.model_layers,
             competent: point.competent,
             allocator_headroom_bytes: point.device_bytes / 20,
-            measurement_source: if self.config.gpu_layers > 0 {
-                MeasurementSource::BackendAllocator
-            } else {
-                MeasurementSource::ConservativeFallback
-            },
+            measurement_source: MeasurementSource::ConservativeFallback,
             provenance,
         };
         catalog
@@ -1138,12 +1160,22 @@ impl ResidentEngine {
     }
 
     pub fn status(&self) -> Vec<ResidentModelStatus> {
-        let mut statuses = self
+        let entries = self
             .state
             .lock()
             .entries
             .values()
-            .map(|entry| entry.status())
+            .cloned()
+            .collect::<Vec<_>>();
+        // Keep the loaded models alive, but never sample native telemetry under
+        // the inventory lock.
+        let mut statuses = entries
+            .iter()
+            .map(|entry| {
+                let mut status = entry.status();
+                status.kv_slots = entry.engine.kv_slots();
+                status
+            })
             .collect::<Vec<_>>();
         statuses.sort_by_key(|status| (status.id.clone(), status.epoch));
         statuses
@@ -1648,6 +1680,7 @@ mod tests {
 
     struct TelemetryFixture {
         bytes: u64,
+        resident: bool,
         occupancy: AtomicBool,
         busy: Mutex<()>,
     }
@@ -1682,6 +1715,27 @@ mod tests {
                     total: self.bytes * 10,
                 }))
         }
+
+        fn kv_slots(&self) -> Vec<KvSlotStatus> {
+            if !self.resident {
+                return vec![KvSlotStatus::Snapshot];
+            }
+            let pages = self
+                .busy
+                .try_lock()
+                .ok_or(TelemetryUnavailable::Busy)
+                .map(|_guard| cusco_executor::ResidentKvStats {
+                    page_size: 256,
+                    capacity_pages: 10,
+                    used_pages: 3,
+                    peak_pages: 4,
+                    shared_pages: 1,
+                    mapped_decodes: 2,
+                    bytes_per_page: 1024,
+                    active_pages: 2,
+                });
+            vec![KvSlotStatus::resident(pages)]
+        }
     }
 
     struct TelemetryLoader([Arc<TelemetryFixture>; 2]);
@@ -1705,9 +1759,10 @@ mod tests {
 
     #[test]
     fn telemetry_includes_draining_entries_and_requires_complete_samples() {
-        let fixtures = [2, 5].map(|bytes| {
+        let fixtures = [(2, false), (5, true)].map(|(bytes, resident)| {
             Arc::new(TelemetryFixture {
                 bytes,
+                resident,
                 occupancy: AtomicBool::new(true),
                 busy: Mutex::new(()),
             })
@@ -1754,7 +1809,22 @@ mod tests {
         fixtures[1].occupancy.store(false, Ordering::Release);
         assert_eq!(engine.context_slots(), Ok(None));
 
+        let models = || engine.residency_status().unwrap()["models"].clone();
+        let available = models();
+        assert_eq!(
+            available[0]["kv_slots"][0],
+            serde_json::json!({"mode": "snapshot"})
+        );
+        let resident = &available[1]["kv_slots"][0];
+        assert_eq!(resident["mode"], "resident");
+        assert_eq!(resident["pages"]["used_pages"], 3);
+        assert!(resident.get("pages_unavailable_reason").is_none());
+
         let busy = fixtures[1].busy.lock();
+        assert_eq!(
+            models()[1]["kv_slots"][0],
+            serde_json::json!({"mode": "resident", "pages_unavailable_reason": "busy"})
+        );
         assert_eq!(
             engine.accelerator_allocations(),
             Err(TelemetryUnavailable::Busy)
@@ -2924,6 +2994,52 @@ gpu_overrides:
         let two = ResidentEngine::with_loader(base, loader);
         let record = model("pool", "r", 1, 100);
         assert_ne!(one.profile_key(&record).1, two.profile_key(&record).1);
+    }
+
+    #[test]
+    fn negative_offload_budget_does_not_reuse_or_publish_measured_profiles() {
+        let database = std::env::temp_dir().join(format!(
+            "cusco-residency-negative-offload-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let catalog = ModelCatalog::open(&database).unwrap();
+        let loader = Arc::new(FreeMemoryLoader { free_bytes: 0 });
+        let mut budgets = config(1000);
+        budgets.gpu_layers = 0;
+        budgets.require_competent = false;
+        let cpu = ResidentEngine::with_loader(budgets, loader.clone());
+        cpu.attach_catalog(catalog.clone());
+        let record = model("pool", "r", 1, 100);
+        let snapshot = cpu.estimate(&record, budgets).unwrap();
+        cpu.publish_profile(&record, snapshot).unwrap();
+        let (identity, hash, gpu, provenance) = cpu.profile_key(&record);
+        let profile = catalog
+            .measured_execution_profile(&identity, &hash, &gpu, &provenance)
+            .unwrap()
+            .unwrap()
+            .profile;
+
+        budgets.gpu_layers = -1;
+        let negative = ResidentEngine::with_loader(budgets, loader);
+        negative.attach_catalog(catalog.clone());
+        let (identity, hash, gpu, provenance) = negative.profile_key(&record);
+        negative.publish_profile(&record, snapshot).unwrap();
+        assert!(
+            catalog
+                .measured_execution_profile(&identity, &hash, &gpu, &provenance)
+                .unwrap()
+                .is_none()
+        );
+        // Simulate a durable row written by an older build after loading with
+        // this budget. Replaying it used to send -1 to the native executor.
+        catalog
+            .publish_measured_execution_profile(&identity, &hash, &gpu, &profile)
+            .unwrap();
+        assert!(negative.cached_profile(&record).unwrap().is_none());
+        assert_eq!(negative.estimate(&record, budgets).unwrap().gpu_layers, 0);
+
+        drop((cpu, negative, catalog));
+        let _ = fs::remove_file(database);
     }
 
     #[test]

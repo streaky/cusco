@@ -227,7 +227,7 @@ fn mapping_import_rejects_corruption_without_changing_active_state() {
 fn mapped_fork_chain_can_use_the_full_configured_context() {
     let model = std::env::var("CUSCO_TEST_MODEL")
         .expect("CUSCO_TEST_MODEL must name the pinned Gemma GGUF");
-    let mut executor = Executor::open(&model, 4096, 99).unwrap();
+    let mut executor = snapshot_executor(&model, 4096);
     let empty = executor.context_slots().unwrap();
     assert_eq!(empty.used, 0);
     assert!(empty.total >= 4096);

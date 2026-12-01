@@ -602,6 +602,7 @@ mod tests {
             },
             device_id: Some(card.into()),
             context_tokens: Some(4096),
+            kv_slots: Vec::new(),
         }
     }
 

@@ -122,17 +122,19 @@ def advisory_evidence():
 
 
 
-def planned_gates(mode, manifest):
+def planned_gates(mode, manifest, host_branch_proof=False):
     """Labels of every gate the mode runs, in order, for reporting skipped ones."""
     if mode == "model-free":
         return [item["contract"] for item in manifest["model_free"]]
-    return [item["name"] for item in manifest["real_model"]] + ["api-smoke"]
+    return (["branch-proof"] if host_branch_proof else []) + [
+        item["name"] for item in manifest["real_model"]
+    ] + ["api-smoke"]
 
 
-def summary(report, manifest, output):
+def summary(report, manifest, output, host_branch_proof=False):
     """Render the report for a person; the JSON file remains the evidence."""
     gates = report["gates"]
-    planned = planned_gates(report["mode"], manifest)
+    planned = planned_gates(report["mode"], manifest, host_branch_proof)
     label_width = max(len(label) for label in planned)
     lines = ["", f"Cusco acceptance ({report['mode']}): {'PASSED' if report['passed'] else 'FAILED'}"]
     for gate in gates:
@@ -178,7 +180,7 @@ def summary(report, manifest, output):
     return "\n".join(lines)
 
 
-def write_report(mode, manifest, gates, model=None):
+def write_report(mode, manifest, gates, model=None, *, host_branch_proof=False):
     report = {
         "schema_version": 1,
         "test_set_version": manifest["test_set_version"],
@@ -195,7 +197,7 @@ def write_report(mode, manifest, gates, model=None):
     if mode == "real-model":
         output = RESULTS / "acceptance-report.json"
         shutil.copyfile(RESULTS / f"acceptance-{mode}-report.json", output)
-    print(summary(report, manifest, output))
+    print(summary(report, manifest, output, host_branch_proof))
     return 0 if report["passed"] else 1
 
 
@@ -277,9 +279,21 @@ def api_smoke_gate(semantic_workload, model):
     return row | {"script": script}
 
 
-def real_model(manifest, model):
+def real_model(manifest, model, *, host_branch_proof=False):
     gates = []
     env = pinned_model_env(model)
+    if host_branch_proof:
+        branch = run_gate(
+            "branch-proof",
+            ["tools/branch-verify.sh", "--canonical", model["path"]],
+            "automatic KV mode and branch logits against independent fresh prefill",
+            env=env,
+            capture_output=True,
+        )
+        print(branch["output"], end="")
+        gates.append(branch)
+        if not branch["passed"]:
+            return write_report("real-model", manifest, gates, model, host_branch_proof=True)
     for item in manifest["real_model"]:
         command = [part.format(model=model["identity"], results=RESULTS) for part in item["command"]]
         artifact = item["artifact"].format(results=RESULTS)
@@ -288,7 +302,7 @@ def real_model(manifest, model):
             break
     else:
         gates.append(api_smoke_gate(manifest["semantic_workload"], model))
-    return write_report("real-model", manifest, gates, model)
+    return write_report("real-model", manifest, gates, model, host_branch_proof=host_branch_proof)
 
 
 def preflight_outputs(mode, manifest):
@@ -313,6 +327,7 @@ def main():
     parser = argparse.ArgumentParser(description="Run Cusco's versioned acceptance test set")
     parser.add_argument("--mode", choices=("model-free", "real-model"), required=True)
     parser.add_argument("--model")
+    parser.add_argument("--host-branch-proof", action="store_true")
     parser.add_argument("--preflight-outputs", action="store_true")
     args = parser.parse_args()
     manifest = json.loads(MANIFEST.read_text())
@@ -328,7 +343,7 @@ def main():
         model = resolve_model(args.model if args.model is not None else manifest["model"])
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"cusco: cannot resolve acceptance model: {error}\n")
-    return real_model(manifest, model)
+    return real_model(manifest, model, host_branch_proof=args.host_branch_proof)
 
 
 if __name__ == "__main__":

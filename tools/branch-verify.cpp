@@ -20,12 +20,17 @@ using Clock = std::chrono::steady_clock;
 using Row = std::vector<float>;
 constexpr int page = 64, overlap = 17, tail = 64;
 constexpr int A = 1, B = 2;
-enum class Mode { stock, snapshot, resident };
+enum class Mode { stock, snapshot, resident, fallback };
+
+bool snapshots(Mode mode) {
+    return mode == Mode::snapshot || mode == Mode::fallback;
+}
 const char * name(Mode mode) {
     switch (mode) {
         case Mode::stock: return "stock-unified-seq-share";
         case Mode::snapshot: return "cusco-snapshot";
         case Mode::resident: return "cusco-resident";
+        case Mode::fallback: return "cusco-auto-snapshot";
     }
     std::abort();
 }
@@ -55,6 +60,7 @@ struct Options {
     int rounds;
 
     int prefix_tokens;
+    Mode automatic;
     int prefix() const { return prefix_tokens; }
 };
 struct Output {
@@ -73,8 +79,8 @@ class Run {
 public:
     Run(const Options & opts, Mode mode) : mode(mode), positions{0} {
         if (mode != Mode::stock) {
-            const int rc = mode == Mode::resident ? unsetenv("CUSCO_RESIDENT_KV_BRANCHES")
-                                                  : setenv("CUSCO_RESIDENT_KV_BRANCHES", "0", 1);
+            const int rc = mode == Mode::snapshot ? setenv("CUSCO_RESIDENT_KV_BRANCHES", "0", 1)
+                                                  : unsetenv("CUSCO_RESIDENT_KV_BRANCHES");
             require(rc == 0, "setting branch selection policy failed");
             cusco_executor * raw = nullptr;
             check(cusco_executor_open_on_device(opts.model, opts.rows, -1, opts.device, &raw), "cusco open");
@@ -337,7 +343,6 @@ void trace(Run & run, Mode mode, const Options & opts, const std::vector<int32_t
         forked = run.stats();
         require(forked.page_size == page && forked.capacity_pages == unsigned(opts.rows / page)
                 && forked.used_pages == (prefix.size() + page - 1) / page && forked.shared_pages == forked.used_pages
-                && forked.cow_copies == 0 && forked.cow_bytes == 0
                 && forked.mapped_decodes == (prefix.size() + prefill_batch - 1) / prefill_batch,
                 "resident fork did not retain the same physical prefix");
     }
@@ -350,7 +355,7 @@ void trace(Run & run, Mode mode, const Options & opts, const std::vector<int32_t
         const int id = (i % 2) ? B : A;
         const auto & tokens = id == A ? a : b;
         uint64_t snapshot_payload = 0;
-        if (mode == Mode::snapshot) {
+        if (snapshots(mode)) {
             // Incoming dormant blob is replaced by the outgoing active state.
             // A third, immutable source is dormant after the first switch.
             const uint64_t outgoing = run.state_size(run.active_id());
@@ -383,21 +388,19 @@ void trace(Run & run, Mode mode, const Options & opts, const std::vector<int32_t
         const uint64_t bytes_per_page = done.bytes_per_page;
         const auto private_pages = [](size_t n) { return (n + page - 1) / page; };
         require(bytes_per_page > 0 && bytes_per_page % page == 0
-                && done.cow_copies == 0 && done.cow_bytes == 0
                 && done.shared_pages == forked.used_pages
                 && done.used_pages == forked.used_pages + private_pages(a.size()) + private_pages(b.size())
                 && done.peak_pages <= done.capacity_pages && done.mapped_decodes == forked.mapped_decodes + continuation.size()
-                && run.fork_bytes() == 0, "resident COW, sharing, budget or mapped decode accounting mismatch");
+                && run.fork_bytes() == 0, "resident sharing, budget or mapped decode accounting mismatch");
         std::printf("sharing mode=%s shared_pages_at_fork=%u shared_pages_after_writes=%u shared_kv_payload_bytes=%llu"
-                    " page_kv_payload_bytes=%llu cow_copies=%llu cow_bytes=%llu mapped_decodes=%llu peak_pages=%u\n",
+                    " page_kv_payload_bytes=%llu mapped_decodes=%llu peak_pages=%u\n",
                     name(mode), forked.shared_pages, done.shared_pages,
                     static_cast<unsigned long long>(prefix.size() * (bytes_per_page / page)),
-                    static_cast<unsigned long long>(bytes_per_page), static_cast<unsigned long long>(done.cow_copies),
-                    static_cast<unsigned long long>(done.cow_bytes), static_cast<unsigned long long>(done.mapped_decodes),
+                    static_cast<unsigned long long>(bytes_per_page), static_cast<unsigned long long>(done.mapped_decodes),
                     done.peak_pages);
-    } else if (mode == Mode::snapshot) {
+    } else if (snapshots(mode)) {
         require(run.fork_bytes() > 0, "snapshot fork did not report its serialized copy");
-        std::puts("sharing mode=cusco-snapshot shared_pages=0 shared_kv_payload_bytes=0");
+        std::printf("sharing mode=%s shared_pages=0 shared_kv_payload_bytes=0\n", name(mode));
     } else {
         std::printf("sharing mode=%s shared_logical_prefix_rows=%zu physical_pages=unavailable\n", name(mode), prefix.size());
     }
@@ -439,7 +442,6 @@ void nested_release(Run & run, const Options & opts, const Row & expected) {
 void capacity(Run & run, Mode mode, const Options & opts) {
     run.reset_branches();
     const uint64_t submitted_before = run.tokens_submitted();
-    const auto cow_before = mode == Mode::resident ? run.stats().cow_bytes : 0;
     uint64_t offloaded_bytes = 0;
     const char * limit = nullptr;
     int id = 1;
@@ -448,7 +450,7 @@ void capacity(Run & run, Mode mode, const Options & opts) {
             limit = "stock_sequence_ids";
             break;
         }
-        if (mode == Mode::snapshot) {
+        if (snapshots(mode)) {
             // Budget the steady-state archive (including the shared source's
             // snapshot once dormant), not the transient fork/rollback copy.
             const auto outgoing_bytes = run.state_size(run.active_id());
@@ -480,19 +482,16 @@ void capacity(Run & run, Mode mode, const Options & opts) {
         const unsigned trunk_pages = (opts.prefix() + page - 1) / page;
         const unsigned branch_pages = (tail + page - 1) / page;
         const uint64_t occupied_rows = opts.prefix() + uint64_t(id - 1) * tail;
-        const uint64_t copied_rows = (stats.cow_bytes - cow_before) / (stats.bytes_per_page / page);
         require(stats.peak_pages <= stats.capacity_pages
                 && stats.used_pages == trunk_pages + branch_pages * unsigned(id - 1)
-                && stats.capacity_pages - stats.used_pages < branch_pages
-                && copied_rows == 0,
+                && stats.capacity_pages - stats.used_pages < branch_pages,
                 "resident warm branch count does not match the exhausted physical pool");
         std::printf(" capacity_pages=%u used_pages_at_stop=%u peak_pages=%u private_pages_per_branch=%u",
                     stats.capacity_pages, stats.used_pages, stats.peak_pages, branch_pages);
-        std::printf(" copied_rows=%llu unused_rows_in_used_pages=%llu unallocated_rows=%u",
-                    static_cast<unsigned long long>(copied_rows),
-                    static_cast<unsigned long long>(uint64_t(stats.used_pages) * page - occupied_rows - copied_rows),
+        std::printf(" unused_rows_in_used_pages=%llu unallocated_rows=%u",
+                    static_cast<unsigned long long>(uint64_t(stats.used_pages) * page - occupied_rows),
                     (stats.capacity_pages - stats.used_pages) * page);
-    } else if (mode == Mode::snapshot) {
+    } else if (snapshots(mode)) {
         std::printf(" steady_host_blob_bytes=%llu host_archive_budget_bytes=%llu",
                     static_cast<unsigned long long>(offloaded_bytes), static_cast<unsigned long long>(opts.archive_budget));
     } else {
@@ -507,7 +506,7 @@ void verify(const Options & opts) {
                 opts.rows, opts.prefix(), page, tail, opts.rounds, static_cast<unsigned long long>(opts.archive_budget));
     Oracle oracle;
     bool passed = true;
-    for (auto mode : {Mode::stock, Mode::snapshot, Mode::resident}) {
+    for (auto mode : {Mode::stock, Mode::snapshot, opts.automatic}) {
         Run run(opts, mode);
         if (mode == Mode::stock) oracle = cold_oracle(run, opts, prefix);
         try {
@@ -521,6 +520,14 @@ void verify(const Options & opts) {
         capacity(run, mode, opts);
     }
     require(passed, "one or more independent branch traces failed");
+    if (opts.automatic == Mode::fallback) {
+        require(setenv("CUSCO_RESIDENT_KV_BRANCHES", "1", 1) == 0, "setting forced resident mode failed");
+        cusco_executor * raw = nullptr;
+        const auto status = cusco_executor_open_on_device(opts.model, opts.rows, -1, opts.device, &raw);
+        std::unique_ptr<cusco_executor, decltype(&cusco_executor_close)> executor(raw, cusco_executor_close);
+        require(status == CUSCO_INCOMPATIBLE && !executor, "forced resident mode did not reject the fallback case");
+        std::puts("forced_resident status=incompatible");
+    }
 }
 } // namespace
 
@@ -528,10 +535,15 @@ int main(int argc, char ** argv) {
     try {
         require(argc >= 4 && argc <= 6, "usage: cusco_branch_verify MODEL CONTEXT SNAPSHOT_BUDGET_BYTES [ROUNDS [PREFIX_TOKENS]]");
         const auto rows = static_cast<int>(number(argv[2], 256, 16384));
+        const char * expected = std::getenv("CUSCO_BRANCH_VERIFY_EXPECT");
+        const auto automatic = expected && std::string(expected) == "snapshot" ? Mode::fallback : Mode::resident;
+        require(!expected || automatic == Mode::fallback || std::string(expected) == "resident",
+                "CUSCO_BRANCH_VERIFY_EXPECT must be snapshot or resident");
         Options opts{argv[1], {}, rows,
                      number(argv[3], 1, std::numeric_limits<uint64_t>::max()),
                      argc >= 5 ? static_cast<int>(number(argv[4], 1, 20)) : 5,
-                     argc == 6 ? static_cast<int>(number(argv[5], 1, rows)) : std::min(rows / 4, 1024) + overlap};
+                     argc == 6 ? static_cast<int>(number(argv[5], 1, rows)) : std::min(rows / 4, 1024) + overlap,
+                     automatic};
         require(opts.rows % 256 == 0, "CONTEXT must be a multiple of 256");
         require(opts.rows >= opts.prefix() + 2 * page + 2 * tail, "CONTEXT too small for the nonaligned branch workload");
         llama_log_set([](ggml_log_level level, const char * text, void *) {

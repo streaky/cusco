@@ -64,8 +64,8 @@ pub use hosted_tools::{
 };
 pub use mapped::{MappedEngine, MappedMetrics};
 pub use residency::{
-    ContextSlotOccupancy, DeviceResidency, ResidencyConfig, ResidencyMetrics, ResidentEngine,
-    ResidentModelStatus,
+    ContextSlotOccupancy, DeviceResidency, KvSlotStatus, ResidencyConfig, ResidencyMetrics,
+    ResidentEngine, ResidentModelStatus,
 };
 pub use scheduler::{SchedulerMetrics, SchedulerStatus, WorkloadScheduler};
 pub use vision::{AdmittedImage, ImageAdmission, VisionError};
@@ -722,6 +722,11 @@ pub trait InferenceEngine: Send + Sync {
     /// Samples native context position extent and capacity separately from cache bytes.
     fn context_slots(&self) -> Result<Option<ContextSlotOccupancy>, TelemetryUnavailable> {
         Err(TelemetryUnavailable::Unsupported)
+    }
+
+    /// Samples each execution slot in scheduling order without waiting for inference.
+    fn kv_slots(&self) -> Vec<KvSlotStatus> {
+        Vec::new()
     }
 
     /// Reports the engine's placement policy for an inventory sample.

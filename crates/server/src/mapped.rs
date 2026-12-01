@@ -1,6 +1,6 @@
 use crate::{
     ContextSlotOccupancy, DeviceResidency, EngineOutput, EngineRequest, Error, ExecutionSession,
-    InferenceEngine, PrefillMetrics, QuantumKind, QuantumObservation, SessionStep,
+    InferenceEngine, KvSlotStatus, PrefillMetrics, QuantumKind, QuantumObservation, SessionStep,
     TelemetryUnavailable, residency::CacheResidency,
 };
 use cusco_context_store::{
@@ -17,7 +17,8 @@ use cusco_physical_manager::{
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -149,53 +150,97 @@ impl MappedState {
     }
 
     fn decode(&mut self, tokens: &[i32]) -> Result<Decode, Error> {
-        loop {
-            match self.executor.decode(tokens) {
-                Err(cusco_executor::Error::ResidentPoolFull) => {
-                    // Preflight wrote no rows. Live contexts and their ancestors
-                    // stay pinned; discard only an idle catalog leaf.
-                    let victim = self
-                        .resident
-                        .iter()
-                        .filter_map(|(id, mapping)| {
-                            let refs = self.logical.references(*id)?;
-                            if refs.contexts != 0 || refs.dependents != 0 {
-                                return None;
-                            }
-                            let recency = self
-                                .physical
-                                .representation(*mapping.representations.first()?)?
-                                .last_used;
-                            Some((recency, *id))
-                        })
-                        .min()
-                        .map(|(_, id)| id)
-                        .ok_or_else(|| {
-                            Error::State(
-                                "resident KV page pool is full; no idle branches can be released"
-                                    .into(),
-                            )
-                        })?;
-                    if self
-                        .physical
-                        .active_binding(EXECUTION_SLOT)
-                        .is_some_and(|(_, id)| id == victim)
-                    {
-                        self.physical
-                            .release_binding(EXECUTION_SLOT)
-                            .map_err(state_error)?;
-                    }
-                    self.logical.release_mapping(victim).map_err(state_error)?;
-                    let removed = self
-                        .resident
-                        .remove(&victim)
-                        .expect("selected resident mapping");
-                    release_representations(&mut self.physical, &removed.representations);
+        match self.executor.decode(tokens) {
+            Err(cusco_executor::Error::ResidentPoolFull) => {}
+            result => return result.map_err(state_error),
+        }
+
+        // The failed preflight wrote no rows. Simulate least-recently-used leaf
+        // releases, including any parents that become idle, before dropping a handle.
+        let candidates = self.eviction_candidates();
+        let evict = self
+            .executor
+            .plan_resident_eviction(
+                tokens.len(),
+                candidates.iter().map(|id| {
+                    self.resident[id]
+                        .native
+                        .as_ref()
+                        .expect("resident candidate")
+                }),
+            )
+            .map_err(state_error)?;
+        for victim in candidates.into_iter().take(evict) {
+            if self
+                .physical
+                .active_binding(EXECUTION_SLOT)
+                .is_some_and(|(_, id)| id == victim)
+            {
+                self.physical
+                    .release_binding(EXECUTION_SLOT)
+                    .map_err(state_error)?;
+            }
+            self.logical.release_mapping(victim).map_err(state_error)?;
+            let removed = self
+                .resident
+                .remove(&victim)
+                .expect("selected resident mapping");
+            release_representations(&mut self.physical, &removed.representations);
+        }
+        self.executor.decode(tokens).map_err(state_error)
+    }
+
+    fn eviction_candidates(&self) -> Vec<EvaluatedPrefixId> {
+        let active = self.executor.mapping_metrics().active_identity;
+        idle_eviction_order(
+            &self.logical,
+            self.resident.iter().filter_map(|(&id, mapping)| {
+                let handle = mapping.native.as_ref()?;
+                if handle.identity() == active || !handle.is_unique() {
+                    return None;
                 }
-                result => return result.map_err(state_error),
+                let recency = self
+                    .physical
+                    .representation(*mapping.representations.first()?)?
+                    .last_used;
+                Some((id, recency))
+            }),
+        )
+    }
+}
+
+fn idle_eviction_order(
+    logical: &ContextStore,
+    candidates: impl IntoIterator<Item = (EvaluatedPrefixId, u64)>,
+) -> Vec<EvaluatedPrefixId> {
+    let mut pending = HashMap::new();
+    let mut leaves = BinaryHeap::new();
+    for (id, recency) in candidates {
+        if let Some(refs) = logical.references(id)
+            && refs.catalog == 1
+            && refs.contexts == 0
+        {
+            let parent = logical.mapping(id).and_then(|mapping| mapping.parent);
+            pending.insert(id, (recency, refs.dependents, parent));
+            if refs.dependents == 0 {
+                leaves.push(Reverse((recency, id)));
             }
         }
     }
+
+    let mut order = Vec::new();
+    while let Some(Reverse((_, id))) = leaves.pop() {
+        order.push(id);
+        if let Some(parent) = pending[&id].2
+            && let Some((recency, dependents, _)) = pending.get_mut(&parent)
+        {
+            *dependents -= 1;
+            if *dependents == 0 {
+                leaves.push(Reverse((*recency, parent)));
+            }
+        }
+    }
+    order
 }
 
 pub struct MappedEngine {
@@ -998,6 +1043,23 @@ impl MappedEngine {
             finished: None,
         })
     }
+
+    fn kv_slot(&self) -> KvSlotStatus {
+        if !self.profile.resident_pages {
+            return KvSlotStatus::Snapshot;
+        }
+        let pages = self
+            .state
+            .try_lock()
+            .ok_or(TelemetryUnavailable::Busy)
+            .and_then(|state| {
+                state
+                    .executor
+                    .resident_page_stats()
+                    .ok_or(TelemetryUnavailable::Unavailable)
+            });
+        KvSlotStatus::resident(pages)
+    }
 }
 
 impl InferenceEngine for MappedEngine {
@@ -1033,6 +1095,10 @@ impl InferenceEngine for MappedEngine {
                 used: u64::from(slots.used),
                 total: u64::from(slots.total),
             }))
+    }
+
+    fn kv_slots(&self) -> Vec<KvSlotStatus> {
+        vec![self.kv_slot()]
     }
 }
 
@@ -1241,6 +1307,10 @@ impl InferenceEngine for MappedPool {
             total.total = total.total.saturating_add(occupancy.total);
         }
         Ok(Some(total))
+    }
+
+    fn kv_slots(&self) -> Vec<KvSlotStatus> {
+        self.slots.iter().map(|slot| slot.kv_slot()).collect()
     }
 }
 
@@ -1565,6 +1635,63 @@ mod tests {
     use crate::{FrontierControl, ModelRecord, RequestControl, SchedulingMetadata};
     use std::{path::PathBuf, sync::Arc};
 
+    #[test]
+    fn idle_eviction_respects_live_prefix_pins_and_leaf_recency() {
+        let mut logical = ContextStore::default();
+        let sequence = PersistentTokenSequence::default().append(&[1, 2, 3]);
+        let producer = logical.create(sequence.clone(), ModelEpoch(1), ADAPTER_EPOCH);
+        let mask = ComponentMask::GLOBAL_KV;
+        let mut publish = |end, parent| {
+            let prepared = logical
+                .prepare_publication(producer, end, parent, mask, mask, [0; 32])
+                .unwrap();
+            logical.commit_publication(prepared).unwrap().id
+        };
+        let root = publish(1, None);
+        let child = publish(2, Some(root));
+        let leaf = publish(3, Some(child));
+        logical.remove_context(producer).unwrap();
+
+        let other_context = logical.create(
+            PersistentTokenSequence::default().append(&[4]),
+            ModelEpoch(1),
+            ADAPTER_EPOCH,
+        );
+        let prepared = logical
+            .prepare_publication(other_context, 1, None, mask, mask, [0; 32])
+            .unwrap();
+        let other = logical.commit_publication(prepared).unwrap().id;
+        logical.remove_context(other_context).unwrap();
+
+        let consumer = logical.create(sequence, ModelEpoch(1), ADAPTER_EPOCH);
+        assert_eq!(
+            logical
+                .acquire_longest_valid_prefix(consumer)
+                .unwrap()
+                .unwrap()
+                .id,
+            leaf
+        );
+        let candidates = [(root, 0), (child, 1), (leaf, 3), (other, 2)];
+        assert_eq!(idle_eviction_order(&logical, candidates), [other]);
+        assert_eq!(logical.references(leaf).unwrap().contexts, 1);
+
+        logical.remove_context(consumer).unwrap();
+        // A dependent that cannot be evicted keeps its ancestors out of the plan.
+        assert_eq!(
+            idle_eviction_order(&logical, [candidates[0], candidates[1], candidates[3]]),
+            [other]
+        );
+        assert_eq!(
+            idle_eviction_order(&logical, candidates),
+            [other, leaf, child, root]
+        );
+        for (id, _) in candidates {
+            assert_eq!(logical.references(id).unwrap().catalog, 1);
+        }
+        assert_eq!(logical.references(child).unwrap().dependents, 1);
+    }
+
     fn model() -> ModelRecord {
         ModelRecord {
             id: "gemma".into(),
@@ -1649,6 +1776,10 @@ mod tests {
         assert!(point.context_bytes >= projected.unwrap().context_bytes);
         // The deterministic executor does not expose native occupancy.
         assert_eq!(pool.context_slots().unwrap(), None);
+        {
+            let _busy = pool.slots[0].state.lock();
+            assert_eq!(pool.kv_slots(), vec![KvSlotStatus::Snapshot; 2]);
+        }
         let first = pool.slots[0].state.lock().spill_dir.clone().unwrap();
         let second = pool.slots[1].state.lock().spill_dir.clone().unwrap();
         assert_ne!(first, second);
@@ -1973,6 +2104,12 @@ mod tests {
         assert_eq!(engine.metrics().import_bytes_copied, 0);
         let stats = engine.state.lock().executor.resident_page_stats().unwrap();
         assert!(stats.peak_pages <= stats.capacity_pages);
+        assert_eq!(engine.kv_slots(), vec![KvSlotStatus::resident(Ok(stats))]);
+        let _busy = engine.state.lock();
+        assert_eq!(
+            engine.kv_slots(),
+            vec![KvSlotStatus::resident(Err(TelemetryUnavailable::Busy))]
+        );
     }
 
     #[test]
@@ -2009,6 +2146,33 @@ mod tests {
             panic!("expected publication after three decode steps");
         };
         assert_eq!(output.prefill.total_ns, prefill);
+    }
+
+    #[test]
+    fn retained_idle_mapping_is_not_planned_for_eviction() {
+        let engine = MappedEngine::open("mock://deterministic", 4096, 0, 1 << 30, 1 << 30).unwrap();
+        for prompt in ["a", "b", "c"] {
+            engine
+                .generate_collected(test_request(
+                    &model(),
+                    prompt.repeat(DEFAULT_PUBLICATION_INTERVAL_TOKENS),
+                    2,
+                    &[],
+                ))
+                .unwrap();
+        }
+        let state = engine.state.lock();
+        let before = state.eviction_candidates();
+        let oldest = before[0];
+        let pin = state.resident[&oldest].native.as_ref().unwrap().clone();
+        let remaining = state.eviction_candidates();
+        assert!(!remaining.contains(&oldest));
+        assert!(
+            !remaining.is_empty(),
+            "independent branches remain evictable"
+        );
+        drop(pin);
+        assert_eq!(state.eviction_candidates(), before);
     }
 
     #[test]

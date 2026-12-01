@@ -24,10 +24,12 @@ CUSCO_VEC_HEADS(DECLARE_VEC)
 
 bool cusco_paged_supports_shape(int device, uint32_t head_k, uint32_t head_v, uint32_t gqa, float softcap) {
     const auto cc = ggml_cuda_info().devices[device].cc;
-    if (ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_PASCAL || head_k != head_v || !gqa) {
+    // The Pascal paged tile/vector path fails the fresh-prefill parity proof
+    // on sm_61. Keep pre-Volta devices on the stock snapshot path.
+    if (ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA || head_k != head_v || !gqa) {
         return false;
     }
-    // The Volta D512 MMA specialization needs aligned GQA groups of 4 or 8.
+    // The D512 MMA specialization needs aligned GQA groups of 4 or 8.
     if (head_k == 512 && gqa % 4 != 0) {
         return false;
     }

@@ -347,15 +347,35 @@ archive's content so native-only edits trigger relinking.
 Set `CUSCO_GGML_CUDA=OFF` for an explicit CPU build without the CUDA toolkit,
 or `CUSCO_CUDA_ARCHITECTURES` to override the default `61;70` GPU architectures.
 
-**Resident KV branches (automatic on CUDA).** With `CUSCO_RESIDENT_KV_BRANCHES`
-unset, the launcher builds paging support and the service selects it for eligible
-text models. Incompatible configurations, including models registered with an
-image projector, retain the snapshot executor. Set `0` to use snapshots even
-when paging is available, or `1` to require paging and reject incompatible
-loads. CPU builds use snapshots. Resident execution requires full GPU
-offload on one GPU and a context size divisible by 256. It targets causal text
+**Resident KV branches.** `CUSCO_RESIDENT_KV_BRANCHES` affects both the
+launcher build and the running service. Unset (recommended), a CUDA build
+includes paging and the service selects it only for compatible text slots.
+At build time `0` selects a separate snapshot-only build directory; `1`
+requires a CUDA build with paging. For an already-built service, `0` forces
+snapshots without rebuilding, while `1` rejects incompatible loads rather
+than falling back. CPU builds use snapshots. Resident execution requires
+full offload to one GPU and a context size divisible by 256. With several
+visible GPUs, bind the load to a specific card; an unbound load uses
+snapshots even when every card meets the placement floor. Paging targets causal text
 decoders with ordinary or mixed sliding-window KV; recurrent and hybrid state,
 vision, and spilling branches to the host or disk are not supported.
+
+The `sm_61` placement floor admits Pascal for **snapshot** execution. The
+pre-Volta paged attention path is disabled: it changed a greedy token on
+the GTX 1080 Ti against independent fresh prefill. Re-enable it only after
+fixing the discrepancy and passing both aligned and unaligned branch proofs
+on that card. Comparing two resident-generated answers is not sufficient.
+Resident paging has been verified against fresh prefill only on `sm_70`.
+Eligible models on Turing and newer GPUs use it automatically, but those
+architectures are unverified. Until a passing result is recorded for your
+architecture, run `CUSCO_GPU_DEVICE_ID=<index> tools/host-gate.sh branch-proof`
+on the target card or set `CUSCO_RESIDENT_KV_BRANCHES=0` to use snapshots.
+Single-GPU host acceptance runs the same oracle when paging is built.
+
+In management status, `residency.models[].kv_slots` lists slots in index
+order. `mode: snapshot` or `mode: resident` is the selected executor, not a
+prediction from configuration. Resident slots include their page counters
+when available; a busy slot can report `pages_unavailable_reason` instead.
 
 Each slot uses its configured KV context as a fixed pool of 64-token pages.
 Children read the shared prefix in place, even when it ends partway through
@@ -374,8 +394,8 @@ capacity for either resident mode.
 Pass the exact fork position after the round count to compare alignment:
 run with `4096 268435456 5 1024`, then `4096 268435456 5 1025` after the
 model path. The capacity check retains the source, adds a 64-token private
-tail to each child, and reports copied rows, empty rows inside allocated
-pages, and rows in wholly free pages separately.
+tail to each child, and reports empty rows inside allocated pages separately
+from rows in wholly free pages.
 
 For pin reviews, run `python3 tools/llama-inventory.py > before.tsv` before
 updating the pin and again afterward into `after.tsv`; compare with
@@ -562,9 +582,11 @@ cusco_host_python
 python3 tools/test-execution-slots.py
 ```
 
-For the resident pressure proof, export `CUSCO_RESIDENT_KV_BRANCHES=1` before
-the host build, set `CUSCO_TEST_MODEL` to the local Gemma GGUF, and run
-`python3 tools/test-execution-slots.py --resident-pressure`. Two HTTP streams
+For the resident pressure proof only, set `CUSCO_TEST_MODEL` to the local
+text-only Gemma GGUF and run `CUSCO_RESIDENT_KV_BRANCHES=1 python3
+tools/test-execution-slots.py --resident-pressure` against the default CUDA
+build. This forces paging for the isolated test service, not subsequent
+normal server launches. Two HTTP streams
 share one 1,024-row slot. The proof compares their text to serial references,
 checks scheduler decisions for actual interleaving, and repeats after unrelated
 prompts displace cached rows. First-text latency includes HTTP and scheduling.

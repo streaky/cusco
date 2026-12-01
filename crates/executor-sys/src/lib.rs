@@ -83,8 +83,6 @@ pub struct ResidentKvStats {
     pub used_pages: u32,
     pub peak_pages: u32,
     pub shared_pages: u32,
-    pub cow_copies: u64,
-    pub cow_bytes: u64,
     pub mapped_decodes: u64,
     pub bytes_per_page: u64,
     pub active_pages: u32,
@@ -196,6 +194,13 @@ unsafe extern "C" {
         count: usize,
         out: *mut DecodeResult,
     ) -> c_int;
+    pub fn cusco_executor_plan_resident_eviction(
+        executor: *const CuscoExecutor,
+        count: usize,
+        candidates: *const *const CuscoRepresentation,
+        candidate_count: usize,
+        evict: *mut usize,
+    ) -> c_int;
     pub fn cusco_executor_prefill_images(
         executor: *mut CuscoExecutor,
         projector: *const c_char,
@@ -233,6 +238,7 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn cusco_representation_retain(representation: *mut CuscoRepresentation);
     pub fn cusco_representation_release(representation: *mut CuscoRepresentation);
+    pub fn cusco_representation_is_unique(representation: *const CuscoRepresentation) -> bool;
     pub fn cusco_representation_identity(representation: *const CuscoRepresentation)
     -> c_ulonglong;
     pub fn cusco_representation_describe(

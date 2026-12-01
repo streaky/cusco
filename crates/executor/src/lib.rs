@@ -213,6 +213,11 @@ impl RepresentationHandle {
     pub fn identity(&self) -> u64 {
         self.identity
     }
+
+    /// Whether dropping this handle releases the last native reference.
+    pub fn is_unique(&self) -> bool {
+        ffi::representation_is_unique(self.raw)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -241,9 +246,6 @@ pub struct ResidentKvStats {
     pub used_pages: u32,
     pub peak_pages: u32,
     pub shared_pages: u32,
-    pub cow_copies: u64,
-    /// Bytes copied between device pages, counting occupied K/V rows only.
-    pub cow_bytes: u64,
     pub mapped_decodes: u64,
     /// Physical bytes per page across both global and sliding-window K/V.
     pub bytes_per_page: u64,
@@ -260,8 +262,6 @@ impl From<sys::ResidentKvStats> for ResidentKvStats {
             used_pages: stats.used_pages,
             peak_pages: stats.peak_pages,
             shared_pages: stats.shared_pages,
-            cow_copies: stats.cow_copies,
-            cow_bytes: stats.cow_bytes,
             mapped_decodes: stats.mapped_decodes,
             bytes_per_page: stats.bytes_per_page,
             active_pages: stats.active_pages,
@@ -573,6 +573,17 @@ impl Executor {
         ffi::decode(self.raw, tokens)
     }
 
+    /// After a pool-full decode, finds how many leading candidates must be released
+    /// before `count` tokens fit. Leaves the active mapping and candidates untouched.
+    /// Supply distinct, inactive representations with uniquely held handles.
+    pub fn plan_resident_eviction<'a>(
+        &self,
+        count: usize,
+        candidates: impl IntoIterator<Item = &'a RepresentationHandle>,
+    ) -> Result<usize, Error> {
+        ffi::plan_resident_eviction(self.raw, count, candidates)
+    }
+
     /// Prefill the empty active mapping from a rendered prompt and its ordered RGB images.
     /// Returns the first-token logits and total prompt token count.
     pub fn prefill_images(
@@ -645,7 +656,7 @@ impl Executor {
         })
     }
 
-    /// Prepare an unpublished device-resident representation fork.
+    /// Prepare an unpublished representation fork at the source's current position.
     pub fn prepare_mapping_fork(
         &mut self,
         source: &RepresentationHandle,
@@ -762,7 +773,7 @@ pub fn logits_identical(a: &[f32], b: &[f32]) -> bool {
 
 /// The only module allowed to interpret native pointers and borrowed buffers.
 mod ffi {
-    use super::{Decode, Error, RgbImage, status};
+    use super::{Decode, Error, RepresentationHandle, RgbImage, status};
     use crate::sys;
     use std::{
         ffi::{CStr, CString},
@@ -954,6 +965,29 @@ mod ffi {
         Ok(unsafe { copy_decode(out) })
     }
 
+    pub(super) fn plan_resident_eviction<'a>(
+        raw: NonNull<sys::CuscoExecutor>,
+        count: usize,
+        candidates: impl IntoIterator<Item = &'a RepresentationHandle>,
+    ) -> Result<usize, Error> {
+        let pointers: Vec<_> = candidates
+            .into_iter()
+            .map(|handle| handle.raw.as_ptr().cast_const())
+            .collect();
+        let mut evict = 0;
+        // SAFETY: all candidate handles, their pointer array, and the output are live.
+        status(unsafe {
+            sys::cusco_executor_plan_resident_eviction(
+                raw.as_ptr(),
+                count,
+                pointers.as_ptr(),
+                pointers.len(),
+                &mut evict,
+            )
+        })?;
+        Ok(evict)
+    }
+
     pub(super) fn prefill_images(
         raw: NonNull<sys::CuscoExecutor>,
         projector: &CStr,
@@ -1074,6 +1108,11 @@ mod ffi {
 
     pub(super) fn release_representation(raw: NonNull<sys::CuscoRepresentation>) {
         unsafe { sys::cusco_representation_release(raw.as_ptr()) }
+    }
+
+    pub(super) fn representation_is_unique(raw: NonNull<sys::CuscoRepresentation>) -> bool {
+        // SAFETY: the caller holds a live handle; the reference count is atomic.
+        unsafe { sys::cusco_representation_is_unique(raw.as_ptr()) }
     }
 
     pub(super) fn representation_identity(raw: NonNull<sys::CuscoRepresentation>) -> u64 {
@@ -1427,14 +1466,19 @@ mod tests {
 
         let root = executor.active_representation().unwrap();
         let aborted = executor.prepare_mapping_fork(&root).unwrap();
-        drop(aborted);
-        assert_eq!(executor.mapping_metrics().resident_mappings, 1);
-
         let prepared = executor.prepare_mapping_fork(&root).unwrap();
+        let continuation = [7, 8];
+        let (mut executor, staged) = std::thread::scope(|scope| {
+            let decode = scope.spawn(move || {
+                let staged = executor.decode(&continuation).unwrap();
+                (executor, staged)
+            });
+            drop(aborted);
+            decode.join().unwrap()
+        });
+        assert_eq!(executor.mapping_metrics().resident_mappings, 1);
         let branch = executor.commit_mapping(prepared).unwrap();
         assert_eq!(executor.mapping_metrics().resident_mappings, 2);
-        let continuation = [7, 8];
-        let staged = executor.decode(&continuation).unwrap();
         let spilled = executor.export_mapping(&branch).unwrap();
         drop(branch);
         assert_eq!(executor.mapping_metrics().resident_mappings, 1);
@@ -1460,5 +1504,24 @@ mod tests {
         executor.activate_mapping(&root).unwrap();
         drop(restored);
         assert_eq!(executor.mapping_metrics().resident_mappings, 1);
+    }
+
+    #[test]
+    fn native_commit_rejects_prepared_forks_from_another_executor() {
+        let mut owner = Executor::open("mock://deterministic", 32, 0).unwrap();
+        let other = Executor::open("mock://deterministic", 32, 0).unwrap();
+        owner.decode(&[42]).unwrap();
+        let root = owner.active_representation().unwrap();
+        let mut prepared = owner.prepare_mapping_fork(&root).unwrap();
+        let raw = prepared.raw.take().unwrap();
+        let mut output = std::ptr::null_mut();
+        // SAFETY: both executors are live, and commit consumes this unique handle.
+        let result = unsafe {
+            sys::cusco_executor_commit_mapping(other.raw.as_ptr(), raw.as_ptr(), &mut output)
+        };
+        assert_eq!(result, sys::INVALID);
+        assert!(output.is_null());
+        assert_eq!(owner.mapping_metrics().resident_mappings, 1);
+        assert_eq!(other.mapping_metrics().resident_mappings, 1);
     }
 }

@@ -171,15 +171,17 @@ struct cusco_representation {
 struct cusco_prepared_mapping {
     cusco_executor * owner;
     uint32_t mapping;
-    std::atomic_bool abandoned;
+    size_t position;
+    std::atomic_bool * resident_abandoned;
     std::vector<uint8_t> state;
+    std::vector<int32_t> mock_state;
 };
 
 constexpr uint32_t resident_page_rows = 64;
 
 struct resident_kv {
     resident_kv(uint32_t pages, uint64_t bytes_per_page)
-        : references(pages), stats{resident_page_rows, pages, 0, 0, 0, 0, 0, 0, bytes_per_page, 0} {
+        : references(pages), stats{resident_page_rows, pages, 0, 0, 0, 0, bytes_per_page, 0} {
         free_pages.reserve(pages);
         for (uint32_t page = pages; page != 0; --page) {
             free_pages.push_back(page - 1);
@@ -249,7 +251,9 @@ struct cusco_executor {
     std::unordered_map<uint32_t, size_t> positions;
     std::unordered_set<uint32_t> published_mappings;
     std::unordered_map<uint32_t, cusco_representation *> representations;
-    std::unordered_map<uint32_t, std::unique_ptr<cusco_prepared_mapping>> prepared_mappings;
+    // Node addresses stay stable as the map grows. Only the executor erases
+    // nodes; a dropped handle publishes abandonment through its node's flag.
+    std::unordered_map<uint32_t, std::atomic_bool> resident_forks;
     uint32_t active_mapping;
     uint32_t next_mapping;
     // Logical mappings lease native sequence zero only while active.
@@ -507,6 +511,61 @@ static cusco_status create_slot(
     return CUSCO_OK;
 }
 
+static constexpr bool resident_candidate(
+    bool enabled, bool require_snapshots, uint32_t n_ctx, int32_t gpu_layers) {
+    return enabled && !require_snapshots && gpu_layers != 0
+        && n_ctx != 0 && n_ctx % 256 == 0 && n_ctx <= std::numeric_limits<llama_pos>::max();
+}
+
+enum class resident_placement { snapshots, resident, resident_with_output };
+
+static constexpr bool needs_block_count(int32_t gpu_layers) {
+    return gpu_layers > 0 && gpu_layers < std::numeric_limits<int32_t>::max();
+}
+
+static constexpr resident_placement choose_resident_placement(
+    bool has_paging_device, int32_t gpu_layers, uint32_t blocks) {
+    if (!has_paging_device) {
+        return resident_placement::snapshots;
+    }
+    if (needs_block_count(gpu_layers)) {
+        const auto requested = static_cast<uint32_t>(gpu_layers);
+        if (requested < blocks) {
+            return resident_placement::snapshots;
+        }
+        if (requested == blocks) {
+            // llama.cpp counts the output as an additional offloaded layer.
+            return resident_placement::resident_with_output;
+        }
+    }
+    return resident_placement::resident;
+}
+
+static constexpr bool retry_snapshot(cusco_status resident_status, bool resident_forced) {
+    return resident_status == CUSCO_INCOMPATIBLE && !resident_forced;
+}
+
+// Check the production selection rules in every native build without a GPU,
+// model file, or changing the process environment.
+static_assert(resident_candidate(true, false, 256, 24));
+static_assert(!resident_candidate(false, false, 256, 24));
+static_assert(!resident_candidate(true, true, 256, 24));
+static_assert(!resident_candidate(true, false, 256, 0));
+static_assert(!resident_candidate(true, false, 0, 24));
+static_assert(!resident_candidate(true, false, 257, 24));
+static_assert(!resident_candidate(true, false, uint32_t{1} << 31, 24));
+static_assert(choose_resident_placement(false, 24, 24) == resident_placement::snapshots);
+static_assert(choose_resident_placement(true, 23, 24) == resident_placement::snapshots);
+static_assert(choose_resident_placement(true, 24, 24) == resident_placement::resident_with_output);
+static_assert(choose_resident_placement(true, 25, 24) == resident_placement::resident);
+static_assert(choose_resident_placement(true, -1, 0) == resident_placement::resident);
+static_assert(choose_resident_placement(true, std::numeric_limits<int32_t>::max(), 0)
+    == resident_placement::resident);
+static_assert(retry_snapshot(CUSCO_INCOMPATIBLE, false));
+static_assert(!retry_snapshot(CUSCO_INCOMPATIBLE, true));
+static_assert(!retry_snapshot(CUSCO_BACKEND, false));
+static_assert(!retry_snapshot(CUSCO_OK, false));
+
 #if defined(CUSCO_RESIDENT_KV_BRANCHES) && CUSCO_RESIDENT_KV_BRANCHES
 static ggml_backend_dev_t paging_device(ggml_backend_dev_t selected) {
     if (!selected) {
@@ -573,29 +632,24 @@ static cusco_status open_executor(
             devices[0] = selected;
         }
     }
-    bool try_resident = !resident_flag || resident_forced;
-    try_resident = try_resident && !require_snapshots && gpu_layers != 0
-        && n_ctx != 0 && n_ctx % 256 == 0 && n_ctx <= std::numeric_limits<llama_pos>::max();
-    bool add_output_layer = false;
+    auto placement = resident_placement::snapshots;
 #if defined(CUSCO_RESIDENT_KV_BRANCHES) && CUSCO_RESIDENT_KV_BRANCHES
-    const auto resident_device = try_resident ? paging_device(devices[0]) : nullptr;
-    try_resident = resident_device != nullptr;
-    if (try_resident && gpu_layers > 0 && gpu_layers < std::numeric_limits<int32_t>::max()) {
-        // A full budget counts transformer blocks, while llama.cpp also
-        // counts its output. Never increase a partial offload budget.
-        const auto blocks = gguf_block_count(path);
+    const auto resident_device = resident_candidate(!resident_flag || resident_forced,
+        require_snapshots, n_ctx, gpu_layers) ? paging_device(devices[0]) : nullptr;
+    uint32_t blocks = 0;
+    if (resident_device && needs_block_count(gpu_layers)) {
+        blocks = gguf_block_count(path);
         if (blocks == 0) {
             return CUSCO_BACKEND;
         }
-        try_resident = static_cast<uint32_t>(gpu_layers) >= blocks;
-        add_output_layer = try_resident && static_cast<uint32_t>(gpu_layers) == blocks;
     }
-    if (resident_forced && try_resident) {
+    placement = choose_resident_placement(resident_device != nullptr, gpu_layers, blocks);
+    if (resident_forced && placement != resident_placement::snapshots) {
         devices[0] = resident_device;
     }
-#else
-    try_resident = false;
 #endif
+    const bool try_resident = placement != resident_placement::snapshots;
+    const bool add_output_layer = placement == resident_placement::resident_with_output;
     if (resident_forced && !try_resident) {
         return CUSCO_INCOMPATIBLE;
     }
@@ -625,7 +679,7 @@ static cusco_status open_executor(
         const auto status = compatible_model
             ? create_slot(shared, identity, n_ctx, placed_layers, true, out)
             : CUSCO_INCOMPATIBLE;
-        if (status != CUSCO_INCOMPATIBLE || resident_forced) {
+        if (!retry_snapshot(status, resident_forced)) {
             return status;
         }
         if (add_output_layer) {
@@ -1072,24 +1126,54 @@ static cusco_status read_decode_result(cusco_executor * executor, cusco_decode_r
 }
 
 #if defined(CUSCO_RESIDENT_KV_BRANCHES) && CUSCO_RESIDENT_KV_BRANCHES
-static size_t resident_page_count(size_t rows) {
-    return (rows + resident_page_rows - 1) / resident_page_rows;
+static constexpr size_t resident_page_count(size_t rows) {
+    return rows / resident_page_rows + (rows % resident_page_rows != 0);
 }
 
-static size_t resident_append_room(
-    const resident_kv & pool, const std::vector<cusco_page_segment> & path, size_t position) {
+static constexpr size_t resident_append_room(
+    const size_t * references, const cusco_page_segment * tail, size_t position) {
     // A shared tail is sealed while another path references it. Interior
     // segments stay sealed by the logical start of their successor.
-    if (path.empty() || pool.references[path.back().page] != 1) return 0;
-    return resident_page_rows - (position - path.back().start);
+    if (!tail || references[tail->page] != 1) return 0;
+    return resident_page_rows - (position - tail->start);
 }
+
+static constexpr size_t resident_pages_needed(
+    const size_t * references, const cusco_page_segment * tail, size_t position, size_t count) {
+    return resident_page_count(count - std::min(count, resident_append_room(references, tail, position)));
+}
+
+static constexpr size_t resident_release_pages(
+    size_t * references, const cusco_page_segment * path, size_t size) {
+    size_t freed = 0;
+    for (size_t i = 0; i < size; ++i) {
+        freed += --references[path[i].page] == 0;
+    }
+    return freed;
+}
+
+static_assert([] {
+    const cusco_page_segment tail{0, 64};
+    const cusco_page_segment idle[] = {{0, 64}, {1, 80}};
+    size_t refs[] = {3, 2}; // active tail; an idle path and its ancestor share both pages
+    size_t free = 0;
+    if (resident_pages_needed(refs, &tail, 80, 48) != 1) return false;
+    free += resident_release_pages(refs, idle, 2);
+    if (free != 0 || resident_pages_needed(refs, &tail, 80, 48) != 1) return false;
+    free += resident_release_pages(refs, idle, 2);
+    // Now the active tail is exclusive and the other page is free.
+    return free == 1 && resident_pages_needed(refs, &tail, 80, 48) == 0
+        && resident_pages_needed(refs, &tail, 80, 112) == free
+        && resident_pages_needed(refs, &tail, 80, 113) > free;
+}());
 
 static cusco_status decode_resident_batch(
     cusco_executor * executor, std::vector<cusco_page_segment> & path, size_t position,
     llama_batch batch) {
     auto & pool = *executor->resident;
     const size_t end = position + batch.n_tokens;
-    const size_t first_new = position + resident_append_room(pool, path, position);
+    const auto * tail = path.empty() ? nullptr : &path.back();
+    const size_t first_new = position + resident_append_room(pool.references.data(), tail, position);
     // The request preflight reserves path capacity before any append. On
     // failure, only rows outside the committed prefix may have been written;
     // the next bind rebuilds visibility from that prefix.
@@ -1122,6 +1206,51 @@ static cusco_status decode_resident_batch(
     return CUSCO_OK;
 }
 #endif
+
+cusco_status cusco_executor_plan_resident_eviction(
+    const cusco_executor * executor, size_t count,
+    const cusco_representation * const * candidates, size_t candidate_count, size_t * evict) try {
+    if (!executor || !evict || count == 0 || (candidate_count != 0 && !candidates)) {
+        return CUSCO_INVALID;
+    }
+#if defined(CUSCO_RESIDENT_KV_BRANCHES) && CUSCO_RESIDENT_KV_BRANCHES
+    if (const auto * pool = executor->resident.get()) {
+        const auto & active = pool->paths.at(executor->active_mapping);
+        const auto position = executor->positions.at(executor->active_mapping);
+        const size_t capacity = llama_n_ctx_seq(executor->ctx);
+        if (position > capacity || count > capacity - position) return CUSCO_CONTEXT_LIMIT;
+        const auto * tail = active.empty() ? nullptr : &active.back();
+        size_t free = pool->free_pages.size();
+        if (resident_pages_needed(pool->references.data(), tail, position, count) <= free) {
+            *evict = 0;
+            return CUSCO_OK;
+        }
+        if (candidate_count == 0) return CUSCO_RESIDENT_POOL_FULL;
+        auto references = pool->references;
+        std::unordered_set<uint32_t> removed;
+        for (size_t i = 0; i < candidate_count; ++i) {
+            const auto * candidate = candidates[i];
+            if (!candidate || candidate->owner != executor) return CUSCO_INVALID;
+            const auto mapping = candidate->mapping;
+            if (mapping == executor->active_mapping
+                || !cusco_representation_is_unique(candidate)
+                || !removed.insert(mapping).second) return CUSCO_INVALID;
+            const auto & path = pool->paths.at(mapping);
+            free += resident_release_pages(references.data(), path.data(), path.size());
+            if (resident_pages_needed(references.data(), tail, position, count) <= free) {
+                *evict = i + 1;
+                return CUSCO_OK;
+            }
+        }
+        return CUSCO_RESIDENT_POOL_FULL;
+    }
+#endif
+    return CUSCO_INCOMPATIBLE;
+} catch (const std::bad_alloc &) {
+    return CUSCO_NOMEM;
+} catch (...) {
+    return CUSCO_BACKEND;
+}
 
 cusco_status cusco_executor_decode(
     cusco_executor * executor,
@@ -1163,8 +1292,8 @@ cusco_status cusco_executor_decode(
     if (auto * pool = executor->resident.get()) {
         reclaim_unreferenced_representations(executor);
         resident_path = &pool->paths.at(executor->active_mapping);
-        const size_t tail_rows = std::min(count, resident_append_room(*pool, *resident_path, position));
-        const size_t new_pages = resident_page_count(count - tail_rows);
+        const auto * tail = resident_path->empty() ? nullptr : &resident_path->back();
+        const size_t new_pages = resident_pages_needed(pool->references.data(), tail, position, count);
         if (new_pages > pool->free_pages.size()) return CUSCO_RESIDENT_POOL_FULL;
         resident_path->reserve(resident_path->size() + new_pages);
     }
@@ -1597,11 +1726,11 @@ static void reclaim_representation(
 static void reclaim_unreferenced_representations(cusco_executor * executor) {
     if (!executor->mappings_dirty.load(std::memory_order_relaxed)) return;
     if (!executor->mappings_dirty.exchange(false, std::memory_order_acq_rel)) return;
-    for (auto it = executor->prepared_mappings.begin(); it != executor->prepared_mappings.end();) {
+    for (auto it = executor->resident_forks.begin(); it != executor->resident_forks.end();) {
         const auto current = it++;
-        if (current->second->abandoned.load(std::memory_order_acquire)) {
-            erase_mapping_storage(executor, current->first);
-            executor->prepared_mappings.erase(current);
+        if (current->second.load(std::memory_order_acquire)) {
+            executor->resident->erase(current->first);
+            executor->resident_forks.erase(current);
         }
     }
     for (auto it = executor->representations.begin(); it != executor->representations.end();) {
@@ -1656,6 +1785,10 @@ void cusco_representation_release(cusco_representation * representation) {
     }
 }
 
+bool cusco_representation_is_unique(const cusco_representation * representation) {
+    return representation && representation->references.load(std::memory_order_acquire) == 1;
+}
+
 uint64_t cusco_representation_identity(const cusco_representation * representation) {
     return representation ? representation->identity : 0;
 }
@@ -1698,16 +1831,22 @@ cusco_status cusco_executor_prepare_mapping_fork(
     const uint32_t source_mapping = source->mapping;
     if (executor->next_mapping == 0) return CUSCO_BACKEND;
     const uint32_t mapping = executor->next_mapping++;
-    auto prepared = std::unique_ptr<
-        cusco_prepared_mapping, decltype(&rollback_mapping)>(
-        new cusco_prepared_mapping{executor, mapping, false, {}}, rollback_mapping);
+    auto prepared = std::unique_ptr<cusco_prepared_mapping>(new cusco_prepared_mapping{
+        executor, mapping, executor->positions.at(source_mapping), nullptr, {}, {}});
     if (auto * pool = executor->resident.get()) {
-        const auto & path = pool->paths.emplace(mapping, pool->paths.at(source_mapping)).first->second;
-        for (const auto & segment : path) pool->retain(segment.page);
+        auto pending = executor->resident_forks.try_emplace(mapping, false).first;
+        try {
+            const auto & path = pool->paths.emplace(mapping, pool->paths.at(source_mapping)).first->second;
+            for (const auto & segment : path) pool->retain(segment.page);
+        } catch (...) {
+            executor->resident_forks.erase(pending);
+            throw;
+        }
+        prepared->resident_abandoned = &pending->second;
     } else if (is_mock(executor)) {
         const auto & state = source_mapping == executor->active_mapping
             ? executor->mock_state : executor->mock_mappings.at(source_mapping);
-        executor->mock_mappings.emplace(mapping, state);
+        prepared->mock_state = state;
         executor->mapping_fork_bytes_copied += state.size() * sizeof(int32_t);
     } else {
         if (source_mapping == executor->active_mapping) {
@@ -1719,11 +1858,7 @@ cusco_status cusco_executor_prepare_mapping_fork(
         }
         executor->mapping_fork_bytes_copied += prepared->state.size();
     }
-    executor->block_table.emplace(mapping, 0);
-    executor->positions.emplace(mapping, executor->positions.at(source_mapping));
-    auto & pending = executor->prepared_mappings.try_emplace(mapping).first->second;
-    pending.reset(prepared.release());
-    *out = pending.get();
+    *out = prepared.release();
     return CUSCO_OK;
 } catch (const std::bad_alloc &) {
     return CUSCO_NOMEM;
@@ -1732,11 +1867,12 @@ cusco_status cusco_executor_prepare_mapping_fork(
 }
 
 void cusco_prepared_mapping_free(cusco_prepared_mapping * prepared) {
-    // The owner may be executing on another thread. Only it can release pages
-    // or remove a mapping; publish the abandoned flag for its next sweep.
-    if (!prepared) return;
+    std::unique_ptr<cusco_prepared_mapping> owned(prepared);
+    if (!prepared || !prepared->resident_abandoned) return;
+    // Publishing this flag permits the executor to erase its node immediately.
+    // Do not access the node again, and leave all pool mutation to the executor.
     auto * owner = prepared->owner;
-    prepared->abandoned.store(true, std::memory_order_release);
+    prepared->resident_abandoned->store(true, std::memory_order_release);
     owner->mappings_dirty.exchange(true, std::memory_order_acq_rel);
 }
 
@@ -1744,19 +1880,20 @@ cusco_status cusco_executor_commit_mapping(
     cusco_executor * executor,
     cusco_prepared_mapping * prepared_raw,
     cusco_representation ** out) try {
-    if (!executor || !prepared_raw || !out || prepared_raw->owner != executor) {
-        cusco_prepared_mapping_free(prepared_raw);
-        return CUSCO_INVALID;
-    }
+    std::unique_ptr<cusco_prepared_mapping, decltype(&cusco_prepared_mapping_free)>
+        owned(prepared_raw, cusco_prepared_mapping_free);
+    if (!executor || !owned || !out || owned->owner != executor) return CUSCO_INVALID;
     *out = nullptr;
-    const uint32_t mapping = prepared_raw->mapping;
-    auto pending = executor->prepared_mappings.find(mapping);
-    if (pending == executor->prepared_mappings.end() || pending->second.get() != prepared_raw) {
-        return CUSCO_INVALID;
+    const uint32_t mapping = owned->mapping;
+    if (owned->resident_abandoned) {
+        owned->resident_abandoned = nullptr;
+        executor->resident_forks.erase(mapping);
     }
     std::unique_ptr<cusco_prepared_mapping, decltype(&rollback_mapping)>
-        prepared(pending->second.release(), rollback_mapping);
-    executor->prepared_mappings.erase(pending);
+        prepared(owned.release(), rollback_mapping);
+    executor->block_table.emplace(mapping, 0);
+    executor->positions.emplace(mapping, prepared->position);
+    if (is_mock(executor)) executor->mock_mappings.emplace(mapping, std::move(prepared->mock_state));
     const uint64_t identity = ++executor->mapping_epoch;
     auto representation = std::unique_ptr<cusco_representation>(
         new cusco_representation{executor, prepared->mapping, identity, 1,

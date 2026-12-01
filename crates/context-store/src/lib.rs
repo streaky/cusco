@@ -945,6 +945,31 @@ mod tests {
     }
 
     #[test]
+    fn acquired_prefix_stays_pinned_until_the_context_closes() {
+        let mut store = ContextStore::default();
+        let tokens = PersistentTokenSequence::default().append(&[1, 2, 3]);
+        let source = store.create(tokens.clone(), ModelEpoch(1), AdapterEpoch(1));
+        let prefix = publish(&mut store, source, 2, None);
+        store.remove_context(source).unwrap();
+        let consumer = store.create(tokens, ModelEpoch(1), AdapterEpoch(1));
+
+        for _ in 0..2 {
+            let acquired = store
+                .acquire_longest_valid_prefix(consumer)
+                .unwrap()
+                .unwrap();
+            assert_eq!(acquired.id, prefix.id);
+            assert_eq!(store.references(prefix.id).unwrap().contexts, 1);
+        }
+
+        store.release_mapping(prefix.id).unwrap();
+        assert_eq!(store.references(prefix.id).unwrap().catalog, 0);
+        assert!(store.mapping(prefix.id).is_some());
+        store.remove_context(consumer).unwrap();
+        assert!(store.mapping(prefix.id).is_none());
+    }
+
+    #[test]
     fn reference_accounting_reclaims_dependency_chains() {
         let mut store = ContextStore::default();
         let context = store.create(
