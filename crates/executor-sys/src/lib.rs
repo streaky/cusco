@@ -60,6 +60,21 @@ pub struct OperatingPoint {
     pub competent: c_uint,
 }
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferBytes {
+    pub model: u64,
+    pub context: u64,
+    pub compute: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutionBuffers {
+    pub gpu: BufferBytes,
+    pub non_gpu: BufferBytes,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SamplerConfig {
     pub temperature: f32,
@@ -139,6 +154,7 @@ unsafe extern "C" {
     pub fn cusco_executor_capabilities(executor: *const CuscoExecutor) -> Capabilities;
     pub fn cusco_executor_operating_point(executor: *const CuscoExecutor) -> OperatingPoint;
     pub fn cusco_executor_slot_operating_point(executor: *const CuscoExecutor) -> OperatingPoint;
+    pub fn cusco_executor_execution_buffers(executor: *const CuscoExecutor) -> ExecutionBuffers;
     pub fn cusco_executor_free_accelerator_bytes() -> u64;
     pub fn cusco_executor_visit_accelerator_memory(
         visit: AcceleratorMemoryVisitor,
@@ -213,6 +229,7 @@ unsafe extern "C" {
         out: *mut DecodeResult,
         prompt_tokens: *mut usize,
         image_tokens: *mut usize,
+        prefer_gpu: bool,
     ) -> c_int;
     pub fn cusco_executor_capture(
         executor: *mut CuscoExecutor,

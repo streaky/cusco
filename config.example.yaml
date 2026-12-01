@@ -19,6 +19,11 @@ unsafe_public_unauthenticated: false
 # environment does not provide an override.
 bearer_token: null
 
+# Allow these exact TCP peer IPs to use X-Cusco-Slot on Chat Completions and
+# Responses. Empty disables the override. Forwarded headers are not trusted.
+# Only list direct, trusted callers (not a shared reverse proxy).
+slot_override_peers: []
+
 # HTTP diagnostic logging: off, safe, or full. "safe" records privacy-preserving
 # transport metadata. "full" may expose headers, query values, credentials, and
 # request or response bodies, so enable it only in a controlled environment.
@@ -77,13 +82,15 @@ execution:
   device_capacity: 30 GiB
   # Maximum model and context bytes admitted to system memory.
   host_capacity: 32 GiB
-  # Maximum bytes admitted to the persistent storage tier.
+  # Disk budget for checkpoint spill only. GGUF files do not count toward it.
   storage_capacity: 64 GiB
-  # Storage capacity reserved for contexts so model artifacts cannot consume the
-  # entire storage budget and prevent context spill or continuation.
+  # Estimated context reserve per slot at the base context window. Multi-slot
+  # admission also reserves this much spill capacity per slot. A reservation
+  # is not an allocation or a disk write.
   context_reserve: 4 GiB
-  # Independent inference slots per resident model placement. Slots share
-  # weights, but each has a full context window and consumes its own KV memory.
+  # Maximum independent inference slots per resident model placement. Cusco
+  # can admit fewer when budgets are tight. Slots share weights, but each
+  # admitted slot retains its full context window.
   slots: 1
   # Native context window per slot. This is the hard token ceiling before
   # request-tied compaction; larger values consume more KV memory per slot.
@@ -96,9 +103,11 @@ execution:
   # effectively request full offload, while deeper models may still be partial.
   # Must be nonnegative when gpu_groups or gpu_overrides are configured.
   gpu_layers: 99
-  # Require the executor's current "competent" operating point, which presently
-  # means requesting every model layer on the GPU. Leave this false to permit
-  # supported CPU-only and hybrid CPU/GPU execution; capacity limits still apply.
+  # Require a full transformer-block offload budget, GPU model and compute
+  # buffers, and GPU-only KV on each slot. Host-mapped weights and host work
+  # buffers are allowed and charged to RAM. This setting does not govern
+  # image projection; a CPU projector is valid even for a GPU text model.
+  # Leave false for supported hybrid or CPU execution; disk is not a substitute.
   require_competent: false
 
 # Optional per-GPU placement. Leave both sections empty for the backend's
@@ -224,6 +233,9 @@ vision:
   # (for example [BF16, F16]). Omitted, empty, or unmatched lists defer to
   # the Hub manifest's verified pairing; this is not an allowlist.
   projector_preference: []
+  # Exact canonical model IDs for which to prefer GPU image projection.
+  # Other models use CPU projection. This is a hint, not a GPU requirement.
+  projector_gpu_models: []
   # Maximum images admitted by one request.
   max_images: 8
   # Maximum combined size of encoded image payloads in one request.

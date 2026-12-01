@@ -17,11 +17,36 @@ fn snapshot_executor(model: &str, window: u32) -> Executor {
 #[test]
 #[ignore = "requires the pinned external Gemma 4 GGUF and matching projector"]
 fn vision_prefill_keeps_mapping_positions_and_rejects_stale_projectors() {
+    vision_prefill_lifecycle(None);
+}
+
+#[test]
+#[ignore = "requires a visible GPU and the pinned external Gemma 4 GGUF and matching projector"]
+fn vision_prefill_gpu_hint_keeps_mapping_positions() {
+    let devices = accelerator_memory();
+    let [device] = devices.as_slice() else {
+        panic!("make exactly one GPU visible to exercise mtmd GPU selection");
+    };
+    vision_prefill_lifecycle(Some(&device.device_id));
+}
+
+fn vision_prefill_lifecycle(projector_device: Option<&str>) {
     let model = std::env::var("CUSCO_TEST_MODEL").expect("CUSCO_TEST_MODEL must name Gemma 4");
     let projector = std::env::var_os("CUSCO_TEST_PROJECTOR")
         .expect("CUSCO_TEST_PROJECTOR must name its projector");
     let projector = Path::new(&projector);
-    let mut executor = snapshot_executor(&model, 1024);
+    let prefer_gpu = projector_device.is_some();
+    let mut executor = match projector_device {
+        Some(device) => Executor::open_with_requirements(
+            &model,
+            1024,
+            0, // Exercise GPU projection independently of the text model.
+            Some(device),
+            cusco_executor::SlotRequirements::Snapshots,
+        )
+        .unwrap(),
+        None => snapshot_executor(&model, 1024),
+    };
     let root = executor.active_representation().unwrap();
     let prepared = executor.prepare_mapping_fork(&root).unwrap();
     let vision = executor.commit_mapping(prepared).unwrap();
@@ -44,7 +69,7 @@ fn vision_prefill_keeps_mapping_positions_and_rejects_stale_projectors() {
     );
     assert_eq!(executor.context_slots().unwrap().used, 0);
     let (first, total, media) = executor
-        .prefill_images_with_limit(projector, prompt, &images, 4, 1024)
+        .prefill_images_with_limit(projector, prompt, &images, 4, 1024, prefer_gpu)
         .unwrap();
     assert!(total > media && media > 0);
     let position = executor
@@ -67,15 +92,23 @@ fn vision_prefill_keeps_mapping_positions_and_rejects_stale_projectors() {
     assert_eq!(executor.context_slots().unwrap().used, 0);
     assert_eq!(
         executor
-            .prefill_images_with_limit(projector, prompt, &images, 4, total + 3)
+            .prefill_images_with_limit(projector, prompt, &images, 4, total + 3, prefer_gpu)
             .unwrap_err(),
         Error::ContextLimit
     );
     assert_eq!(executor.context_slots().unwrap().used, 0);
-    let (reordered, reordered_total) = executor
-        .prefill_images(projector, prompt, &[images[1], images[0]], 4)
+    let (reordered, reordered_total, reordered_media) = executor
+        .prefill_images_with_limit(
+            projector,
+            prompt,
+            &[images[1], images[0]],
+            4,
+            1024,
+            prefer_gpu,
+        )
         .unwrap();
     assert_eq!(reordered_total, total);
+    assert_eq!(reordered_media, media);
     assert!(!logits_identical(&reordered.logits, &first.logits));
 
     executor.activate_mapping(&resumed).unwrap();

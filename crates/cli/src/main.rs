@@ -558,6 +558,7 @@ fn run_scheduler_proof_case(
             model,
             prompt,
             images: Vec::new(),
+            projector_use_gpu: false,
             max_tokens: case.max_tokens,
             prior_tokens: Vec::new(),
             sampling: Default::default(),

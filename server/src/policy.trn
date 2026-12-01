@@ -3,7 +3,8 @@ namespace cusco/service
 from /core/collections import list
 from /core/documents import document-value, make-document-string
 from /core/documents/json import parse-json, stringify-json, default-json-options
-from /core/errors import throwable, coercion-error, integer-conversion-overflow
+from /core/encodings import utf8
+from /core/errors import throwable, coercion-error, integer-conversion-overflow, decode-error
 from /core/process import environment
 from /deps/cusco-server import DaemonConfig
 from /streaky/http-server import request-body-limit, request-body-timeout
@@ -67,8 +68,36 @@ public class service-policy
             throw service-error; 'unauthorized', 'unauthorized'
         return 'anonymous-admin'
 
+    function generation-slot document-value throws throwable; request ref incoming-request, settings shared ref DaemonConfig, protocol string
+        context = request.context;
+        raw = context.header-bytes; 'x-cusco-slot'
+        if raw.length == 0
+            return wire-none;
+        if raw.length != 1
+            throw invalid-request-error; 'X-Cusco-Slot must appear exactly once'
+        slot uint32|none = none
+        try
+            supplied = (raw[0]).decode; utf8
+            slot = parse-slot-header; supplied
+        catch decode-error
+            throw invalid-request-error; 'X-Cusco-Slot must be a zero-based decimal integer'
+        if slot == none
+            throw invalid-request-error; 'X-Cusco-Slot must be a zero-based decimal integer'
+        if protocol == 'completion'
+            throw invalid-request-error; 'X-Cusco-Slot is only supported for Chat Completions and Responses'
+        peer = context.peer-ip;
+        if peer != none
+            if settings.allows_slot_override; peer
+                return (wire-integer; ('' + slot)).value
+        throw service-error; 'forbidden', 'X-Cusco-Slot is not permitted for this peer'
+
     function anonymous bool;
         return this.token == none
+
+# Rust's u32 parser accepts a leading plus; the wire grammar is digits only.
+function parse-slot-header uint32|none; value ref string
+    return rust
+        if value.bytes().all(|byte| byte.is_ascii_digit()) { value.parse::<u32>().ok() } else { None }
 
 function json-response wire-response; body string, status int = 200
     return instance wire-response; status, 'application/json', body

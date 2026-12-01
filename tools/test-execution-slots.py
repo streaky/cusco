@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.request
 
-from openai import OpenAI
+from openai import BadRequestError, OpenAI
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = 'hf://unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-Q3_K_M.gguf'
@@ -21,11 +21,12 @@ TOKEN = 'isolated-slot-proof'
 
 
 @contextlib.contextmanager
-def service(slots, *, pressure=False, log_path=None):
+def service(slots, *, pressure=False, snapshot_handoff=False, constrained_storage=False, log_path=None):
     with tempfile.TemporaryDirectory() as directory:
         data = Path(directory)
         (data / 'models').symlink_to(os.getenv('CUSCO_TEST_MODEL_DIR', ROOT / 'test-models'))
-        if pressure:
+        local_model = pressure or snapshot_handoff
+        if local_model:
             gguf = Path(os.environ['CUSCO_TEST_MODEL']).resolve(strict=True)
             (data / 'user-models').symlink_to(gguf.parent)
             (data / 'user.yaml').write_text(json.dumps({'models': [{'name': 'local-gemma', 'path': gguf.name}]}))
@@ -36,23 +37,31 @@ def service(slots, *, pressure=False, log_path=None):
             port = listener.getsockname()[1]
         url = f'http://127.0.0.1:{port}'
         config = (ROOT / 'config/test.yaml').read_text().replace('127.0.0.1:18080', f'127.0.0.1:{port}')
-        if pressure:
+        if local_model:
             config = config.replace('context_tokens: 4096', 'context_tokens: 1024').replace(
                 'diagnostics_enabled: false', 'diagnostics_enabled: true')
+        if constrained_storage:
+            config = config.replace('storage_capacity: 64 GiB', 'storage_capacity: 10 GiB').replace(
+                'context_reserve: 1 GiB', 'context_reserve: 4 GiB')
+        if snapshot_handoff:
+            config += '\nslot_override_peers: ["127.0.0.1"]\n'
         config += f'''\ngpu_groups:
   cards: {{match: {{name: '*'}}}}
 gpu_overrides:
   - group: cards
     device_capacity: 28000 MiB
     model_overrides:
-      - match: '{'local-gemma' if pressure else 'hf://*gemma-4-E2B-*-Q3_K_M.*'}'
-        execution: {{slots: {slots}, publication_interval_tokens: {64 if pressure else 4096}}}
+      - match: '{'local-gemma' if local_model else 'hf://*gemma-4-E2B-*-Q3_K_M.*'}'
+        execution: {{slots: {slots}, publication_interval_tokens: {64 if local_model else 4096}}}
 '''
         cfg = data / 'config.yaml'
         cfg.write_text(config)
         with (log_path.open('w+b') if log_path else tempfile.TemporaryFile()) as log:
+            env = {**os.environ, 'CUSCO_BEARER_TOKEN': TOKEN}
+            if snapshot_handoff:
+                env['CUSCO_RESIDENT_KV_BRANCHES'] = '0'
             process = subprocess.Popen([os.environ['CUSCO_SERVICE_BIN'], '--config', str(cfg)], stdout=log, stderr=log,
-                                       env={**os.environ, 'CUSCO_BEARER_TOKEN': TOKEN})
+                                       env=env)
             def request(path, payload=None):
                 req = urllib.request.Request(url + path, data=json.dumps(payload).encode() if payload else None,
                                              headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
@@ -66,7 +75,7 @@ gpu_overrides:
                         request('/health'); break
                     except OSError:
                         time.sleep(.1)
-                if not pressure:
+                if not local_model:
                     request('/cusco/v1/api/pull', {'model': MODEL, 'stream': False})
                 with OpenAI(base_url=url + '/openai/v1', api_key=TOKEN, max_retries=0, timeout=120) as client:
                     yield client, request
@@ -167,6 +176,62 @@ def resident_pressure():
                     assert any(row['cached'] < before for row, before in zip(metrics, warm)), 'no observed eviction'
 
 
+def snapshot_handoff():
+    with tempfile.TemporaryDirectory() as directory:
+        log = Path(directory) / 'server.log'
+        with service(2, snapshot_handoff=True, log_path=log) as (client, _):
+            trunk = ' note' * 160
+            for slot, word, expect_hit in [(1, 'Mars', False), (0, 'Venus', True), (0, 'Venus', True)]:
+                offset = log.stat().st_size
+                completion = client.chat.completions.create(
+                    model='local-gemma', temperature=0, max_completion_tokens=8,
+                    messages=[{'role': 'user', 'content': trunk + f'\nName one fact about {word}.'}],
+                    extra_headers={'X-Cusco-Slot': str(slot)},
+                )
+                cached = completion.usage.prompt_tokens_details.cached_tokens
+                assert cached >= 128 if expect_hit else cached == 0, (slot, cached)
+                with log.open('rb') as stream_log:
+                    stream_log.seek(offset)
+                    actual = {json.loads(line)['slot'] for line in stream_log
+                              if line.startswith(b'{"type":"scheduler_decision"')}
+                assert actual == {slot}, (slot, actual)
+                print(f'requested slot {slot}, observed {actual}, cached {cached}/{completion.usage.prompt_tokens}')
+            # Range is resolved by the real model scheduler, not the HTTP adapter.
+            for create, body in [
+                (client.responses.create, {'input': 'hello', 'max_output_tokens': 1}),
+                (client.chat.completions.create, {
+                    'messages': [{'role': 'user', 'content': 'hello'}], 'max_completion_tokens': 1}),
+            ]:
+                try:
+                    create(model='local-gemma', extra_headers={'X-Cusco-Slot': '2'}, **body)
+                except BadRequestError as error:
+                    assert 'slot 2 is out of range' in str(error), error
+                else:
+                    raise AssertionError('scheduler accepted an unavailable slot')
+
+
+def capacity_fallback():
+    with tempfile.TemporaryDirectory() as directory:
+        log = Path(directory) / 'server.log'
+        with service(3, snapshot_handoff=True, constrained_storage=True, log_path=log) as (client, request):
+            body = {'model': 'local-gemma', 'messages': [{'role': 'user', 'content': 'Hello'}],
+                    'max_completion_tokens': 2}
+            result = client.chat.completions.create(**body, extra_headers={'X-Cusco-Slot': '1'})
+            assert result.usage.completion_tokens > 0
+            occupancy = json.loads(request('/cusco/v1/analytics/gpu-memory'))['residency']['context_slots']
+            assert occupancy['total'] == 2048, occupancy
+            try:
+                client.chat.completions.create(**body, extra_headers={'X-Cusco-Slot': '2'})
+            except BadRequestError as error:
+                assert 'slot 2 is out of range' in str(error), error
+            else:
+                raise AssertionError('scheduler offered a slot that did not fit')
+            print('10 GiB admitted two full windows at 4 GiB spill reserve each; slot 1 served, slot 2 rejected.')
+        for line in log.read_text().splitlines():
+            if 'storage' in line.lower() and 'slot' in line.lower():
+                print(line)
+
+
 def main():
     words = ('Mars', 'Venus', 'Jupiter')
     with service(1) as (client, request):
@@ -189,8 +254,16 @@ def main():
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--resident-pressure', action='store_true')
-    if parser.parse_args().resident_pressure:
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--resident-pressure', action='store_true')
+    modes.add_argument('--snapshot-handoff', action='store_true')
+    modes.add_argument('--capacity-fallback', action='store_true')
+    args = parser.parse_args()
+    if args.snapshot_handoff:
+        snapshot_handoff()
+    elif args.capacity_fallback:
+        capacity_fallback()
+    elif args.resident_pressure:
         resident_pressure()
     else:
         main()

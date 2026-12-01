@@ -246,12 +246,6 @@ impl ModelLoader for NativeLoader {
         } else {
             model.size_bytes
         };
-        let mut config = config;
-        if device_id.is_none() && config.gpu_layers > 0 {
-            config.device_bytes = config
-                .device_bytes
-                .min(cusco_executor::free_accelerator_bytes());
-        }
         let (engine, point) = MappedPool::open(
             model,
             config,
@@ -270,6 +264,30 @@ impl ModelLoader for NativeLoader {
 
     fn free_accelerator_bytes(&self) -> Option<u64> {
         Some(cusco_executor::free_accelerator_bytes())
+    }
+}
+
+/// Daemon budget usage, separate from the executor's model artifact metadata.
+#[derive(Clone, Copy, Default)]
+struct ResidencyCharge {
+    device_bytes: u64,
+    host_bytes: u64,
+    storage_bytes: u64,
+}
+
+impl ResidencyCharge {
+    fn new(point: OperatingPoint, storage_bytes: u64) -> Self {
+        Self {
+            device_bytes: point.device_bytes,
+            host_bytes: point.host_bytes,
+            storage_bytes,
+        }
+    }
+
+    fn fits(self, room: ResidencyConfig) -> bool {
+        self.device_bytes <= room.device_bytes
+            && self.host_bytes <= room.host_bytes
+            && self.storage_bytes <= room.storage_bytes
     }
 }
 
@@ -333,35 +351,21 @@ struct ResidencyState {
 }
 
 impl ResidencyState {
-    fn spill_reservation(&self) -> OperatingPoint {
-        OperatingPoint {
-            model_bytes: self.spill_reserved,
-            context_bytes: 0,
-            device_bytes: 0,
-            host_bytes: 0,
-            gpu_layers: 0,
-            model_layers: 0,
-            competent: false,
-        }
-    }
-
-    fn automatic_charges(&self) -> impl Iterator<Item = OperatingPoint> + '_ {
-        self.reservations
-            .values()
-            .map(|reservation| reservation.point)
-            .chain(std::iter::once(self.spill_reservation()))
-    }
-
     fn automatic_room(&self, mut config: ResidencyConfig) -> ResidencyConfig {
-        for point in self
+        config.storage_bytes = config.storage_bytes.saturating_sub(self.spill_reserved);
+        for charge in self
             .entries
             .values()
-            .map(|entry| ResidentEngine::effective_point(entry))
-            .chain(self.automatic_charges())
+            .map(|entry| ResidentEngine::resident_charge(entry))
+            .chain(
+                self.reservations
+                    .values()
+                    .map(|reservation| reservation.charge),
+            )
         {
-            config.device_bytes = config.device_bytes.saturating_sub(point.device_bytes);
-            config.host_bytes = config.host_bytes.saturating_sub(point.host_bytes);
-            config.storage_bytes = config.storage_bytes.saturating_sub(point.model_bytes);
+            config.device_bytes = config.device_bytes.saturating_sub(charge.device_bytes);
+            config.host_bytes = config.host_bytes.saturating_sub(charge.host_bytes);
+            config.storage_bytes = config.storage_bytes.saturating_sub(charge.storage_bytes);
         }
         config
     }
@@ -553,7 +557,7 @@ impl ResidentEngine {
         // Loaded operating points retain five percent allocator headroom. Select
         // against the same bound so the conservative estimate can pass the
         // authoritative post-load capacity check.
-        let point_budget = (u128::from(config.device_bytes) * 20 / 21) as u64;
+        let point_budget = ((u128::from(config.device_bytes) * 20 + 19) / 21) as u64;
         let model_budget = point_budget.saturating_sub(context_bytes);
         let budget_layers = (u128::from(model_budget) * u128::from(model_layers)
             / u128::from(model_bytes))
@@ -613,6 +617,7 @@ impl ResidentEngine {
         (config, None)
     }
 
+    #[cfg(test)]
     fn estimate(
         &self,
         model: &ModelRecord,
@@ -633,11 +638,7 @@ impl ResidentEngine {
         } else {
             model.size_bytes
         };
-        if model_bytes > self.config.storage_bytes {
-            return Err(Error::State(
-                "model exceeds the configured storage residency budget".into(),
-            ));
-        }
+        // The artifact is managed by the model cache, not residency storage.
         Ok((model_bytes, Self::model_block_count(model)?))
     }
 
@@ -663,11 +664,6 @@ impl ResidentEngine {
         let host_bytes = model_bytes
             .checked_add(context_bytes)
             .ok_or_else(|| Error::State("aggregate host residency reservation overflows".into()))?;
-        model_bytes
-            .checked_add(Self::pool_spill_capacity(effective_config))
-            .ok_or_else(|| {
-                Error::State("aggregate storage residency reservation overflows".into())
-            })?;
         let competent = gpu_layers == model_layers;
         if effective_config.require_competent && !competent {
             return Err(Error::State(
@@ -686,25 +682,6 @@ impl ResidentEngine {
             competent,
         })
     }
-    fn fits_with(
-        config: ResidencyConfig,
-        point: OperatingPoint,
-        retained: impl Iterator<Item = OperatingPoint>,
-    ) -> bool {
-        let (device, host, storage) = retained.fold(
-            (point.device_bytes, point.host_bytes, point.model_bytes),
-            |(device, host, storage), item| {
-                (
-                    device.saturating_add(item.device_bytes),
-                    host.saturating_add(item.host_bytes),
-                    storage.saturating_add(item.model_bytes),
-                )
-            },
-        );
-        device <= config.device_bytes
-            && host <= config.host_bytes
-            && storage <= config.storage_bytes
-    }
 
     fn pool_spill_capacity(config: ResidencyConfig) -> u64 {
         // Multi-slot checkpoint managers can spill independently while running.
@@ -718,24 +695,22 @@ impl ResidentEngine {
         }
     }
 
-    fn charged_point(config: ResidencyConfig, mut point: OperatingPoint) -> OperatingPoint {
-        point.model_bytes = point
-            .model_bytes
-            .saturating_add(Self::pool_spill_capacity(config));
-        point
+    fn load_charge(config: ResidencyConfig, point: OperatingPoint) -> ResidencyCharge {
+        ResidencyCharge::new(point, Self::pool_spill_capacity(config))
     }
 
-    fn effective_point(entry: &ResidentModel) -> OperatingPoint {
-        let mut point = entry.point;
-        point.model_bytes = point.model_bytes.saturating_add(entry.spill_capacity);
+    fn resident_charge(entry: &ResidentModel) -> ResidencyCharge {
+        let mut charge = ResidencyCharge::new(entry.point, entry.spill_capacity);
         if !entry.context_resident.load(Ordering::Acquire) {
             // Only host-backed contexts release capacity in the manager's budget.
-            if point.device_bytes == 0 {
-                point.host_bytes = point.host_bytes.saturating_sub(point.context_bytes);
+            if charge.device_bytes == 0 {
+                charge.host_bytes = charge.host_bytes.saturating_sub(entry.point.context_bytes);
             }
-            point.model_bytes = point.model_bytes.saturating_add(point.context_bytes);
+            charge.storage_bytes = charge
+                .storage_bytes
+                .saturating_add(entry.point.context_bytes);
         }
-        point
+        charge
     }
 
     fn conservative_point(native: OperatingPoint, estimate: OperatingPoint) -> OperatingPoint {
@@ -758,14 +733,14 @@ impl ResidentEngine {
     fn reprice_reservation(
         &self,
         id: u64,
-        point: OperatingPoint,
+        charge: ResidencyCharge,
         fits: impl FnOnce(&ResidencyState) -> bool,
     ) -> Result<(), Error> {
         let mut state = self.state.lock();
         let mut reservation = state.reservations.remove(&id).unwrap();
         let accepted = fits(&state);
         if accepted {
-            reservation.point = point;
+            reservation.charge = charge;
         }
         state.reservations.insert(id, reservation);
         if !accepted {
@@ -792,13 +767,127 @@ impl ResidentEngine {
             LoadStart::Reuse(entry) => return Ok(entry),
             LoadStart::Pending(pending) => pending,
         };
+        let dimensions = self.model_dimensions(model)?;
+        let pinned = self.state.lock().slot_counts.get(&key).copied();
+        let min_slots = pinned.unwrap_or(1);
+        let mut max_slots = pinned.unwrap_or(self.config.slots);
+        loop {
+            let mut measured_slots = None;
+            let result = self.try_automatic_load(
+                model,
+                control,
+                dimensions,
+                min_slots..=max_slots,
+                &mut pending,
+                &mut measured_slots,
+            );
+            let Some(slots) = measured_slots else {
+                return result;
+            };
+            if pinned.is_some() || slots == 1 {
+                return result;
+            }
+            max_slots = placement::smaller_slot_limit(slots);
+            eprintln!(
+                "Cusco residency: retrying model `{}` with at most {max_slots} slots after \
+                 measured capacity rejected {slots} slots",
+                model.id,
+            );
+        }
+    }
+
+    fn try_automatic_load(
+        &self,
+        model: &ModelRecord,
+        control: Option<&crate::RequestControl>,
+        dimensions: (u64, u32),
+        slots: std::ops::RangeInclusive<u32>,
+        pending: &mut placement::PendingLoad<'_>,
+        measured_slots: &mut Option<u32>,
+    ) -> Result<Arc<ResidentModel>, Error> {
+        if let Some(control) = control {
+            control.check()?;
+        }
         let (effective_config, device_id) = self.automatic_config();
-        let estimate = self.estimate(model, effective_config)?;
-        let device_id = device_id.filter(|_| estimate.gpu_layers != 0);
-        let charge = Self::charged_point(self.config, Self::with_headroom(estimate));
+        let device = device_id.as_deref().unwrap_or("automatic placement");
+        let limit_room = |mut room: ResidencyConfig| {
+            if effective_config.gpu_layers > 0 {
+                room.device_bytes = room.device_bytes.min(effective_config.device_bytes);
+            }
+            room.gpu_layers = effective_config.gpu_layers;
+            room
+        };
+        let profile = if slots.contains(&self.config.slots) {
+            self.cached_profile(model)?
+                .filter(|point| point.device_bytes <= effective_config.device_bytes)
+        } else {
+            None
+        };
+        let estimate = |config: ResidencyConfig| {
+            if config.slots == self.config.slots
+                && let Some(point) = profile
+            {
+                return Ok(point);
+            }
+            Self::estimate_with(config, dimensions.0, dimensions.1)
+        };
+        let fit = |room: ResidencyConfig, slots: u32| {
+            let config = ResidencyConfig { slots, ..room };
+            let point = estimate(config).ok()?;
+            let charge = Self::load_charge(config, Self::with_headroom(point));
+            charge.fits(config).then_some((point, charge))
+        };
+        let report_estimate = |room: ResidencyConfig, slots: u32| {
+            let config = ResidencyConfig { slots, ..room };
+            let point = estimate(config).unwrap_or_else(|_| {
+                let context_bytes = config
+                    .context_reserve_bytes
+                    .saturating_mul(u64::from(slots));
+                OperatingPoint {
+                    model_bytes: dimensions.0,
+                    context_bytes,
+                    device_bytes: if config.require_competent {
+                        dimensions.0.saturating_add(context_bytes)
+                    } else {
+                        0
+                    },
+                    host_bytes: dimensions.0.saturating_add(context_bytes),
+                    gpu_layers: Self::select_gpu_layers(
+                        config,
+                        dimensions.0,
+                        dimensions.1,
+                        context_bytes,
+                    ) as i32,
+                    model_layers: i32::try_from(dimensions.1).unwrap_or(i32::MAX),
+                    competent: false,
+                }
+            });
+            let point = Self::with_headroom(point);
+            placement::report_shortage(
+                &model.id,
+                device,
+                "estimated",
+                config,
+                point,
+                Self::load_charge(config, point),
+            );
+        };
+        let full_room = limit_room(self.config);
         let exhausted = || Error::State("residency capacity is exhausted".into());
-        if !Self::fits_with(self.config, charge, std::iter::empty()) {
+        let Some((mut slot_count, (mut estimate_point, mut charge))) =
+            placement::largest_fitting_slots(*slots.start(), *slots.end(), |count| {
+                fit(full_room, count)
+            })
+        else {
+            report_estimate(full_room, *slots.start());
+            estimate(ResidencyConfig {
+                slots: *slots.start(),
+                ..full_room
+            })?;
             return Err(exhausted());
+        };
+        if slot_count < *slots.end() {
+            report_estimate(full_room, *slots.end());
         }
         let selected_config = {
             let mut state = self.state.lock();
@@ -806,7 +895,7 @@ impl ResidentEngine {
             let mut may_demote = true;
             let room = loop {
                 let room = state.automatic_room(self.config);
-                if Self::fits_with(room, charge, std::iter::empty()) {
+                if charge.fits(room) {
                     break room;
                 }
                 let idle = |entry: &ResidentModel| {
@@ -815,7 +904,7 @@ impl ResidentEngine {
                         && entry.sessions.load(Ordering::Acquire) == 0
                         && !entry.spilling_context.load(Ordering::Acquire)
                 };
-                let storage_room = room.storage_bytes.saturating_sub(charge.model_bytes);
+                let storage_room = room.storage_bytes.saturating_sub(charge.storage_bytes);
                 if may_demote {
                     if let Some((key, candidate)) = state
                         .entries
@@ -845,19 +934,33 @@ impl ResidentEngine {
                 let mut reclaimed = room;
                 let mut victims = Vec::new();
                 for (key, entry) in candidates {
-                    let point = Self::effective_point(entry);
+                    let freed = Self::resident_charge(entry);
                     reclaimed.device_bytes =
-                        reclaimed.device_bytes.saturating_add(point.device_bytes);
-                    reclaimed.host_bytes = reclaimed.host_bytes.saturating_add(point.host_bytes);
+                        reclaimed.device_bytes.saturating_add(freed.device_bytes);
+                    reclaimed.host_bytes = reclaimed.host_bytes.saturating_add(freed.host_bytes);
                     reclaimed.storage_bytes =
-                        reclaimed.storage_bytes.saturating_add(point.model_bytes);
+                        reclaimed.storage_bytes.saturating_add(freed.storage_bytes);
                     victims.push(key.clone());
-                    if Self::fits_with(reclaimed, charge, std::iter::empty()) {
+                    if charge.fits(reclaimed) {
                         break;
                     }
                 }
-                if !Self::fits_with(reclaimed, charge, std::iter::empty()) {
-                    return Err(exhausted());
+                if !charge.fits(reclaimed) {
+                    let attainable = limit_room(reclaimed);
+                    report_estimate(attainable, slot_count);
+                    let Some((count, (point, new_charge))) =
+                        placement::largest_fitting_slots(*slots.start(), slot_count, |count| {
+                            fit(attainable, count)
+                        })
+                    else {
+                        return Err(exhausted());
+                    };
+                    slot_count = count;
+                    estimate_point = point;
+                    charge = new_charge;
+                    // Re-plan instead of dropping candidates that are no
+                    // longer needed for the reduced charge.
+                    continue;
                 }
                 for key in victims {
                     drop(state.entries.remove(&key));
@@ -871,18 +974,36 @@ impl ResidentEngine {
                 id,
                 Reservation {
                     card: String::new(),
-                    point: charge,
+                    charge,
                 },
             );
             pending.reservation = Some(id);
-            ResidencyConfig {
-                device_bytes: if device_id.is_some() {
-                    room.device_bytes.min(effective_config.device_bytes)
-                } else {
-                    room.device_bytes
-                },
-                gpu_layers: estimate.gpu_layers,
+            let mut config = ResidencyConfig {
+                slots: slot_count,
+                gpu_layers: estimate_point.gpu_layers,
                 ..room
+            };
+            if config.gpu_layers != 0 {
+                config.device_bytes = config.device_bytes.min(effective_config.device_bytes);
+            }
+            config
+        };
+        if selected_config.slots < self.config.slots {
+            eprintln!(
+                "Cusco residency: model `{}` is trying {} of {} configured slots",
+                model.id, selected_config.slots, self.config.slots,
+            );
+        }
+        let device_id = device_id
+            .as_deref()
+            .filter(|_| selected_config.gpu_layers != 0);
+        let available = |state: &ResidencyState| {
+            let room = state.automatic_room(self.config);
+            ResidencyConfig {
+                device_bytes: room.device_bytes.min(selected_config.device_bytes),
+                host_bytes: room.host_bytes.min(selected_config.host_bytes),
+                storage_bytes: room.storage_bytes.min(selected_config.storage_bytes),
+                ..selected_config
             }
         };
         let id = pending.reservation.unwrap();
@@ -890,23 +1011,41 @@ impl ResidentEngine {
             if let Some(control) = control {
                 control.check()?;
             }
-            let point = Self::charged_point(
-                selected_config,
-                Self::with_headroom(Self::conservative_point(native, estimate)),
-            );
-            self.reprice_reservation(id, point, |state| {
-                Self::fits_with(state.automatic_room(self.config), point, std::iter::empty())
-            })
+            let point = Self::with_headroom(Self::conservative_point(native, estimate_point));
+            let charge = Self::load_charge(selected_config, point);
+            let mut rejected = None;
+            let result = self.reprice_reservation(id, charge, |state| {
+                let room = available(state);
+                if charge.fits(room) {
+                    true
+                } else {
+                    rejected = Some(room);
+                    false
+                }
+            });
+            if let Some(room) = rejected {
+                *measured_slots = Some(selected_config.slots);
+                placement::report_shortage(&model.id, device, "measured", room, point, charge);
+                return Err(placement::measured_capacity_error(device, room, charge));
+            }
+            result
         };
-        let (engine, native) = self
+        let loaded = self
             .loader
-            .load(model, selected_config, device_id.as_deref(), &mut admit)
-            .inspect_err(|_| {
-                self.state.lock().metrics.load_failures += 1;
-            })?;
-        let measured_point = Self::conservative_point(native, estimate);
+            .load(model, selected_config, device_id, &mut admit);
+        let (engine, native) = match loaded {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                let mut state = self.state.lock();
+                state.metrics.load_failures += 1;
+                state.reservations.remove(&id);
+                pending.reservation = None;
+                return Err(error);
+            }
+        };
+        let measured_point = Self::conservative_point(native, estimate_point);
         let point = Self::with_headroom(measured_point);
-        let charged = Self::charged_point(selected_config, point);
+        let charged = Self::load_charge(selected_config, point);
         let mut state = self.state.lock();
         let mut reservation = state.reservations.remove(&id).unwrap();
         let failure = control
@@ -917,25 +1056,30 @@ impl ResidentEngine {
                         "executor operating point is below the competent floor".into(),
                     ));
                 }
-                if !Self::fits_with(
-                    state.automatic_room(self.config),
-                    charged,
-                    std::iter::empty(),
-                ) {
-                    return Some(Error::State(
-                        "measured operating point exceeds residency capacity".into(),
-                    ));
+                let room = available(&state);
+                if !charged.fits(room) {
+                    *measured_slots = Some(selected_config.slots);
+                    placement::report_shortage(&model.id, device, "measured", room, point, charged);
+                    return Some(placement::measured_capacity_error(device, room, charged));
                 }
-                self.publish_profile(model, measured_point).err()
+                // The persisted identity describes the configured count only.
+                if selected_config.slots == self.config.slots {
+                    return self.publish_profile(model, measured_point).err();
+                }
+                None
             });
         if let Some(error) = failure {
-            reservation.point = charged;
+            reservation.charge = charged;
             state.reservations.insert(id, reservation);
             state.metrics.load_failures += 1;
             drop(state);
             drop(engine);
+            self.state.lock().reservations.remove(&id);
+            pending.reservation = None;
             return Err(error);
         }
+        let key = (model.id.clone(), model.epoch);
+        state.slot_counts.insert(key.clone(), selected_config.slots);
         pending.finish(&mut state);
         Ok(Self::insert_entry(
             &mut state,
@@ -981,21 +1125,16 @@ impl ResidentEngine {
     }
 
     fn refresh_metrics(state: &mut ResidencyState) {
-        state.metrics.device_bytes = state
-            .entries
-            .values()
-            .map(|entry| Self::effective_point(entry).device_bytes)
-            .sum();
-        state.metrics.host_bytes = state
-            .entries
-            .values()
-            .map(|entry| Self::effective_point(entry).host_bytes)
-            .sum();
-        state.metrics.storage_bytes = state
-            .entries
-            .values()
-            .map(|entry| Self::effective_point(entry).model_bytes)
-            .sum();
+        let mut total = ResidencyCharge::default();
+        for entry in state.entries.values() {
+            let charge = Self::resident_charge(entry);
+            total.device_bytes = total.device_bytes.saturating_add(charge.device_bytes);
+            total.host_bytes = total.host_bytes.saturating_add(charge.host_bytes);
+            total.storage_bytes = total.storage_bytes.saturating_add(charge.storage_bytes);
+        }
+        state.metrics.device_bytes = total.device_bytes;
+        state.metrics.host_bytes = total.host_bytes;
+        state.metrics.storage_bytes = total.storage_bytes;
         state.metrics.active_slots = state
             .entries
             .values()
@@ -1086,20 +1225,33 @@ impl ResidentEngine {
             if target.context_resident.load(Ordering::Acquire) {
                 break;
             }
+            // Reload restores the full memory charge and releases the demoted
+            // context's storage charge, leaving any pool allowance in place.
+            let charge = ResidencyCharge::new(target.point, target.spill_capacity);
             let fits = match &target.placement {
-                Some(placement) => {
-                    Self::fits_placed(config, &state, target, placement, target.point)
-                }
-                None => Self::fits_with(
-                    config,
-                    target.point,
-                    state
+                Some(placement) => Self::fits_placed(config, &state, target, placement, charge),
+                None => {
+                    let mut total = charge;
+                    total.storage_bytes = total.storage_bytes.saturating_add(state.spill_reserved);
+                    for other in state
                         .entries
                         .values()
                         .filter(|entry| !Arc::ptr_eq(entry, target))
-                        .map(|entry| Self::effective_point(entry))
-                        .chain(state.automatic_charges()),
-                ),
+                        .map(|entry| Self::resident_charge(entry))
+                        .chain(
+                            state
+                                .reservations
+                                .values()
+                                .map(|reservation| reservation.charge),
+                        )
+                    {
+                        total.device_bytes = total.device_bytes.saturating_add(other.device_bytes);
+                        total.host_bytes = total.host_bytes.saturating_add(other.host_bytes);
+                        total.storage_bytes =
+                            total.storage_bytes.saturating_add(other.storage_bytes);
+                    }
+                    total.fits(config)
+                }
             };
             if fits {
                 target.context_resident.store(true, Ordering::Release);
@@ -1370,11 +1522,11 @@ impl InferenceEngine for ResidentEngine {
         control: &crate::RequestControl,
     ) -> Result<u32, Error> {
         control.check()?;
-        if self.policy.is_none() {
+        if self.policy.is_none() && self.config.slots == 1 {
             return Ok(self.config.slots);
         }
         // The scheduler calls this on its resolution worker, never its event
-        // loop. The count follows the GPU actually selected by admission.
+        // loop. Admission resolves the count once for this model epoch.
         let key = (model.id.clone(), model.epoch);
         if let Some(&slots) = self.state.lock().slot_counts.get(&key) {
             return Ok(slots);
@@ -1501,6 +1653,7 @@ mod tests {
             model: model.clone(),
             prompt: prompt.into(),
             images: Vec::new(),
+            projector_use_gpu: false,
             max_tokens,
             prior_tokens: vec![],
             sampling: Default::default(),
@@ -1912,6 +2065,9 @@ mod tests {
         /// Load engines whose idle contexts can be spilled.
         demotable: bool,
         measured: Mutex<HashMap<String, OperatingPoint>>,
+        /// Extra device bytes measured per slot after the model is opened.
+        measured_device_per_slot: u64,
+        check_admission: bool,
         spill_blocker: Option<(Arc<Barrier>, Arc<Barrier>)>,
     }
 
@@ -1921,7 +2077,7 @@ mod tests {
             model: &ModelRecord,
             config: ResidencyConfig,
             device_id: Option<&str>,
-            _admit: AdmitLoad<'_>,
+            admit: AdmitLoad<'_>,
         ) -> Result<(Arc<dyn InferenceEngine>, OperatingPoint), Error> {
             let device_id = device_id.expect("policy placement must bind a device");
             self.loads.lock().push((device_id.into(), config));
@@ -1961,12 +2117,16 @@ mod tests {
                 measured.device_bytes = 0;
                 measured.competent = false;
             }
-            let measured = self
+            let mut measured = self
                 .measured
                 .lock()
                 .get(&model.revision)
                 .copied()
                 .unwrap_or(measured);
+            measured.device_bytes += self.measured_device_per_slot * u64::from(config.slots);
+            if self.check_admission {
+                admit(measured)?;
+            }
             Ok((engine, measured))
         }
 
@@ -2177,7 +2337,7 @@ gpu_overrides:
         assert_eq!(status.context_tokens, Some(64));
         assert_eq!(status.operating_point.model_bytes, 100);
         assert_eq!(status.operating_point.context_bytes, 16);
-        assert_eq!(engine.metrics().storage_bytes, 116);
+        assert_eq!(engine.metrics().storage_bytes, 16);
         assert_eq!(loader.loads.lock()[0].1.slots, 2);
         let key = (record.id.clone(), record.epoch);
         drop(engine.state.lock().entries.remove(&key));
@@ -2187,6 +2347,146 @@ gpu_overrides:
         assert_eq!(engine.execution_slots(&record, &control).unwrap(), 2);
         assert!(engine.prepare_model(&record).is_err());
         assert_eq!(loader.loads.lock().len(), 1);
+    }
+
+    #[test]
+    fn policy_fits_the_largest_pool_across_device_host_and_storage() {
+        for resource in ["device", "host", "storage"] {
+            let loader = Arc::new(PolicyLoader::default());
+            let free = if resource == "device" { 125 } else { 1000 };
+            *loader.devices.lock() = vec![policy_device("0000:02:00.0", "Tesla PG500-B", free)];
+            let mut engine = policy_engine(loader.clone());
+            let base = &mut Arc::get_mut(&mut engine).unwrap().config;
+            if resource == "host" {
+                base.host_bytes = 119;
+            } else if resource == "storage" {
+                base.storage_bytes = 23;
+            }
+            policy_override(&mut engine, "alternate").model_overrides =
+                serde_yaml::from_str("- match: gemma-*\n  execution: {slots: 4294967295}\n")
+                    .unwrap();
+            let record = model("gemma-fit", "no-mapping", 1, 100);
+            assert_eq!(
+                engine
+                    .execution_slots(&record, &RequestControl::new())
+                    .unwrap(),
+                2,
+                "{resource}",
+            );
+            let loads = loader.loads.lock();
+            assert_eq!(loads.len(), 1);
+            assert_eq!(loads[0].1.slots, 2);
+            assert_eq!(loads[0].1.n_ctx, 64);
+        }
+    }
+
+    #[test]
+    fn policy_retries_only_measured_capacity_and_pins_the_reduced_pool() {
+        for (check_admission, deployed_storage) in [(false, false), (true, false), (true, true)] {
+            const MIB: u64 = 1024 * 1024;
+            const DEVICE: &str = "0000:2d:00.0";
+            let daemon: crate::DaemonConfig = serde_yaml::from_str(
+                r#"
+version: 1
+paths: {database: db, models: models, spill: spill, user_models: local, user_config: user.yaml}
+execution:
+  device_capacity: 30 GiB
+  host_capacity: 42 GiB
+  storage_capacity: 10 GiB
+  context_reserve: 4 GiB
+  context_tokens: 32768
+  gpu_layers: 99
+  require_competent: true
+gpu_groups:
+  sizing: {match: {pci_id: "0000:2d:00.0"}}
+gpu_overrides:
+  - group: sizing
+    device_capacity: "28000 MiB"
+    model_overrides:
+      - match: "hf://*gemma-4-E2B-*-Q3_K_M.*"
+        execution: {slots: 3}
+"#,
+            )
+            .unwrap();
+            let loader = Arc::new(PolicyLoader {
+                measured_device_per_slot: 8000 * MIB,
+                check_admission,
+                ..PolicyLoader::default()
+            });
+            *loader.devices.lock() = vec![AcceleratorMemory {
+                total_bytes: 30000 * MIB,
+                ..policy_device(DEVICE, "Tesla PG500-B", 28000 * MIB)
+            }];
+            let mut base = daemon.residency_config();
+            if !deployed_storage {
+                // Isolate measured device capacity from the snapshot budget.
+                base.storage_bytes = 40000 * MIB;
+            }
+            let mut engine = ResidentEngine::with_loader(base, loader.clone());
+            Arc::get_mut(&mut engine).unwrap().policy = daemon.gpu_policy();
+            let mut record = model(
+                "hf://unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-Q3_K_M.gguf",
+                "no-mapping",
+                1,
+                if deployed_storage {
+                    10400 * MIB
+                } else {
+                    4000 * MIB
+                },
+            );
+            let control = RequestControl::new();
+            if deployed_storage {
+                // The 10 GiB budget fits two 4 GiB snapshots but not three.
+                // The GGUF exceeds the whole snapshot budget and still loads.
+                assert_eq!(engine.execution_slots(&record, &control).unwrap(), 2);
+                assert_eq!(engine.metrics().storage_bytes, 8192 * MIB);
+                let loads = loader.loads.lock();
+                assert_eq!(loads.len(), 1);
+                assert_eq!(loads[0].1.slots, 2);
+                assert_eq!(loads[0].1.n_ctx, 32768);
+                continue;
+            }
+
+            loader.failures.lock().push(record.revision.clone());
+            assert!(
+                engine
+                    .prepare_model(&record)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("injected")
+            );
+            assert_eq!(loader.loads.lock().len(), 1);
+            loader.failures.lock().clear();
+            assert_eq!(engine.execution_slots(&record, &control).unwrap(), 2);
+            let key = (record.id.clone(), record.epoch);
+            drop(engine.state.lock().entries.remove(&key));
+            engine.prepare_model(&record).unwrap();
+            assert_eq!(engine.status()[0].context_tokens, Some(32768));
+            drop(engine.state.lock().entries.remove(&key));
+
+            // Estimates still fit two slots, but only one measured slot fits.
+            // An existing epoch must fail rather than renumber its lanes.
+            loader.devices.lock()[0].free_bytes = 18000 * MIB;
+            assert!(
+                engine
+                    .prepare_model(&record)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exceeds device residency capacity")
+            );
+            assert_eq!(engine.execution_slots(&record, &control).unwrap(), 2);
+            assert_eq!(loader.loads.lock().len(), 5);
+            assert!(engine.state.lock().reservations.is_empty());
+            record.epoch += 1;
+            assert_eq!(engine.execution_slots(&record, &control).unwrap(), 1);
+            let slots: Vec<_> = loader
+                .loads
+                .lock()
+                .iter()
+                .map(|(_, config)| config.slots)
+                .collect();
+            assert_eq!(slots, [3, 3, 2, 2, 2, 3, 2, 1]);
+        }
     }
 
     #[test]
@@ -2407,8 +2707,8 @@ gpu_overrides:
     }
 
     #[test]
-    fn policy_rechecks_all_budgets_when_a_measured_load_outgrows_its_reservation() {
-        for resource in ["device", "host", "storage"] {
+    fn policy_rechecks_measured_memory_but_does_not_charge_model_artifacts_to_storage() {
+        for resource in ["device", "host", "model"] {
             let entered = Arc::new(Barrier::new(2));
             let release = Arc::new(Barrier::new(2));
             let loader = Arc::new(PolicyLoader {
@@ -2423,7 +2723,7 @@ gpu_overrides:
                 match resource {
                     "device" => measured.device_bytes = bytes,
                     "host" => measured.host_bytes = bytes,
-                    "storage" => measured.model_bytes = bytes,
+                    "model" => measured.model_bytes = bytes,
                     _ => unreachable!(),
                 }
                 measurements.insert(revision.into(), measured);
@@ -2435,7 +2735,7 @@ gpu_overrides:
                         Some(crate::config::ByteSize(100));
                 }
                 "host" => Arc::get_mut(&mut engine).unwrap().config.host_bytes = 100,
-                "storage" => Arc::get_mut(&mut engine).unwrap().config.storage_bytes = 100,
+                "model" => Arc::get_mut(&mut engine).unwrap().config.storage_bytes = 40,
                 _ => unreachable!(),
             }
             let loading = {
@@ -2447,10 +2747,24 @@ gpu_overrides:
             release.wait();
             let slow = loading.join().unwrap();
             fast.unwrap();
+            if resource == "model" {
+                slow.unwrap();
+                let mut bytes: Vec<_> = engine
+                    .status()
+                    .iter()
+                    .map(|entry| entry.operating_point.model_bytes)
+                    .collect();
+                bytes.sort_unstable();
+                assert_eq!(bytes, [50, 60]);
+                assert_eq!(engine.metrics().storage_bytes, 0);
+                assert_eq!(engine.metrics().unloads, 0);
+                assert!(engine.state.lock().reservations.is_empty());
+                continue;
+            }
             assert!(
                 slow.unwrap_err()
                     .to_string()
-                    .contains("current placement limits"),
+                    .contains(&format!("exceeds {resource} residency capacity")),
                 "{resource}"
             );
             assert_eq!(engine.status().len(), 1);
@@ -2644,7 +2958,7 @@ gpu_overrides:
             spill_blocker: Some((entered.clone(), release.clone())),
             ..PolicyLoader::default()
         });
-        let engine = cpu_policy_engine(loader, 100, 90);
+        let engine = cpu_policy_engine(loader, 100, 32);
         engine
             .prepare_model(&model("gemma-first", "spill-blocked", 1, 10))
             .unwrap();
@@ -2662,7 +2976,7 @@ gpu_overrides:
         assert!(other.is_err());
         assert_eq!(engine.metrics().context_spills, 1);
         assert_eq!(engine.metrics().unloads, 0);
-        assert_eq!(engine.metrics().storage_bytes, 62);
+        assert_eq!(engine.metrics().storage_bytes, 32);
     }
 
     #[test]
@@ -2842,7 +3156,7 @@ gpu_overrides:
     }
 
     #[test]
-    fn aggregate_slot_charges_reject_before_automatic_loading() {
+    fn automatic_residency_fits_aggregate_slot_charges_before_loading() {
         let loader = Arc::new(CapturingLoader {
             gpu_layers: Mutex::new(Vec::new()),
         });
@@ -2852,17 +3166,105 @@ gpu_overrides:
         base.host_bytes = 199;
         let record = model("pool", "r", 1, 100);
         let host_limited = ResidentEngine::with_loader(base, loader.clone());
-        assert!(host_limited.prepare_model(&record).is_err());
+        let control = RequestControl::new();
+        assert_eq!(host_limited.execution_slots(&record, &control).unwrap(), 1);
         base.host_bytes = 200;
-        base.storage_bytes = 199;
+        base.storage_bytes = 99;
         let storage_limited = ResidentEngine::with_loader(base, loader.clone());
-        assert!(storage_limited.prepare_model(&record).is_err());
-        assert!(loader.gpu_layers.lock().is_empty());
+        assert_eq!(
+            storage_limited.execution_slots(&record, &control).unwrap(),
+            1
+        );
+        assert_eq!(storage_limited.metrics().storage_bytes, 0);
+        base.storage_bytes = 100;
+        let storage_exact = ResidentEngine::with_loader(base, loader.clone());
+        assert_eq!(storage_exact.execution_slots(&record, &control).unwrap(), 2);
+        assert_eq!(storage_exact.metrics().storage_bytes, 100);
+        base.device_bytes = 200;
+        base.storage_bytes = 300;
+        let device_limited = ResidentEngine::with_loader(base, loader.clone());
+        assert_eq!(
+            device_limited.execution_slots(&record, &control).unwrap(),
+            1
+        );
+        assert_eq!(*loader.gpu_layers.lock(), [1, 1, 1, 1]);
+        base.device_bytes = 300;
+        base.gpu_layers = 0;
+        base.require_competent = false;
+        base.host_bytes = 199;
+        let cpu = ResidentEngine::with_loader(base, loader.clone());
+        assert_eq!(cpu.execution_slots(&record, &control).unwrap(), 1);
+        assert_eq!(*loader.gpu_layers.lock(), [1, 1, 1, 1, 0]);
+        base.gpu_layers = 1;
+        base.require_competent = true;
         let estimate = ResidentEngine::estimate_with(base, 100, 1).unwrap();
         assert_eq!((estimate.model_bytes, estimate.context_bytes), (100, 100));
         assert_eq!((estimate.host_bytes, estimate.device_bytes), (200, 200));
         base.context_reserve_bytes = u64::MAX;
         assert!(ResidentEngine::estimate_with(base, 100, 1).is_err());
+    }
+
+    #[test]
+    fn automatic_measured_capacity_retries_and_preserves_assigned_slots() {
+        struct MeasuredLoader {
+            available: AtomicU64,
+            admit_projection: bool,
+            slots: Mutex<Vec<u32>>,
+        }
+
+        impl ModelLoader for MeasuredLoader {
+            fn load(
+                &self,
+                model: &ModelRecord,
+                config: ResidencyConfig,
+                _: Option<&str>,
+                admit: AdmitLoad<'_>,
+            ) -> Result<(Arc<dyn InferenceEngine>, OperatingPoint), Error> {
+                self.slots.lock().push(config.slots);
+                let measured = OperatingPoint {
+                    device_bytes: model.size_bytes + u64::from(config.slots) * 20,
+                    ..point(model.size_bytes)
+                };
+                if self.admit_projection {
+                    admit(measured)?;
+                }
+                Ok((Arc::new(DeterministicEngine), measured))
+            }
+
+            fn free_accelerator_bytes(&self) -> Option<u64> {
+                Some(self.available.load(Ordering::Relaxed))
+            }
+        }
+
+        for admit_projection in [true, false] {
+            let loader = Arc::new(MeasuredLoader {
+                available: AtomicU64::new(150),
+                admit_projection,
+                slots: Mutex::new(Vec::new()),
+            });
+            let base = ResidencyConfig {
+                slots: 3,
+                ..config(1_000)
+            };
+            let engine = ResidentEngine::with_loader(base, loader.clone());
+            let mut record = model("adaptive", "r", 1, 100);
+            let control = RequestControl::new();
+            assert_eq!(engine.execution_slots(&record, &control).unwrap(), 2);
+            let key = (record.id.clone(), record.epoch);
+            drop(engine.state.lock().entries.remove(&key));
+            assert_eq!(engine.execution_slots(&record, &control).unwrap(), 2);
+            loader.available.store(200, Ordering::Relaxed);
+            engine.prepare_model(&record).unwrap();
+            assert_eq!(engine.status()[0].slots, 2);
+            drop(engine.state.lock().entries.remove(&key));
+            loader.available.store(130, Ordering::Relaxed);
+            assert!(engine.prepare_model(&record).is_err());
+            assert!(engine.state.lock().reservations.is_empty());
+            assert_eq!(engine.execution_slots(&record, &control).unwrap(), 2);
+            record.epoch += 1;
+            assert_eq!(engine.execution_slots(&record, &control).unwrap(), 1);
+            assert_eq!(*loader.slots.lock(), [3, 2, 2, 2, 3, 2, 1]);
+        }
     }
 
     #[test]
@@ -2895,6 +3297,7 @@ gpu_overrides:
         });
         let mut base = config(100);
         base.slots = 2;
+        base.context_reserve_bytes = 3;
         let engine = ResidentEngine::with_loader(base, loader.clone());
         let first = {
             let engine = engine.clone();
@@ -2902,10 +3305,12 @@ gpu_overrides:
         };
         loader.projected.wait();
         let second = engine.prepare_model(&model("second", "r", 2, 30));
+        let smaller = engine.execution_slots(&model("smaller", "r", 3, 15), &RequestControl::new());
         loader.release.wait();
         first.join().unwrap().unwrap();
         assert!(second.is_err());
-        assert_eq!(engine.metrics().host_bytes, 80);
+        assert_eq!(smaller.unwrap(), 1);
+        assert_eq!(engine.metrics().host_bytes, 98);
     }
 
     #[test]
@@ -2978,7 +3383,7 @@ gpu_overrides:
         reused.attach_catalog(catalog);
         assert!(matches!(
             reused.prepare_model(&large_declaration),
-            Err(Error::State(message)) if message == "residency capacity is exhausted"
+            Err(Error::State(_))
         ));
 
         let _ = fs::remove_file(database);
@@ -3238,20 +3643,59 @@ gpu_overrides:
     }
 
     #[test]
-    fn storage_and_competence_floors_reject_before_publication() {
+    fn competent_text_placement_leaves_image_support_to_the_executor() {
+        let engine = ResidentEngine::with_loader(
+            config(100),
+            Arc::new(FixtureLoader {
+                point: point(20),
+                failures: Mutex::new(vec![]),
+                blocker: None,
+            }),
+        );
+        let mut record = model("multimodal", "r", 1, 10);
+        record.projector = Some(crate::ProjectorRecord {
+            identity: "vision".into(),
+            path: "unused".into(),
+            sha256: String::new(),
+            size: 0,
+            reason: "test".into(),
+        });
+        let request = || test_request(&record, "hello", 1, Arc::new(RequestControl::new()));
+        drop(engine.start_session(request()).unwrap());
+        let mut image = request();
+        image.images.push(crate::AdmittedImage {
+            digest: "test".into(),
+            mime_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            pixels: 1,
+            has_alpha: false,
+            bytes: Arc::from([]),
+        });
+        // This fixture does not implement vision. Its own capability error,
+        // not a residency-policy rejection, must reach the caller.
+        let expected = DeterministicEngine.start_session(image.clone()).err().unwrap();
+        let actual = engine.start_session(image).err().unwrap();
+        assert_eq!(actual.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn automatic_storage_excludes_model_artifacts_and_keeps_competence_floor() {
         let loader = Arc::new(FixtureLoader {
             point: OperatingPoint {
                 competent: false,
-                ..point(10)
+                ..point(20)
             },
             failures: Mutex::new(vec![]),
             blocker: None,
         });
         let mut storage_limited = config(100);
         storage_limited.storage_bytes = 9;
+        storage_limited.require_competent = false;
         let engine = ResidentEngine::with_loader(storage_limited, loader.clone());
-        assert!(engine.prepare_model(&model("large", "r", 1, 10)).is_err());
-        assert!(engine.status().is_empty());
+        engine.prepare_model(&model("large", "r", 1, 10)).unwrap();
+        assert_eq!(engine.status()[0].operating_point.model_bytes, 20);
+        assert_eq!(engine.metrics().storage_bytes, 0);
 
         let mut competent = config(100);
         competent.require_competent = true;
@@ -3261,7 +3705,7 @@ gpu_overrides:
     }
 
     #[test]
-    fn cpu_context_spill_releases_host_capacity() {
+    fn cpu_context_spill_releases_host_capacity_only_when_storage_fits() {
         let point = OperatingPoint {
             model_bytes: 10,
             context_bytes: 5,
@@ -3271,19 +3715,25 @@ gpu_overrides:
             model_layers: 1,
             competent: true,
         };
-        let mut limits = config(25);
-        limits.storage_bytes = 25;
-        limits.gpu_layers = 0;
-        limits.require_competent = false;
-        let engine = ResidentEngine::with_loader(limits, Arc::new(DemotableLoader { point }));
+        for (storage_bytes, spills, unloads, residents, host_bytes, used_storage) in
+            [(5, 1, 0, 2, 25, 5), (4, 0, 1, 1, 15, 0)]
+        {
+            let mut limits = config(25);
+            limits.storage_bytes = storage_bytes;
+            limits.gpu_layers = 0;
+            limits.require_competent = false;
+            let engine = ResidentEngine::with_loader(limits, Arc::new(DemotableLoader { point }));
 
-        engine.prepare_model(&model("first", "r", 1, 10)).unwrap();
-        engine.prepare_model(&model("second", "r", 2, 10)).unwrap();
+            engine.prepare_model(&model("first", "r", 1, 10)).unwrap();
+            engine.prepare_model(&model("second", "r", 2, 10)).unwrap();
 
-        assert_eq!(engine.status().len(), 2);
-        assert_eq!(engine.metrics().context_spills, 1);
-        assert_eq!(engine.metrics().host_bytes, 25);
-        assert_eq!(engine.metrics().storage_bytes, 25);
+            assert_eq!(engine.status().len(), residents);
+            let metrics = engine.metrics();
+            assert_eq!(metrics.context_spills, spills);
+            assert_eq!(metrics.unloads, unloads);
+            assert_eq!(metrics.host_bytes, host_bytes);
+            assert_eq!(metrics.storage_bytes, used_storage);
+        }
     }
 
     #[test]

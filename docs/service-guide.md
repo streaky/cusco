@@ -374,8 +374,11 @@ Single-GPU host acceptance runs the same oracle when paging is built.
 
 In management status, `residency.models[].kv_slots` lists slots in index
 order. `mode: snapshot` or `mode: resident` is the selected executor, not a
-prediction from configuration. Resident slots include their page counters
-when available; a busy slot can report `pages_unavailable_reason` instead.
+prediction from configuration. Occupancy and resident page counts reflect the
+last completed scheduler step, including while the next step runs. The GPU
+allocation breakdown is sampled at slot creation, after a dashboard read at
+the next step, and on request completion or cleanup. Reading these figures
+does not require an idle inference slot.
 
 Each slot uses its configured KV context as a fixed pool of 64-token pages.
 Children read the shared prefix in place, even when it ends partway through
@@ -553,6 +556,52 @@ requests three full 32,768-token windows on the same placement. Budget for
 all three contexts and their working memory; Cusco does not divide one window
 by three. `server.active_requests` still limits admission across the daemon.
 
+The slot count is a maximum. At admission, Cusco can select fewer full
+windows if the requested pool exceeds a budget. The scheduler uses the
+admitted count, not the configured maximum; an explicit slot outside that
+range is rejected. Slots already assigned to a model epoch do not silently
+change meaning on reload.
+
+Disk does not substitute for the RAM or VRAM needed to execute a request.
+`storage_capacity` bounds checkpoint spill, not the size of the model library.
+A 10 GiB budget with a 4 GiB spill reserve can admit two slots (8 GiB),
+but not three (12 GiB), regardless of the size of the GGUF. The model must
+still fit the relevant RAM and VRAM budgets. The console reports the budget
+comparison when placement needs fewer slots or cannot fit one.
+
+`require_competent: true` requires a full transformer-block offload budget,
+GPU model and compute buffers, and KV allocated entirely on the GPU for
+every slot. It is a placement check, not a trace of where each operation ran.
+Host-mapped input weights and host work buffers still count toward the RAM
+budget but do not by themselves disqualify a slot. This check applies to the
+text model, not the image projector. CPU projection is allowed in either mode.
+To prefer GPU projection for a particular model, add its canonical model ID
+to `vision.projector_gpu_models` in `config.yaml`. The default is an empty list
+(CPU projection); this preference does not change text placement.
+If the backend cannot unambiguously select an appropriate GPU or cannot
+initialize the projector there, Cusco uses CPU projection instead.
+
+When these slots use snapshots, they share one text-prefix cache for the
+loaded model. A slot can restore a matching prefix published by another
+slot, then generate on its own private branch. An exact hit can reuse the
+saved next-token logits too. Restoring a snapshot copies state into the
+destination context; it is not a zero-copy GPU page handoff. Image requests
+neither read nor populate this cache.
+
+For placement tests, set the top-level `slot_override_peers: ["127.0.0.1"]`
+and send `X-Cusco-Slot: 1` on a Chat Completions or Responses request to
+select the second slot. Omit the header for normal scheduling. The empty
+default permits no overrides. Normal authentication and admission limits
+still apply; a busy requested slot does not redirect the request elsewhere.
+Only the direct TCP peer is checked, never `Forwarded` or `X-Forwarded-For`.
+Allowlisting a reverse proxy therefore authorizes **all** requests it forwards
+with this header: strip it there unless the downstream client is authorized.
+
+To verify a cold load on slot 1 followed by a cache hit on slot 0, point
+`CUSCO_TEST_MODEL` at the local Gemma GGUF and run
+`python3 tools/test-execution-slots.py --snapshot-handoff` in the host test
+environment. The proof checks the actual slot in scheduler diagnostics.
+
 Cusco requires compute capability **6.1 (`sm_61`) or later** for CUDA
 placement. Older CUDA cards and cards whose CUDA capability cannot be read
 remain visible in the inventory but are disabled, even without operator
@@ -593,8 +642,8 @@ prompts displace cached rows. First-text latency includes HTTP and scheduling.
 
 ## Known limitations
 
-- Independent slots do not currently share evaluated prefix blocks. Extra
-  slots enable concurrent execution but do not promise a particular speedup.
+- Resident GPU pages are shared between branches in the same slot, not
+  between slots. Extra slots enable concurrency but do not promise a speedup.
 - Vision accepts inline images, not remote URLs, file IDs, audio, or video.
 - Hosted web search currently supports a SearXNG-compatible JSON backend only.
   Shell/container execution, page retrieval, file search, code interpretation,

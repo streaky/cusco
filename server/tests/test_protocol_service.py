@@ -271,6 +271,83 @@ class ProtocolServiceTests(unittest.TestCase):
         self.stderr.seek(0)
         return self.stderr.read()
 
+    def slot_override_requests(self):
+        prompt = "fixture:inspect-slot-override"
+        return (
+            ("/openai/v1/chat/completions",
+             {"model": "m", "messages": [{"role": "user", "content": prompt}]}),
+            ("/openai/v1/responses", {"model": "m", "input": prompt}),
+        )
+
+    def test_slot_override_is_disabled_by_default_and_body_cannot_enable_it(self):
+        self.start()
+        for path, body in self.slot_override_requests():
+            with self.subTest(path=path):
+                status, _, payload = self.request("POST", path, body)
+                self.assertEqual(status, 200, payload)
+                self.assertIn(b"SLOT_OVERRIDE=None", payload)
+                status, _, payload = self.request(
+                    "POST", path, body, headers={"X-Cusco-Slot": "0"},
+                )
+                self.assertEqual(status, 403, payload)
+                self.assertEqual(json.loads(payload)["error"]["code"], "forbidden")
+                status, _, payload = self.request(
+                    "POST", path, {**body, "slot_override": 0},
+                )
+                self.assertEqual(status, 400, payload)
+                self.assertIn(b"unknown field slot_override", payload)
+
+    def test_slot_override_rejects_forwarded_identity(self):
+        self.config["slot_override_peers"] = ["127.0.0.2"]
+        self.start()
+        for path, body in self.slot_override_requests():
+            with self.subTest(path=path):
+                status, _, payload = self.request("POST", path, body, headers={
+                    "X-Cusco-Slot": "0",
+                    "Forwarded": "for=127.0.0.2",
+                    "X-Forwarded-For": "127.0.0.2",
+                    "X-Real-IP": "127.0.0.2",
+                })
+                self.assertEqual(status, 403, payload)
+                self.assertEqual(json.loads(payload)["error"]["code"], "forbidden")
+
+    def test_slot_override_reaches_engine_only_from_an_authenticated_direct_peer(self):
+        self.config["slot_override_peers"] = ["127.0.0.1"]
+        self.start()
+        for path, body in self.slot_override_requests():
+            with self.subTest(path=path):
+                headers = {"X-Cusco-Slot": "0", "Forwarded": "for=127.0.0.2"}
+                status, _, payload = self.request(
+                    "POST", path, body, authenticated=False, headers=headers,
+                )
+                self.assertEqual(status, 401, payload)
+                status, _, payload = self.request("POST", path, body, headers=headers)
+                self.assertEqual(status, 200, payload)
+                self.assertIn(b"SLOT_OVERRIDE=Some(0)", payload)
+
+        status, _, payload = self.request(
+            "POST", "/openai/v1/completions", {"model": "m", "prompt": "hello"},
+            headers={"X-Cusco-Slot": "0"},
+        )
+        self.assertEqual(status, 400, payload)
+
+    def test_slot_override_rejects_malformed_or_duplicate_headers(self):
+        self.config["slot_override_peers"] = ["127.0.0.1"]
+        self.start()
+        for path, body in self.slot_override_requests():
+            for value in ("", "-1", "+1", "1.0", "0, 0", "0 0", "4294967296", b"\xff"):
+                with self.subTest(path=path, value=value):
+                    status, _, payload = self.request(
+                        "POST", path, body, headers={"X-Cusco-Slot": value},
+                    )
+                    self.assertEqual(status, 400, payload)
+                    self.assertEqual(json.loads(payload)["error"]["code"], "invalid_request")
+            status, _, payload = self.request("POST", path, body, headers={
+                "X-Cusco-Slot": "0", "x-cusco-slot": b"\xff",
+            })
+            self.assertEqual(status, 400, payload)
+            self.assertIn(b"exactly once", payload)
+
     def test_safe_transport_diagnostics_redact_credentials_and_content(self):
         secret = "fixture-private-body-value"
         self.start("safe")

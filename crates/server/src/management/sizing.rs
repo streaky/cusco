@@ -268,7 +268,7 @@ fn model_advice(
         "CPU / no explicit card"
     });
     let detail = format!(
-        "{assessment}; {device}; configured context {window} tokens per slot, {} execution slot(s). Admission charge at load: {} device (including allocator headroom), {} host, {} model/storage; {} accounted context state.{}",
+        "{assessment}; {device}; configured context {window} tokens per slot, {} execution slot(s). Admission charge at load: {} device (including allocator headroom), {} host; model size {} (not charged to checkpoint storage); {} accounted context state.{}",
         model.slots,
         size(point.device_bytes),
         size(point.host_bytes),

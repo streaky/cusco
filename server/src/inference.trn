@@ -49,13 +49,14 @@ class inference-controller
     async function generate wire-response throws throwable; request incoming-request, protocol string
         try
             principal = this.policy.authorize; request
+            slot = this.policy.generation-slot; request, this.settings, protocol
             server = this.server
             permit = await acquire-inference-permit; server
             maximum-bytes = this.settings.server.request-bytes
             timeout-ms = this.settings.server.body-timeout-ms
             document = await request.json-body; maximum-bytes, timeout-ms, 128
             request-id = new_request_id;
-            normalized = generation-normalized-request; document, protocol, principal, request-id, (request.body-byte-count;)
+            normalized = generation-normalized-request; document, protocol, principal, request-id, (request.body-byte-count;), slot
             decoded = decode-native-generation; normalized
             prepared = await server.prepare_generation_outcome; move decoded, move permit
             failure = prepared.failure

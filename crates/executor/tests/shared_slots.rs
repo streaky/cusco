@@ -51,6 +51,31 @@ fn shared_slots_fill_independent_windows(device: Option<&str>) {
 
     let mut primary = open();
     let primary_point = primary.operating_point();
+    let buffers = primary.execution_buffers();
+    assert_eq!(
+        primary_point.device_bytes,
+        buffers.gpu.model + buffers.gpu.context + buffers.gpu.compute,
+    );
+    assert_eq!(
+        primary_point.host_bytes,
+        buffers.non_gpu.model + buffers.non_gpu.context + buffers.non_gpu.compute,
+    );
+    if device.is_none() {
+        assert_eq!(buffers.gpu.model, 0);
+        assert_eq!(buffers.gpu.context, 0);
+        assert_eq!(buffers.gpu.compute, 0);
+        assert!(buffers.non_gpu.model > 0);
+        assert!(buffers.non_gpu.context > 0);
+        assert!(buffers.non_gpu.compute > 0);
+        assert!(!primary_point.competent);
+    } else {
+        assert!(buffers.gpu.model > 0);
+        assert!(buffers.gpu.context > 0);
+        assert!(buffers.gpu.compute > 0);
+        // The pinned backend keeps input weights on CPU even at full offload.
+        assert!(buffers.non_gpu.model > 0);
+        assert!(!primary_point.competent);
+    }
     let incremental = primary.slot_operating_point();
     let mut slot = primary.new_slot().unwrap();
     let secondary_point = slot.operating_point();

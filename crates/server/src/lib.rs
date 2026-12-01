@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -431,14 +431,30 @@ const CONTROL_COMPLETE: u8 = 3;
 
 pub struct RequestControl {
     state: AtomicU8,
+    slot_override: AtomicU64,
     abort: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
 }
 impl RequestControl {
     pub fn new() -> Self {
         Self {
             state: AtomicU8::new(CONTROL_RUNNING),
+            slot_override: AtomicU64::new(0),
             abort: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn set_slot_override(&self, slot: Option<u32>) {
+        self.slot_override.store(
+            slot.map_or(0, |index| u64::from(index) + 1),
+            Ordering::Release,
+        );
+    }
+
+    pub fn slot_override(&self) -> Option<u32> {
+        self.slot_override
+            .load(Ordering::Acquire)
+            .checked_sub(1)
+            .map(|index| index as u32)
     }
 
     pub fn check(&self) -> Result<(), Error> {
@@ -568,6 +584,7 @@ pub struct EngineRequest {
     pub model: ModelRecord,
     pub prompt: String,
     pub images: Vec<AdmittedImage>,
+    pub projector_use_gpu: bool,
     pub max_tokens: usize,
     pub prior_tokens: Vec<i32>,
     pub sampling: SamplingConfig,
@@ -1768,6 +1785,7 @@ impl Server {
                             model: model.clone(),
                             prompt: proposal.resulting_tokens.join(" "),
                             images: Vec::new(),
+                            projector_use_gpu: false,
                             max_tokens: 0,
                             prior_tokens: Vec::new(),
                             sampling: req.sampling,
@@ -1790,11 +1808,13 @@ impl Server {
             }
         }
         let mut delta_index = 0;
+        let projector_use_gpu = has_images && self.vision.lock().projector_prefers_gpu(&model.id);
         let generated = self.engine.generate(
             EngineRequest {
                 model: model.clone(),
                 prompt: req.prompt.clone(),
                 images: images.items,
+                projector_use_gpu,
                 max_tokens: req.max_tokens,
                 prior_tokens,
                 sampling: req.sampling,

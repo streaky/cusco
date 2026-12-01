@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -86,6 +86,8 @@ pub struct DaemonConfig {
     pub unsafe_public_unauthenticated: bool,
     #[serde(default)]
     pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub slot_override_peers: Vec<IpAddr>,
     #[serde(default)]
     pub http_debug: HttpDebugLevel,
     #[serde(default)]
@@ -207,6 +209,17 @@ pub struct VisionConfig {
     pub metadata_allowlist: Vec<String>,
     #[serde(default)]
     pub projector_preference: Vec<String>,
+    /// Canonical model IDs whose vision projector should prefer the GPU.
+    #[serde(default)]
+    pub projector_gpu_models: Vec<String>,
+}
+
+impl VisionConfig {
+    pub(crate) fn projector_prefers_gpu(&self, canonical_model_id: &str) -> bool {
+        self.projector_gpu_models
+            .iter()
+            .any(|id| id == canonical_model_id)
+    }
 }
 
 impl Default for VisionConfig {
@@ -220,6 +233,7 @@ impl Default for VisionConfig {
             retention_capacity: default_retention(),
             metadata_allowlist: vec![],
             projector_preference: vec![],
+            projector_gpu_models: vec![],
         }
     }
 }
@@ -280,6 +294,13 @@ impl FromStr for HttpDebugLevel {
 }
 
 impl DaemonConfig {
+    pub fn allows_slot_override(&self, peer: &str) -> bool {
+        !self.slot_override_peers.is_empty()
+            && peer
+                .parse::<IpAddr>()
+                .is_ok_and(|address| self.slot_override_peers.contains(&address))
+    }
+
     /// Residency budgets and base execution settings. With a GPU policy,
     /// `device_bytes` is the per-card default cap rather than a pooled total.
     pub fn residency_config(&self) -> ResidencyConfig {
@@ -443,6 +464,7 @@ mod tests {
             listen: default_listen(),
             unsafe_public_unauthenticated: false,
             bearer_token: None,
+            slot_override_peers: Vec::new(),
             http_debug: HttpDebugLevel::Off,
             native_debug: false,
             openapi: OpenApiConfig::default(),
@@ -553,8 +575,23 @@ mod tests {
     fn documented_example_is_complete_and_valid() {
         let config: DaemonConfig =
             serde_yaml::from_str(include_str!("../../../config.example.yaml")).unwrap();
+        assert!(config.slot_override_peers.is_empty());
         assert_eq!(config.validate().unwrap().execution.slots, 1);
     }
+    #[test]
+    fn slot_override_peers_require_literal_ips() {
+        let mut config = valid();
+        let socket_peers = "['127.0.0.1', '2001:0db8::2']";
+        config.slot_override_peers = serde_yaml::from_str(socket_peers).unwrap();
+        assert!(config.allows_slot_override("127.0.0.1"));
+        assert!(config.allows_slot_override("2001:db8::2"));
+        assert!(!config.allows_slot_override("127.0.0.2"));
+        assert!(!config.allows_slot_override("::ffff:127.0.0.1"));
+        for invalid in ["localhost", "127.0.0.0/8", "127.0.0.1:8080", "*"] {
+            assert!(serde_yaml::from_str::<Vec<IpAddr>>(&format!("['{invalid}']")).is_err());
+        }
+    }
+
     #[test]
     fn test_configuration_is_complete_and_valid() {
         let config: DaemonConfig =
@@ -575,6 +612,24 @@ mod tests {
             vision.projector_preference,
             ["mmproj-z.gguf", "mmproj-a.gguf"]
         );
+    }
+
+    #[test]
+    fn projector_gpu_models_opt_in_by_exact_canonical_id() {
+        let canonical_id = "owner/vision-model";
+        assert!(!VisionConfig::default().projector_prefers_gpu(canonical_id));
+        for yaml in ["{}", "projector_gpu_models: []"] {
+            let config: VisionConfig = serde_yaml::from_str(yaml).unwrap();
+            assert!(!config.projector_prefers_gpu(canonical_id));
+        }
+        let config: VisionConfig =
+            serde_yaml::from_str("projector_gpu_models: [owner/vision-model, another-model]")
+                .unwrap();
+        assert!(config.projector_prefers_gpu(canonical_id));
+        assert!(config.projector_prefers_gpu("another-model"));
+        assert!(!config.projector_prefers_gpu("vision-model"));
+        assert!(!config.projector_prefers_gpu("Owner/vision-model"));
+        assert!(!config.projector_prefers_gpu("unlisted-model"));
     }
 
     #[test]

@@ -87,6 +87,7 @@ mod deadline_tests {
                         principal: "test".into(),
                         request_id: "queued-generation".into(),
                         retained_bytes: 1,
+                        slot_override: None,
                     },
                     permit,
                 )
@@ -313,6 +314,7 @@ pub struct GenerationRequest {
     pub principal: String,
     pub request_id: String,
     pub retained_bytes: usize,
+    pub slot_override: Option<u32>,
 }
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct DomainFailure {
@@ -544,6 +546,7 @@ impl Server {
             principal,
             request_id,
             retained_bytes,
+            slot_override,
         } = request;
         let model_record = self.model(&model)?.clone();
         let config = self.config();
@@ -556,6 +559,7 @@ impl Server {
                     .min(config.wall_time_ms),
             );
         let control = Arc::new(RequestControl::new());
+        control.set_slot_override(slot_override);
         {
             let mut inner = self.inner.lock();
             if inner.shutting_down {

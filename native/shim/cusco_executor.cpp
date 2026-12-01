@@ -258,11 +258,8 @@ struct cusco_executor {
     uint32_t next_mapping;
     // Logical mappings lease native sequence zero only while active.
     uint64_t mapping_epoch;
-    uint64_t measured_device_bytes;
-    uint64_t measured_host_bytes;
+    cusco_execution_buffers buffers;
     uint32_t requested_context;
-    uint64_t device_weight_bytes;
-    uint64_t host_weight_bytes;
     uint64_t reference_switches;
     uint64_t mapping_fork_bytes_copied;
     uint64_t mapping_export_bytes_copied;
@@ -473,26 +470,27 @@ static cusco_status create_slot(
 #endif
         }
         executor->vocab = llama_model_get_vocab(executor->model);
-        bool weights_on_device = false;
+        auto & buffers = executor->buffers;
         for (const auto & [buft, bytes] : llama_get_memory_breakdown(executor->ctx)) {
             if (bytes.total() == 0) {
                 continue;
             }
-            const uint64_t context_and_compute = bytes.context + bytes.compute;
             const auto device = ggml_backend_buft_get_device(buft);
             if (ggml_backend_buft_is_host(buft) || !is_gpu(device)) {
-                executor->measured_host_bytes += context_and_compute;
-                executor->host_weight_bytes += bytes.model;
+                buffers.non_gpu.model += bytes.model;
+                buffers.non_gpu.context += bytes.context;
+                buffers.non_gpu.compute += bytes.compute;
                 continue;
             }
-            if (executor->shared->restrict_device && device != executor->shared->selected) {
+            if (executor->shared->restrict_device &&
+                (gpu_layers == 0 || device != executor->shared->selected)) {
                 return CUSCO_BACKEND;
             }
-            executor->measured_device_bytes += context_and_compute;
-            executor->device_weight_bytes += bytes.model;
-            weights_on_device |= bytes.model != 0;
+            buffers.gpu.model += bytes.model;
+            buffers.gpu.context += bytes.context;
+            buffers.gpu.compute += bytes.compute;
         }
-        if (executor->shared->selected && !weights_on_device) {
+        if (gpu_layers != 0 && executor->shared->selected && buffers.gpu.model == 0) {
             return CUSCO_BACKEND;
         }
         llama_set_abort_callback(executor->ctx, abort_decode, executor.get());
@@ -517,28 +515,14 @@ static constexpr bool resident_candidate(
         && n_ctx != 0 && n_ctx % 256 == 0 && n_ctx <= std::numeric_limits<llama_pos>::max();
 }
 
-enum class resident_placement { snapshots, resident, resident_with_output };
-
 static constexpr bool needs_block_count(int32_t gpu_layers) {
     return gpu_layers > 0 && gpu_layers < std::numeric_limits<int32_t>::max();
 }
 
-static constexpr resident_placement choose_resident_placement(
-    bool has_paging_device, int32_t gpu_layers, uint32_t blocks) {
-    if (!has_paging_device) {
-        return resident_placement::snapshots;
-    }
-    if (needs_block_count(gpu_layers)) {
-        const auto requested = static_cast<uint32_t>(gpu_layers);
-        if (requested < blocks) {
-            return resident_placement::snapshots;
-        }
-        if (requested == blocks) {
-            // llama.cpp counts the output as an additional offloaded layer.
-            return resident_placement::resident_with_output;
-        }
-    }
-    return resident_placement::resident;
+// Cusco budgets transformer blocks. llama.cpp also counts the output layer.
+static constexpr int32_t llama_offload_layers(int32_t gpu_layers, uint32_t blocks) {
+    return needs_block_count(gpu_layers) && static_cast<uint32_t>(gpu_layers) == blocks
+        ? gpu_layers + 1 : gpu_layers;
 }
 
 static constexpr bool retry_snapshot(cusco_status resident_status, bool resident_forced) {
@@ -554,13 +538,11 @@ static_assert(!resident_candidate(true, false, 256, 0));
 static_assert(!resident_candidate(true, false, 0, 24));
 static_assert(!resident_candidate(true, false, 257, 24));
 static_assert(!resident_candidate(true, false, uint32_t{1} << 31, 24));
-static_assert(choose_resident_placement(false, 24, 24) == resident_placement::snapshots);
-static_assert(choose_resident_placement(true, 23, 24) == resident_placement::snapshots);
-static_assert(choose_resident_placement(true, 24, 24) == resident_placement::resident_with_output);
-static_assert(choose_resident_placement(true, 25, 24) == resident_placement::resident);
-static_assert(choose_resident_placement(true, -1, 0) == resident_placement::resident);
-static_assert(choose_resident_placement(true, std::numeric_limits<int32_t>::max(), 0)
-    == resident_placement::resident);
+static_assert(llama_offload_layers(35, 35) == 36);
+static_assert(llama_offload_layers(34, 35) == 34);
+static_assert(llama_offload_layers(0, 0) == 0);
+static_assert(llama_offload_layers(-1, 0) == -1);
+static_assert(llama_offload_layers(std::numeric_limits<int32_t>::max(), 0) == std::numeric_limits<int32_t>::max());
 static_assert(retry_snapshot(CUSCO_INCOMPATIBLE, false));
 static_assert(!retry_snapshot(CUSCO_INCOMPATIBLE, true));
 static_assert(!retry_snapshot(CUSCO_BACKEND, false));
@@ -579,6 +561,7 @@ static ggml_backend_dev_t paging_device(ggml_backend_dev_t selected) {
     const auto reg = selected ? ggml_backend_dev_backend_reg(selected) : nullptr;
     return reg && ggml_backend_reg_get_proc_address(reg, "cusco_paging_supported") ? selected : nullptr;
 }
+#endif
 
 static uint32_t gguf_block_count(const char * path) {
     const std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(
@@ -592,7 +575,6 @@ static uint32_t gguf_block_count(const char * path) {
     return blocks >= 0 && gguf_get_kv_type(metadata.get(), blocks) == GGUF_TYPE_UINT32
         ? gguf_get_val_u32(metadata.get(), blocks) : 0;
 }
-#endif
 
 static cusco_status open_executor(
     const char * path,
@@ -623,8 +605,9 @@ static cusco_status open_executor(
     // For explicit CPU offload, validate the policy's device but pass an
     // empty list: llama otherwise initializes GPU backends even at zero layers.
     ggml_backend_dev_t devices[] = {nullptr, nullptr};
+    ggml_backend_dev_t selected = nullptr;
     if (device_id) {
-        const auto selected = *device_id ? find_accelerator(device_id) : nullptr;
+        selected = *device_id ? find_accelerator(device_id) : nullptr;
         if (!selected) {
             return CUSCO_INVALID;
         }
@@ -632,29 +615,24 @@ static cusco_status open_executor(
             devices[0] = selected;
         }
     }
-    auto placement = resident_placement::snapshots;
+    const auto blocks = needs_block_count(gpu_layers) ? gguf_block_count(path) : 0;
+    if (needs_block_count(gpu_layers) && blocks == 0) {
+        return CUSCO_BACKEND;
+    }
+    bool try_resident = false;
 #if defined(CUSCO_RESIDENT_KV_BRANCHES) && CUSCO_RESIDENT_KV_BRANCHES
     const auto resident_device = resident_candidate(!resident_flag || resident_forced,
         require_snapshots, n_ctx, gpu_layers) ? paging_device(devices[0]) : nullptr;
-    uint32_t blocks = 0;
-    if (resident_device && needs_block_count(gpu_layers)) {
-        blocks = gguf_block_count(path);
-        if (blocks == 0) {
-            return CUSCO_BACKEND;
-        }
-    }
-    placement = choose_resident_placement(resident_device != nullptr, gpu_layers, blocks);
-    if (resident_forced && placement != resident_placement::snapshots) {
+    try_resident = resident_device && (gpu_layers < 0 || static_cast<uint32_t>(gpu_layers) >= blocks);
+    if (resident_forced && try_resident) {
         devices[0] = resident_device;
     }
 #endif
-    const bool try_resident = placement != resident_placement::snapshots;
-    const bool add_output_layer = placement == resident_placement::resident_with_output;
     if (resident_forced && !try_resident) {
         return CUSCO_INCOMPATIBLE;
     }
     auto model_params = llama_model_default_params();
-    model_params.n_gpu_layers = gpu_layers + (add_output_layer ? 1 : 0);
+    model_params.n_gpu_layers = llama_offload_layers(gpu_layers, blocks);
     model_params.check_tensors = true;
     if (device_id || gpu_layers == 0 || resident_forced) {
         // The context uses the model's device list for backend initialization,
@@ -665,7 +643,7 @@ static cusco_status open_executor(
     }
     auto shared = std::make_shared<shared_model>();
     shared->restrict_device = device_id || gpu_layers == 0 || resident_forced;
-    shared->selected = devices[0];
+    shared->selected = selected ? selected : devices[0];
     shared->model.reset(llama_model_load_from_file(path, model_params));
     if (!shared->model) {
         return CUSCO_BACKEND;
@@ -681,16 +659,6 @@ static cusco_status open_executor(
             : CUSCO_INCOMPATIBLE;
         if (!retry_snapshot(status, resident_forced)) {
             return status;
-        }
-        if (add_output_layer) {
-            // Restore the exact snapshot placement; do not keep the resident
-            // candidate's extra output layer or both sets of weights alive.
-            shared->model.reset();
-            model_params.n_gpu_layers = gpu_layers;
-            shared->model.reset(llama_model_load_from_file(path, model_params));
-            if (!shared->model) {
-                return CUSCO_BACKEND;
-            }
         }
     }
     const int32_t placed_layers = device_id && gpu_layers < 0
@@ -842,9 +810,22 @@ cusco_status cusco_executor_model_architecture(
     return CUSCO_BACKEND;
 }
 
+static constexpr bool competent_gpu_placement(int32_t layers, int32_t blocks, cusco_execution_buffers buffers) {
+    return blocks > 0 && (layers < 0 || layers >= blocks)
+        && buffers.gpu.model != 0 && buffers.gpu.compute != 0
+        && buffers.gpu.context != 0 && buffers.non_gpu.context == 0;
+}
+
+static_assert(competent_gpu_placement(35, 35, {{1, 1, 1}, {2, 0, 1}}));
+static_assert(competent_gpu_placement(-1, 35, {{1, 1, 1}, {0, 0, 0}}));
+static_assert(!competent_gpu_placement(34, 35, {{1, 1, 1}, {0, 0, 0}}));
+static_assert(!competent_gpu_placement(35, 35, {{1, 1, 1}, {0, 1, 0}}));
+static_assert(!competent_gpu_placement(35, 35, {{1, 1, 0}, {0, 0, 1}}));
+static_assert(!competent_gpu_placement(35, 35, {{0, 0, 0}, {1, 1, 1}}));
+
 static cusco_operating_point operating_point(const cusco_executor * executor, bool charge_weights) {
     if (is_mock(executor)) {
-        return {0, 0, 0, 0, 0, 0, 1};
+        return {0, 0, 0, 0, 0, 0, 0};
     }
     const uint64_t model_bytes = charge_weights
         ? llama_model_size(executor->model)
@@ -853,16 +834,15 @@ static cusco_operating_point operating_point(const cusco_executor * executor, bo
         ? executor->resident->stats.bytes_per_page * executor->resident->stats.capacity_pages
         : llama_state_get_size(executor->ctx);
     const int32_t model_layers = llama_model_n_layer(executor->model);
-    const int32_t placed_layers =
-        std::max(0, std::min(executor->gpu_layers, model_layers));
+    const auto & [gpu, non_gpu] = executor->buffers;
     return {
         model_bytes,
         context_bytes,
-        executor->measured_device_bytes + (charge_weights ? executor->device_weight_bytes : 0),
-        executor->measured_host_bytes + (charge_weights ? executor->host_weight_bytes : 0),
+        gpu.context + gpu.compute + (charge_weights ? gpu.model : 0),
+        non_gpu.context + non_gpu.compute + (charge_weights ? non_gpu.model : 0),
         executor->gpu_layers,
         model_layers,
-        placed_layers >= model_layers ? 1u : 0u,
+        competent_gpu_placement(executor->gpu_layers, model_layers, executor->buffers) ? 1u : 0u,
     };
 }
 
@@ -872,6 +852,10 @@ cusco_operating_point cusco_executor_operating_point(const cusco_executor * exec
 
 cusco_operating_point cusco_executor_slot_operating_point(const cusco_executor * executor) {
     return operating_point(executor, false);
+}
+
+cusco_execution_buffers cusco_executor_execution_buffers(const cusco_executor * executor) {
+    return executor->buffers;
 }
 
 cusco_status cusco_executor_tokenize(
@@ -1352,6 +1336,36 @@ cusco_status cusco_executor_decode(
     return CUSCO_BACKEND;
 }
 
+// Pinned mtmd exposes a boolean, not a device: it tries MTMD_BACKEND_DEVICE,
+// then the first discrete GPU, then the first integrated GPU. Enable it only
+// if all possible GPU choices stay on the intended device.
+static bool projector_can_use_gpu(ggml_backend_dev_t selected) {
+    if (!selected) {
+        // No explicit placement: avoid guessing when multiple GPUs are visible.
+        for (size_t i = 0, count = ggml_backend_dev_count(); i < count; ++i) {
+            const auto device = ggml_backend_dev_get(i);
+            if (is_gpu(device)) {
+                if (selected) {
+                    return false;
+                }
+                selected = device;
+            }
+        }
+        if (!selected) {
+            return false;
+        }
+    }
+    if (const char * name = std::getenv("MTMD_BACKEND_DEVICE")) {
+        if (ggml_backend_dev_by_name(name) != selected) {
+            return false;
+        }
+    }
+    const auto discrete = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    const auto integrated = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+    return (discrete ? discrete : integrated) == selected &&
+        (!integrated || integrated == selected);
+}
+
 // Only an empty active sequence can enter evaluation; a failure can therefore
 // discard partial KV/recurrent state without copying any prior state.
 struct vision_prefill_guard {
@@ -1369,7 +1383,7 @@ cusco_status cusco_executor_prefill_images(
     cusco_executor * executor, const char * projector, const char * prompt, size_t prompt_len,
     const cusco_rgb_image * images, size_t image_count, size_t max_output_tokens,
     size_t context_limit, cusco_decode_result * out, size_t * prompt_tokens,
-    size_t * image_tokens) try {
+    size_t * image_tokens, bool prefer_gpu) try {
     if (!executor || !projector || !prompt || !images || image_count == 0
         || !out || !prompt_tokens || !image_tokens || is_mock(executor)) {
         return CUSCO_INVALID;
@@ -1411,10 +1425,10 @@ cusco_status cusco_executor_prefill_images(
     }
     const size_t budget = capacity - max_output_tokens;
 
-    // Request-scoped CPU projector: no stale selection or unaccounted GPU residency.
+    // Request-scoped projector, independent of text-model placement.
     auto params = mtmd_context_params_default();
     params.media_marker = marker;
-    params.use_gpu = false;
+    params.use_gpu = prefer_gpu && projector_can_use_gpu(executor->shared->selected);
     params.warmup = false;
     params.print_timings = false;
     params.n_threads = llama_n_threads_batch(executor->ctx);
@@ -1428,6 +1442,13 @@ cusco_status cusco_executor_prefill_images(
         mtmd_init_from_file(projector, executor->model, params), mtmd_free);
     if (cancelled()) {
         return CUSCO_CANCELLED;
+    }
+    if (!vision && params.use_gpu) {
+        params.use_gpu = false;
+        vision.reset(mtmd_init_from_file(projector, executor->model, params));
+        if (cancelled()) {
+            return CUSCO_CANCELLED;
+        }
     }
     if (!vision || !mtmd_support_vision(vision.get())) {
         return CUSCO_BACKEND;

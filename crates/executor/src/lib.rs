@@ -9,6 +9,7 @@ use std::{
 use thiserror::Error;
 
 pub const ABI_VERSION: &str = sys::ABI_VERSION;
+pub use sys::{BufferBytes, ExecutionBuffers};
 
 #[derive(Debug, Error, PartialEq)]
 pub enum Error {
@@ -504,6 +505,12 @@ impl Executor {
         self.read_operating_point(sys::cusco_executor_slot_operating_point)
     }
 
+    /// Backend allocations at open, including shared weights and this slot's KV and compute.
+    pub fn execution_buffers(&self) -> ExecutionBuffers {
+        // SAFETY: the slot is live and the query returns its stored measurement by value.
+        unsafe { sys::cusco_executor_execution_buffers(self.raw.as_ptr()) }
+    }
+
     fn read_operating_point(
         &self,
         query: unsafe extern "C" fn(*const sys::CuscoExecutor) -> sys::OperatingPoint,
@@ -585,7 +592,7 @@ impl Executor {
     }
 
     /// Prefill the empty active mapping from a rendered prompt and its ordered RGB images.
-    /// Returns the first-token logits and total prompt token count.
+    /// Runs the projector on CPU and returns first-token logits and total prompt tokens.
     pub fn prefill_images(
         &mut self,
         projector: &Path,
@@ -593,12 +600,21 @@ impl Executor {
         images: &[RgbImage<'_>],
         max_output_tokens: usize,
     ) -> Result<(Decode, usize), Error> {
-        self.prefill_images_with_limit(projector, prompt, images, max_output_tokens, usize::MAX)
-            .map(|(decode, total, _)| (decode, total))
+        self.prefill_images_with_limit(
+            projector,
+            prompt,
+            images,
+            max_output_tokens,
+            usize::MAX,
+            false,
+        )
+        .map(|(decode, total, _)| (decode, total))
     }
 
     /// Like `prefill_images`, with a caller-imposed context limit. Also returns
     /// the image embedding token count, already included in the total.
+    /// `prefer_gpu` is a best-effort hint for the request-scoped projector;
+    /// it does not change text-model placement.
     pub fn prefill_images_with_limit(
         &mut self,
         projector: &Path,
@@ -606,6 +622,7 @@ impl Executor {
         images: &[RgbImage<'_>],
         max_output_tokens: usize,
         context_limit: usize,
+        prefer_gpu: bool,
     ) -> Result<(Decode, usize, usize), Error> {
         let projector = CString::new(projector.as_os_str().as_encoded_bytes())
             .map_err(|_| Error::InvalidPath)?;
@@ -616,6 +633,7 @@ impl Executor {
             images,
             max_output_tokens,
             context_limit,
+            prefer_gpu,
         )
     }
 
@@ -995,6 +1013,7 @@ mod ffi {
         images: &[RgbImage<'_>],
         max_output_tokens: usize,
         context_limit: usize,
+        prefer_gpu: bool,
     ) -> Result<(Decode, usize, usize), Error> {
         let images: Vec<_> = images
             .iter()
@@ -1027,6 +1046,7 @@ mod ffi {
                 &mut out,
                 &mut total,
                 &mut image_tokens,
+                prefer_gpu,
             )
         })?;
         // SAFETY: the successful native call guarantees the borrowed logits remain live.

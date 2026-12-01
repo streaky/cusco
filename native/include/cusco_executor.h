@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define CUSCO_EXECUTOR_ABI_VERSION 23u
+#define CUSCO_EXECUTOR_ABI_VERSION 25u
 
 typedef struct cusco_executor cusco_executor;
 typedef struct cusco_representation cusco_representation;
@@ -41,6 +41,19 @@ typedef struct {
     int32_t model_layers;
     uint32_t competent;
 } cusco_operating_point;
+/* Backend allocations for a slot including its shared model.
+ * Non-GPU includes pinned host buffers. */
+typedef struct {
+    uint64_t model;
+    uint64_t context;
+    uint64_t compute;
+} cusco_buffer_bytes;
+
+typedef struct {
+    cusco_buffer_bytes gpu;
+    cusco_buffer_bytes non_gpu;
+} cusco_execution_buffers;
+
 typedef struct {
     float temperature;
     float top_p;
@@ -99,6 +112,7 @@ cusco_capabilities cusco_executor_capabilities(const cusco_executor *);
 cusco_operating_point cusco_executor_operating_point(const cusco_executor *);
 /* Incremental cost estimate for a new slot, based on this slot's buffers. */
 cusco_operating_point cusco_executor_slot_operating_point(const cusco_executor *);
+cusco_execution_buffers cusco_executor_execution_buffers(const cusco_executor *);
 /* Reports currently free memory across visible accelerator devices. */
 uint64_t cusco_executor_free_accelerator_bytes(void);
 /* Device IDs use the backend's stable identifier (e.g. PCI bus ID), with the
@@ -163,11 +177,13 @@ cusco_status cusco_executor_plan_resident_eviction(
     const cusco_executor *, size_t count, const cusco_representation * const * candidates,
     size_t candidate_count, size_t * evict);
 /* Cold prefill on the active mapping. Reports total and image embedding token counts;
- * the saved mapping position separately tracks the next native decode position. */
+ * the saved mapping position separately tracks the next native decode position.
+ * prefer_gpu is a best-effort hint for the request-scoped projector only. */
 cusco_status cusco_executor_prefill_images(
     cusco_executor *, const char * projector, const char * prompt, size_t prompt_len,
     const cusco_rgb_image *, size_t image_count, size_t max_output_tokens,
-    size_t context_limit, cusco_decode_result *, size_t * prompt_tokens, size_t * image_tokens);
+    size_t context_limit, cusco_decode_result *, size_t * prompt_tokens, size_t * image_tokens,
+    bool prefer_gpu);
 
 /* Captures an immutable, independently owned snapshot. The caller must free it. */
 cusco_status cusco_executor_capture(cusco_executor *, cusco_checkpoint ** out);
