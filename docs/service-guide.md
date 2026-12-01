@@ -347,7 +347,9 @@ archive's content so native-only edits trigger relinking.
 Set `CUSCO_GGML_CUDA=OFF` for an explicit CPU build without the CUDA toolkit,
 or `CUSCO_CUDA_ARCHITECTURES` to override the default `61;70` GPU architectures.
 
-**Resident KV branches.** `CUSCO_RESIDENT_KV_BRANCHES` affects both the
+### Resident KV branches
+
+`CUSCO_RESIDENT_KV_BRANCHES` affects both the
 launcher build and the running service. Unset (recommended), a CUDA build
 includes paging and the service selects it only for compatible text slots.
 At build time `0` selects a separate snapshot-only build directory; `1`
@@ -394,6 +396,11 @@ GPU (`CUSCO_GPU_DEVICE_ID`) to compare fork correctness, resume latency, and
 warm capacity with snapshots and stock sequence sharing. The third argument
 is the **host archive** budget for the snapshot control; it is not extra GPU
 capacity for either resident mode.
+The stock shared-sequence control checks top-token agreement only; it does
+not establish that its logits meet the numerical tolerances used for Cusco.
+Model-free acceptance does not run the ignored CUDA shared-slot, resident-pressure,
+or snapshot-handoff proofs. Run the relevant proof on hardware when changing
+slot ownership, eviction, or handoff behavior.
 Pass the exact fork position after the round count to compare alignment:
 run with `4096 268435456 5 1024`, then `4096 268435456 5 1025` after the
 model path. The capacity check retains the source, adds a 64-token private
@@ -410,6 +417,8 @@ a specific file: the default selection uses recurrent/hybrid traits, sliding
 window metadata and context mode. `kv-candidate` shortlists possible cache
 layouts; it does not certify the model's actual graph, input mode, head
 geometry or hardware target. Verify resident execution with the branch proof.
+
+### Build cache
 
 When `sccache` is on PATH, the launcher uses it for C, C++, CUDA, and Terrane's
 cacheable Rust compilations. It starts a host daemon on a Unix socket accessible
@@ -578,8 +587,10 @@ text model, not the image projector. CPU projection is allowed in either mode.
 To prefer GPU projection for a particular model, add its canonical model ID
 to `vision.projector_gpu_models` in `config.yaml`. The default is an empty list
 (CPU projection); this preference does not change text placement.
-If the backend cannot unambiguously select an appropriate GPU or cannot
-initialize the projector there, Cusco uses CPU projection instead.
+GPU projection respects the CUDA compute capability 6.1 minimum and GPU
+placement rules. Cusco uses CPU projection if the backend cannot unambiguously
+select the eligible bound device (or the sole visible GPU without a binding),
+or if projector initialization on that device fails.
 
 When these slots use snapshots, they share one text-prefix cache for the
 loaded model. A slot can restore a matching prefix published by another

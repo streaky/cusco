@@ -12,6 +12,8 @@ Cusco is an experimental inference server for llama.cpp that lets you branch a m
 
 Run these commands from `projects/cusco` in a Terrane checkout containing `packages/http-server` and `packages/template`. You’ll need the `terrane` command, CMake, Ninja and the CUDA toolkit on the host to build, plus Docker Compose and an NVIDIA GPU available to containers to run. Set `CUSCO_GPU_DEVICE_ID` if you want a device other than `0`.
 
+Cusco requires compute capability 6.1 or newer for CUDA placement. On compatible CUDA builds and models, branches use GPU-resident KV pages by default. Pascal cards use snapshots instead; see [resident KV branches](docs/service-guide.md#resident-kv-branches) for the other fallback conditions and hardware verification details.
+
 `tools/build-image.sh` builds the service and its native libraries in the checkout, exactly as the host development runner does, and packages them into the `cusco-server` image; Compose only runs that image. Compose mounts one writable host directory at `/data`. On first setup, put the [example configuration](config.example.yaml) inside that directory as `config.yaml`. Adjust its memory and storage budgets for your machine. Cusco creates `db/`, `models/`, `spill/`, and `user-models/` on startup; it does not generate or overwrite the config.
 
 ```sh
@@ -171,7 +173,7 @@ For an OpenAI SDK, set the base URL to `http://127.0.0.1:11443/openai/v1` and us
 
 Compatibility is selective. Chat and Responses accept inline images for models with a compatible projector. For the Gemma quick start, send a base64 data URI as a Chat `image_url` or Responses `input_image` content part. Remote image URLs and file IDs are not supported. Chat Completions does not return tool calls. Responses supports function-call/result continuation and optional operator-enabled web search through SearXNG, not arbitrary server-side tool execution. Embeddings are not supported.
 
-Each model placement defaults to one native execution slot. Set `execution.slots` globally, for a GPU group, or for matching models within that group. Concurrent slots share model weights; each has the full configured context window. See [execution slots](docs/service-guide.md#execution-slots) before increasing the count.
+`execution.slots` sets the maximum number of concurrent slots for a model placement (default: one). Set it globally, for a GPU group, or for matching models within that group. If the requested count exceeds the memory or spill budget, Cusco tries fewer slots rather than shortening the context window. Admitted slots share model weights. See [execution slots](docs/service-guide.md#execution-slots) for sizing and scheduling.
 
 ## Verify or explore
 
