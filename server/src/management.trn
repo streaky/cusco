@@ -276,8 +276,7 @@ class management-controller
 
     function resident-models document-value throws throwable;
         status = management-status-document; this.backend
-        residency = wire-field; status, 'residency'
-        residents = wire-field; residency, 'models'
+        residents = wire-field; (wire-field; status, 'residency'), 'models'
         models list of document-value = list;
         if residents.kind == 'list'
             index int = 0
