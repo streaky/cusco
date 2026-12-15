@@ -153,8 +153,7 @@ class generation-stream-state
         this.initial = initial
         this.include-usage = include-usage
         this.buffered = protocol == 'responses' and (wire-text; initial, 'buffer_output') == 'true'
-        resource = wire-field; initial, 'response'
-        this.message-id = 'msg_' + (wire-text; resource, 'id')
+        this.message-id = 'msg_' + (wire-text; (wire-field; initial, 'response'), 'id')
 
     mutable function response-row string; name string, keys list of string, values list of document-value
         fields = list; 'type', 'sequence_number'
@@ -189,8 +188,7 @@ class generation-stream-state
             if not this.buffered
                 rows.append; (wire-string; (this.response-row; 'response.output_item.added', (list; 'item', 'output_index'), (list; message, (wire-integer; '0').value)))
                 rows.append; (wire-string; (this.response-row; 'response.content_part.added', (list; 'item_id', 'output_index', 'content_index', 'part'), (list; (wire-string; this.message-id), (wire-integer; '0').value, (wire-integer; '0').value, part)))
-            frames = generation-array; rows
-            return generation-join; frames
+            return generation-join; (generation-array; rows)
         cusco = generation-object; (list; 'correlation_id', 'inference_id', 'execution_session_id'), (list; (wire-field; this.initial, 'correlation_id'), (wire-field; this.initial, 'inference_id'), (wire-field; this.initial, 'execution_session_id'))
         if this.protocol == 'completion'
             return generation-data; (generation-object; (list; 'id', 'object', 'choices', 'cusco'), (list; (wire-field; this.initial, 'request_id'), (wire-string; 'text_completion'), (generation-array; list), cusco))
@@ -231,8 +229,7 @@ class generation-stream-state
         values = list; (wire-string; 'default'), (generation-array; (list; choice))
         if this.include-usage
             keys.append; 'usage'
-            usage = wire-field; finish, 'usage'
-            values.append; (generation-usage; usage, this.protocol == 'chat')
+            values.append; (generation-usage; (wire-field; finish, 'usage'), this.protocol == 'chat')
         return (generation-data; (generation-object; keys, values)) + "data: [DONE]\n\n"
 
     mutable function complete-response string; resource document-value
@@ -278,8 +275,7 @@ class generation-stream-state
         if (wire-text; resource, 'status') == 'incomplete'
             terminal = 'response.incomplete'
         rows.append; (wire-string; (this.response-row; terminal, (list; 'response'), (list; (project-response; resource))))
-        frames = generation-array; rows
-        return generation-join; frames
+        return generation-join; (generation-array; rows)
 
 class generation-output-stream implements response-stream
     private session native-generation-session

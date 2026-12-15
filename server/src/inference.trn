@@ -110,8 +110,7 @@ class inference-controller
             failure = result.failure
             if failure != none
                 throw service-error; failure.code, failure.message
-            value = require-response-resource; move result.value
-            resource = generation-resource-document; value
+            resource = generation-resource-document; (require-response-resource; move result.value)
             return json-response; (generation-json; (project-response; resource))
         catch as caught-failure
             return failure-response; caught-failure
@@ -152,10 +151,8 @@ class inference-controller
             failure = result.failure
             if failure != none
                 throw service-error; failure.code, failure.message
-            value = require-context-result; move result.value
-            updated = generation-update-document; value
-            resource = wire-field; updated, 'response'
-            response = project-response; resource
+            updated = generation-update-document; (require-context-result; move result.value)
+            response = project-response; (wire-field; updated, 'response')
             projected = generation-object; (list; 'capability', 'operation_id', 'correlation_id', 'base_response_id', 'base_revision', 'revision', 'response'), (list; (wire-field; updated, 'capability'), (wire-field; updated, 'operation_id'), (wire-field; updated, 'correlation_id'), (wire-field; updated, 'base_response_id'), (wire-field; updated, 'base_revision'), (wire-field; updated, 'revision'), response)
             encoded = json-response; (generation-json; projected)
             encoded.headers.set; 'x-request-id', (list; (wire-text; updated, 'operation_id'))

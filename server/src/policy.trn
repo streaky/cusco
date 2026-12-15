@@ -1,7 +1,7 @@
 namespace cusco/service
 
 from /core/collections import list
-from /core/documents import document-value, make-document-string
+from /core/documents import document-value, document-map-entries, make-document-map, make-document-string
 from /core/documents/json import parse-json, stringify-json, default-json-options
 from /core/encodings import utf8
 from /core/errors import throwable, coercion-error, integer-conversion-overflow, decode-error
@@ -30,8 +30,14 @@ class invalid-request-error implements throwable
         return this.message
 
 function service-error-json string; code string, detail string
-    encoded = wire-object; (list; 'error'), (list; (wire-object; (list; 'code', 'message'), (list; (make-document-string; code), (make-document-string; detail))).value)
-    return (stringify-json; encoded.value, (default-json-options;)).value.encoded
+    # Fixed fields keep error construction independent of wire-object's
+    # mismatched key/value list failure.
+    fields = instance document-map-entries;
+    fields.append; 'code', (make-document-string; code)
+    fields.append; 'message', (make-document-string; detail)
+    envelope = instance document-map-entries;
+    envelope.append; 'error', (make-document-map; fields).value
+    return (stringify-json; (make-document-map; envelope).value, (default-json-options;)).value.encoded
 
 function environment-setting string|none throws throwable; name string
     for entry in (environment;)
@@ -77,8 +83,7 @@ public class service-policy
             throw invalid-request-error; 'X-Cusco-Slot must appear exactly once'
         slot uint32|none = none
         try
-            supplied = (raw[0]).decode; utf8
-            slot = parse-slot-header; supplied
+            slot = parse-slot-header; ((raw[0]).decode; utf8)
         catch decode-error
             throw invalid-request-error; 'X-Cusco-Slot must be a zero-based decimal integer'
         if slot == none

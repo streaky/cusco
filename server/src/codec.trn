@@ -69,11 +69,10 @@ function wire-reject-unknown none throws invalid-request-error; value ref docume
     while index < (value.length;)
         name = value.key; index
         accepted bool = false
-        allowed-index int = 0
-        while allowed-index < allowed.length
-            if allowed[allowed-index] == name
+        for candidate in allowed
+            if candidate == name
                 accepted = true
-            allowed-index = allowed-index + 1
+                break
         if not accepted
             throw invalid-request-error; 'unknown field ' + name
         index = index + 1
