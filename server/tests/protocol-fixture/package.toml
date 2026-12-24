@@ -27,14 +27,7 @@ fixture = "fixture.rs"
 
 [consumers.template]
 tool = "streaky/template::template"
-args = ["--namespace", "generated/template/cusco", "--root", "templates", "--template", "home.html", "--template", "admin.html", "--template", "openapi.json", "--template", "openapi.html"]
-declarations = ["/cusco/service::site"]
+args = ["--namespace", "generated/template/cusco", "--root", "templates", "--glob", "*.html", "--glob", "*.json"]
 
 [consumers.http]
 tool = "streaky/http-server::http"
-declarations = [
-  "/cusco/service::site",
-  "/cusco/service::site::home",
-  "/cusco/service::site::admin",
-  "/cusco/service::site::health",
-]

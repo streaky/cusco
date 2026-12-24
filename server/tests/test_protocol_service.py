@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Real-HTTP regression suite for the production Source controllers.
 
-Build/run without a model or GPU:
+From the Cusco root in Bash, without a model or GPU:
+  source tools/host-env.sh
+  cusco_host_cpu_build
+  cusco_host_python
   python3 server/tests/test_protocol_service.py [terrane-build-artifact] -v
 Without an artifact, this stages the fixture and the actual production controllers
 under `server/.trn/protocol-fixture`, then builds and runs it. The separate

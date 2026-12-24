@@ -7,15 +7,19 @@ Run the commands below from the Cusco repository root. For a first run, start wi
 The executable application is `server/package.toml`. Its Terrane `main` loads
 the Rust backend, binds the listener, mounts Terrane protocol controllers through
 `packages/http-server`, and coordinates graceful shutdown. `packages/template`
-compiles the HTML templates into the executable. There is no second backend
-process, proxy hop, or endpoint-dispatch JSON bridge between the two languages.
+compiles the top-level HTML and JSON files in `server/templates/` into the
+executable. There is no second backend process, proxy hop, or endpoint-dispatch
+JSON bridge between the two languages.
 
-`server/src/site.trn` owns the public `/` and `/health` GET/HEAD handlers.
+The server and protocol fixture discover the public GET/HEAD handlers for `/`,
+`/admin` and `/health` from the application root in `server/src/site.trn`.
+Add public pages there without listing handlers or templates in either manifest.
 `inference*.trn` owns OpenAI completion/chat/Responses and context-update HTTP
 contracts; `management.trn` owns management routes. `policy.trn` owns authorization
 and HTTP errors, and `trace.trn` owns diagnostic redaction. Generic body transport,
 backpressure, disconnect finalization, and frame observation live in the HTTP package.
-The homepage and health endpoint expose no private service state.
+The public pages and health endpoint expose no private service state. The
+dashboard fetches analytics separately through the protected management API.
 
 Rust exposes typed generation sessions, admission permits, management operations,
 and domain results without a Rust HTTP router or HTTP request/response types.
@@ -126,9 +130,10 @@ an old container run left a report unwritable, fix its ownership or set
 `CUSCO_RESULT_DIR` to a new writable directory. The coverage report stays at
 `target/llvm-cov.json`.
 
-The model-free gate executes the Terrane controller suite through the pinned
-official OpenAI SDK as well as selected Rust contracts. Rust selectors must
-match at least one executable test; an empty filter is a gate failure.
+The model-free gate checks the public pages, health endpoint, authenticated
+API and shutdown against the production service. It also runs the deterministic
+protocol fixture with the pinned OpenAI SDK and selected Rust contracts. Rust
+selectors must match at least one executable test; an empty filter fails the gate.
 `tools/host-gate.sh coverage` merges Rust unit-test and instrumented
 protocol-fixture coverage before enforcing the 80% per-file threshold. The
 extracted host-boundary files must appear in that report. Both GPU-less gates
@@ -478,23 +483,30 @@ in `TIME_WAIT`; it cannot take over a live listener. On Linux the first
 restart from a version that did not set this option can still need to wait
 for those older sockets to expire.
 
-For a model-free hybrid boundary check against the built executable:
+To run the model-free HTTP suites individually, start in the Cusco root in
+Bash. Both suites need the native executor libraries, even when the protocol
+fixture supplies deterministic inference. The host helpers build the CPU
+service, export the linker and loader paths, and select the pinned Python
+environment with `uv`. Run the setup and tests in the same shell:
 
-```sh
-python3 tools/test-hybrid-service.py "$(terrane build server)" -v
+```bash
+source tools/host-env.sh
+cusco_host_cpu_build
+cusco_host_python
+
+python3 tools/test-hybrid-service.py "$CUSCO_SERVICE_BIN" -v
+python3 server/tests/test_protocol_service.py -v
 ```
 
-This uses temporary state and an actual native-linked service without loading a
-model. It checks the Terrane HTML/health routes, authenticated API access,
-context creation/retrieval, startup policy, and SIGTERM exit. Model-backed inference
+The hybrid suite starts the production service with temporary state and no
+model. It checks the homepage, dashboard, health endpoint, authenticated API,
+context creation and retrieval, startup policy, and SIGTERM exit. Model-backed inference
 and GPU acceptance still use the separate gates above.
 
-For model-free protocol regressions against the same Terrane controllers, run
-`python3 server/tests/test_protocol_service.py -v`. This builds a fixture using
-a feature-gated deterministic Rust engine; it is not the production engine.
-The driver stages the fixture with the production controller sources under
+The protocol suite uses a feature-gated deterministic Rust engine. The driver
+stages the fixture with the production controller sources under
 `server/.trn/protocol-fixture`; it does not maintain a second route implementation.
-To run just the cache-key and unsupported-field regressions:
+After the same setup, run just the cache-key and unsupported-field regressions with:
 
 ```sh
 python3 server/tests/test_protocol_service.py -v -k prompt_cache_key -k unknown_fields

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run model-free boundary checks against an already-built real Cusco service.
 
-Pass the Terrane build artifact as the first argument. Native executor libraries
-must be available to the process (LD_LIBRARY_PATH on Linux). No model is loaded.
+Pass the service executable as the first argument or use CUSCO_SERVICE_BIN
+from tools/host-env.sh. The native libraries must be on the loader path.
 """
 import http.client
 import json
@@ -17,7 +17,12 @@ import sys
 import tempfile
 import unittest
 
-BINARY = Path(sys.argv.pop(1)).resolve()
+if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+    BINARY = Path(sys.argv.pop(1)).resolve()
+elif os.environ.get("CUSCO_SERVICE_BIN"):
+    BINARY = Path(os.environ["CUSCO_SERVICE_BIN"]).resolve()
+else:
+    sys.exit("Pass the service executable or run cusco_host_cpu_build from tools/host-env.sh")
 
 
 class HybridServiceTests(unittest.TestCase):
@@ -127,9 +132,14 @@ class HybridServiceTests(unittest.TestCase):
         self.assertIn("text/html", headers["content-type"])
         self.assertIn(b"<title>Cusco</title>", page)
         self.assertIn(b"/openai/v1/openapi.json", page)
-        self.assertEqual(self.request("HEAD", "/")[2], b"")
+        status, headers, dashboard = self.request("GET", "/admin")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers["content-type"])
+        self.assertIn(b"Cusco dashboard", dashboard)
         self.assertEqual(self.request("GET", "/health")[::2], (200, b"ready\n"))
-        self.assertEqual(self.request("HEAD", "/health")[2], b"")
+        for path in ("/", "/admin", "/health"):
+            with self.subTest(path=path):
+                self.assertEqual(self.request("HEAD", path)[::2], (200, b""))
         self.assertEqual(self.request("GET", "/cusco/v1/status")[0], 401)
         client = OpenAI(
             base_url=f"http://{self.host}:{self.port}/openai/v1",
@@ -145,6 +155,8 @@ class HybridServiceTests(unittest.TestCase):
         self.assertEqual(json.loads(payload)["id"], context["id"])
         self.assertEqual(self.request("GET", "/cusco/v1/capabilities", authenticated=True)[0], 200)
         self.assertEqual(self.request("GET", "/openai/v1/openapi.json")[0], 200)
+        self.assertEqual(self.request("GET", "/cusco/v1/openapi.json")[0], 200)
+        self.assertEqual(self.request("GET", "/openapi.json")[0], 404)
         self.assertEqual(self.request("GET", "/does-not-exist")[0], 404)
         process.send_signal(signal.SIGTERM)
         self.assertEqual(process.wait(timeout=10), 0)

@@ -20,6 +20,7 @@
     {"crate": "cusco-server", "test": "model_publication_and_operation_completion_are_atomic", "contract": "catalog failure atomicity"},
     {"crate": "cusco-server", "test": "prepared_compaction_rolls_back_when_continuation_fails", "contract": "compaction continuation rollback"},
     {"protocol_suite": "tools/test_acceptance_report.py", "contract": "acceptance selector executable-filter guard"},
+    {"protocol_suite": "tools/test-hybrid-service.py", "contract": "production service public routes, authentication, and shutdown"},
     {"protocol_suite": "server/tests/test_protocol_service.py", "contract": "HTTP protocol behavior, Responses lifecycle, and continuation"}
   ],
   "real_model": [
