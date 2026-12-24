@@ -7,15 +7,19 @@ Run the commands below from the Cusco repository root. For a first run, start wi
 The executable application is `server/package.toml`. Its Terrane `main` loads
 the Rust backend, binds the listener, mounts Terrane protocol controllers through
 `packages/http-server`, and coordinates graceful shutdown. `packages/template`
-compiles the HTML templates into the executable. There is no second backend
-process, proxy hop, or endpoint-dispatch JSON bridge between the two languages.
+compiles the top-level HTML and JSON files in `server/templates/` into the
+executable. There is no second backend process, proxy hop, or endpoint-dispatch
+JSON bridge between the two languages.
 
-`server/src/site.trn` owns the public `/` and `/health` GET/HEAD handlers.
+The server and protocol fixture discover the public GET/HEAD handlers for `/`,
+`/admin` and `/health` from the application root in `server/src/site.trn`.
+Add public pages there without listing handlers or templates in either manifest.
 `inference*.trn` owns OpenAI completion/chat/Responses and context-update HTTP
 contracts; `management.trn` owns management routes. `policy.trn` owns authorization
 and HTTP errors, and `trace.trn` owns diagnostic redaction. Generic body transport,
 backpressure, disconnect finalization, and frame observation live in the HTTP package.
-The homepage and health endpoint expose no private service state.
+The public pages and health endpoint expose no private service state. The
+dashboard fetches analytics separately through the protected management API.
 
 Rust exposes typed generation sessions, admission permits, management operations,
 and domain results without a Rust HTTP router or HTTP request/response types.

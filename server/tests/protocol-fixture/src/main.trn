@@ -5,9 +5,8 @@ from /core/networking import listen-tcp
 from /core/process import arguments
 from /core/streams import stdin
 from /core/encodings import utf8
-from /cusco/service import mount-service, service-policy, startup-error, make-http-observer
+from /cusco/service import build-service, service-policy, startup-error, make-http-observer
 from /deps/cusco-server import Server as native-server, DaemonConfig
-from /streaky/http-server import create-application
 
 class fixture-state
     server native-server
@@ -56,7 +55,7 @@ async function main throws throwable;
     settings = shared ref configuration
     service-auth = instance service-policy; settings
     policy = shared ref service-auth
-    app = mount-service; (create-application;), move fixture.server, settings, move policy
+    app = build-service; move fixture.server, settings, move policy
     if mode != 'off'
         app = app.observe-transport; (make-http-observer; mode), 65536, mode == 'full'
     app = app.with-address; '127.0.0.1:0'
