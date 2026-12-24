@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run model-free boundary checks against an already-built real Cusco service.
 
-Pass the Terrane build artifact as the first argument. Native executor libraries
-must be available to the process (LD_LIBRARY_PATH on Linux). No model is loaded.
+Pass the service executable as the first argument or use CUSCO_SERVICE_BIN
+from tools/host-env.sh. The native libraries must be on the loader path.
 """
 import http.client
 import json
@@ -17,7 +17,12 @@ import sys
 import tempfile
 import unittest
 
-BINARY = Path(sys.argv.pop(1)).resolve()
+if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+    BINARY = Path(sys.argv.pop(1)).resolve()
+elif os.environ.get("CUSCO_SERVICE_BIN"):
+    BINARY = Path(os.environ["CUSCO_SERVICE_BIN"]).resolve()
+else:
+    sys.exit("Pass the service executable or run cusco_host_cpu_build from tools/host-env.sh")
 
 
 class HybridServiceTests(unittest.TestCase):

@@ -130,9 +130,10 @@ an old container run left a report unwritable, fix its ownership or set
 `CUSCO_RESULT_DIR` to a new writable directory. The coverage report stays at
 `target/llvm-cov.json`.
 
-The model-free gate executes the Terrane controller suite through the pinned
-official OpenAI SDK as well as selected Rust contracts. Rust selectors must
-match at least one executable test; an empty filter is a gate failure.
+The model-free gate checks the public pages, health endpoint, authenticated
+API and shutdown against the production service. It also runs the deterministic
+protocol fixture with the pinned OpenAI SDK and selected Rust contracts. Rust
+selectors must match at least one executable test; an empty filter fails the gate.
 `tools/host-gate.sh coverage` merges Rust unit-test and instrumented
 protocol-fixture coverage before enforcing the 80% per-file threshold. The
 extracted host-boundary files must appear in that report. Both GPU-less gates
@@ -482,23 +483,30 @@ in `TIME_WAIT`; it cannot take over a live listener. On Linux the first
 restart from a version that did not set this option can still need to wait
 for those older sockets to expire.
 
-For a model-free hybrid boundary check against the built executable:
+To run the model-free HTTP suites individually, start in the Cusco root in
+Bash. Both suites need the native executor libraries, even when the protocol
+fixture supplies deterministic inference. The host helpers build the CPU
+service, export the linker and loader paths, and select the pinned Python
+environment with `uv`. Run the setup and tests in the same shell:
 
-```sh
-python3 tools/test-hybrid-service.py "$(terrane build server)" -v
+```bash
+source tools/host-env.sh
+cusco_host_cpu_build
+cusco_host_python
+
+python3 tools/test-hybrid-service.py "$CUSCO_SERVICE_BIN" -v
+python3 server/tests/test_protocol_service.py -v
 ```
 
-This uses temporary state and an actual native-linked service without loading a
-model. It checks the Terrane HTML/health routes, authenticated API access,
-context creation/retrieval, startup policy, and SIGTERM exit. Model-backed inference
+The hybrid suite starts the production service with temporary state and no
+model. It checks the homepage, dashboard, health endpoint, authenticated API,
+context creation and retrieval, startup policy, and SIGTERM exit. Model-backed inference
 and GPU acceptance still use the separate gates above.
 
-For model-free protocol regressions against the same Terrane controllers, run
-`python3 server/tests/test_protocol_service.py -v`. This builds a fixture using
-a feature-gated deterministic Rust engine; it is not the production engine.
-The driver stages the fixture with the production controller sources under
+The protocol suite uses a feature-gated deterministic Rust engine. The driver
+stages the fixture with the production controller sources under
 `server/.trn/protocol-fixture`; it does not maintain a second route implementation.
-To run just the cache-key and unsupported-field regressions:
+After the same setup, run just the cache-key and unsupported-field regressions with:
 
 ```sh
 python3 server/tests/test_protocol_service.py -v -k prompt_cache_key -k unknown_fields
